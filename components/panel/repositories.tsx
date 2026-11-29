@@ -1,10 +1,20 @@
 "use client";
 
-import { ExternalLinkIcon, XIcon } from "lucide-react";
+import { ExternalLinkIcon, TriangleAlertIcon, XIcon } from "lucide-react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useMemo, useRef, useState, useTransition } from "react";
 import { makeDefaultRepository, saveRepository } from "@/app/actions/repositories";
+import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
+import {
+  AlertDialog,
+  AlertDialogClose,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogPopup,
+  AlertDialogTitle,
+} from "@/components/ui/alert-dialog";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from "@/components/ui/empty";
@@ -183,6 +193,10 @@ function Detail({ entry, harnesses, panelTakesSecrets }: { entry: Entry; harness
   const [execution, setExecution] = useState<Execution | typeof SETTINGS_DEFAULT>(row.execution ?? SETTINGS_DEFAULT);
   const [autonomy, setAutonomy] = useState<Autonomy>(row.autonomy);
   const [requiredReviewers, setRequiredReviewers] = useState<Reviewer[]>(row.required_reviewers.filter(isReviewer));
+  // A reviewer this build can't read, left by a newer one, still holds every pull request until a save drops it.
+  const unreadable = row.required_reviewers.filter((reviewer) => !isReviewer(reviewer));
+  const unreadableNames = new Intl.ListFormat("en").format(unreadable);
+  const [confirmingRemoval, setConfirmingRemoval] = useState(false);
   const [failure, setFailure] = useState<string | null>(null);
   const [savedNow, setSavedNow] = useState(false);
   const [pending, startTransition] = useTransition();
@@ -356,6 +370,19 @@ function Detail({ entry, harnesses, panelTakesSecrets }: { entry: Entry; harness
               <FieldDescription>{REVIEWER_HELP[reviewer]}</FieldDescription>
             </Field>
           ))}
+          {unreadable.length > 0 && (
+            <Alert variant="warning">
+              <TriangleAlertIcon />
+              <AlertTitle>
+                This factory can&apos;t read <span className="font-mono">{unreadableNames}</span>
+              </AlertTitle>
+              <AlertDescription>
+                {unreadable.length === 1
+                  ? `${unreadableNames} is still a required reviewer for this repo, so pull requests hand over to you instead of merging. Saving removes it.`
+                  : `${unreadableNames} are still required reviewers for this repo, so pull requests hand over to you instead of merging. Saving removes them.`}
+              </AlertDescription>
+            </Alert>
+          )}
           {failure && (
             <p role="alert" className="text-sm text-destructive">
               {failure}
@@ -364,12 +391,34 @@ function Detail({ entry, harnesses, panelTakesSecrets }: { entry: Entry; harness
         </div>
       </ScrollArea>
       <div className="flex shrink-0 items-center gap-3 border-t px-4.5 py-3.5">
-        <Button onClick={save} disabled={pending}>
+        <Button onClick={unreadable.length > 0 ? () => setConfirmingRemoval(true) : save} disabled={pending}>
           {pending && <Spinner data-icon="inline-start" />}
           Save
         </Button>
         {savedNow && !pending && <span className="text-sm text-muted-foreground">Saved. New jobs use it.</span>}
       </div>
+      <AlertDialog open={confirmingRemoval} onOpenChange={setConfirmingRemoval}>
+        <AlertDialogPopup>
+          <AlertDialogHeader>
+            <AlertDialogTitle>Remove {unreadableNames}?</AlertDialogTitle>
+            <AlertDialogDescription>
+              This factory can&apos;t read {unreadableNames}, so saving removes {unreadable.length === 1 ? "it" : "them"} from the required reviewers.
+              {autonomy === "auto" && requiredReviewers.length === 0 && " With no reviewer left, pull requests merge on checks alone."}
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogClose render={<Button variant="outline" />}>Cancel</AlertDialogClose>
+            <Button
+              onClick={() => {
+                setConfirmingRemoval(false);
+                save();
+              }}
+            >
+              Save and remove
+            </Button>
+          </AlertDialogFooter>
+        </AlertDialogPopup>
+      </AlertDialog>
     </aside>
   );
 }
