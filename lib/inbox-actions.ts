@@ -303,7 +303,7 @@ export async function intentOutcome(deps: Pick<InboxDeps, "db" | "user">, intent
   return describeOutcome(intent.kind as (typeof INBOX_INTENTS)[number], intent.result);
 }
 
-export type ReviewDeps = Pick<InboxDeps, "db" | "user"> & { pulls: Pick<PullsClient, "pullDetail" | "pullFiles" | "checkState" | "bugbotFindings"> };
+export type ReviewDeps = Pick<InboxDeps, "db" | "user"> & { pulls: Pick<PullsClient, "pullDetail" | "pullFiles" | "checkState" | "readBugbot"> };
 
 /**
  * The changed files and Bugbot's findings the inbox shows: what the runner stored with its decision
@@ -316,10 +316,10 @@ export async function inboxReview(deps: ReviewDeps, jobId: JobId): Promise<Revie
   const decision = mergeDecisionSchema.safeParse(job.merge_decision).data;
   if (decision?.review && (decision.stageEventId === job.stage_event_id || decision.merged)) return decision.review;
   const detail = await deps.pulls.pullDetail(job.pr_url);
-  const [files, state, findings] = await Promise.all([
+  const [files, state] = await Promise.all([
     deps.pulls.pullFiles(job.pr_url),
     deps.pulls.checkState(job.repo as RepoName, detail.headSha, { baseRef: detail.baseRef }),
-    deps.pulls.bugbotFindings(job.pr_url),
   ]);
-  return reviewSummary({ headSha: detail.headSha, files, bugbot: { review: state.bugbot, findings } });
+  const bugbot = await deps.pulls.readBugbot(job.pr_url, state.bugbot);
+  return reviewSummary({ headSha: detail.headSha, files, reviews: { bugbot } });
 }

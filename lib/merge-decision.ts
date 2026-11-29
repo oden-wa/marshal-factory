@@ -1,6 +1,7 @@
 import { z } from "zod";
 import type { MergeAssessment } from "./assessment";
 import { headEvidenceSchema, notVerifiedWhy, shortSha, type HeadEvidence } from "./evidence";
+import { REVIEWER_LABELS, blocks, type Reviewer, type ReviewerReport, type Severity } from "./reviewers";
 import { uiFiles } from "./screenshots";
 
 // Whether a factory PR would merge on its own. The agent recommends merge unless it isn't confident
@@ -18,9 +19,9 @@ export const CHECKS_TIMEOUT_MS = 60 * 60_000;
 export const DEFAULT_NO_CI_GRACE_MS = 5 * 60_000;
 export const REVIEW_LABEL = "review";
 
-/** `requireBugbot` false means the repo has no Bugbot: its review is neither awaited nor read. */
-export type RepoPolicy = { autonomy: Autonomy; requireBugbot: boolean };
-export const DEFAULT_POLICY: RepoPolicy = { autonomy: "off", requireBugbot: true };
+/** A reviewer the repo does not require is neither awaited nor held against the PR. */
+export type RepoPolicy = { autonomy: Autonomy; requiredReviewers: Reviewer[] };
+export const DEFAULT_POLICY: RepoPolicy = { autonomy: "off", requiredReviewers: ["bugbot"] };
 
 export const MERGE_OUTCOMES = ["merge", "handover", "pending"] as const;
 export type MergeOutcome = (typeof MERGE_OUTCOMES)[number];
@@ -125,8 +126,7 @@ export type MergeDecision = z.infer<typeof mergeDecisionSchema>;
 
 /** `none`: no check run or status reported on the head past the grace period, and the base branch requires none. */
 export type CheckState = "success" | "pending" | "failure" | "none";
-export type BugbotFinding = { severity: "high" | "medium" | "low"; resolved: boolean };
-/** Bugbot's run on the head: still running (or not started), reviewed, or ended without a review. */
+/** Bugbot's check run on the head: still running (or not started), reviewed, or ended without a review. */
 export type BugbotReview = { state: "pending" } | { state: "reviewed" } | { state: "failed"; conclusion: string };
 export type ChangedFile = { path: string; additions: number; deletions: number };
 
@@ -136,7 +136,8 @@ export type PrFacts = {
   mergeable: "mergeable" | "conflicting" | "unknown";
   /** Every check run and commit status on the head, Bugbot's aside; pending also when none reported yet, none once the repo has no CI. */
   checks: CheckState;
-  bugbot: { review: BugbotReview; findings: readonly BugbotFinding[] };
+  /** Each reviewer's report; a required reviewer without one is treated as still pending. */
+  reviews: Partial<Record<Reviewer, ReviewerReport>>;
   files: readonly ChangedFile[];
 };
 
@@ -169,10 +170,13 @@ function hardLimits(input: DecisionInput, pr: PrFacts) {
   if (input.labels.some((l) => l.toLowerCase() === REVIEW_LABEL)) reasons.push(`イシューに "${REVIEW_LABEL}" ラベルが付いています。`);
   if (pr.checks === "failure") reasons.push("最新のコミットでチェックが失敗しました。");
   if (pr.mergeable === "conflicting") reasons.push("プルリクエストがベースブランチとコンフリクトしています。");
-  if (input.policy.requireBugbot) {
-    if (pr.bugbot.review.state === "failed") reasons.push(`Bugbot がレビューを完了しませんでした（${pr.bugbot.review.conclusion}）。`);
-    const open = pr.bugbot.findings.filter((f) => !f.resolved && f.severity !== "low");
-    if (open.length > 0) reasons.push(`Bugbot の未解決の medium または high の指摘が ${open.length} 件あります。`);
+  for (const reviewer of input.policy.requiredReviewers) {
+    const report = pr.reviews[reviewer];
+    if (!report) continue;
+    const label = REVIEWER_LABELS[reviewer];
+    if (report.state === "failed") reasons.push(`${label} がレビューを完了しませんでした（${report.why}）。`);
+    const open = report.findings.filter((f) => blocks(reviewer, f));
+    if (open.length > 0) reasons.push(`${label} の未解決の medium または high の指摘が ${open.length} 件あります。`);
   }
   return reasons;
 }
@@ -232,7 +236,9 @@ const verificationWait = (pr: PrFacts) => `${shortSha(pr.headSha)} での検証`
 function waitingOn(input: DecisionInput, pr: PrFacts) {
   const waiting: string[] = [];
   if (pr.checks === "pending") waiting.push("チェック");
-  if (input.policy.requireBugbot && pr.bugbot.review.state === "pending") waiting.push("Bugbot");
+  for (const reviewer of input.policy.requiredReviewers) {
+    if ((pr.reviews[reviewer]?.state ?? "pending") === "pending") waiting.push(REVIEWER_LABELS[reviewer]);
+  }
   if (pr.mergeable === "unknown") waiting.push("GitHub のマージ可否の確認");
   if (evidenceReasons(input, pr).length === 0 && input.evidence.state !== "verified") waiting.push(verificationWait(pr));
   return waiting;
@@ -261,14 +267,16 @@ export function decideMerge(input: DecisionInput): Decision {
 /** Said on a merge where the factory's evidence at the head stood in for CI. */
 export const noCiReason = (headSha: string) => `このリポジトリには CI がないため、${shortSha(headSha)} でのファクトリー自身のチェックを根拠にしています。`;
 
-export function reviewSummary(pr: Pick<PrFacts, "headSha" | "files" | "bugbot">): ReviewSummary {
-  const open = pr.bugbot.findings.filter((f) => !f.resolved);
-  const count = (severity: BugbotFinding["severity"]) => open.filter((f) => f.severity === severity).length;
+/** The inbox's summary is Bugbot's alone; a PR whose Bugbot was never read shows it as pending with nothing found. */
+export function reviewSummary(pr: Pick<PrFacts, "headSha" | "files" | "reviews">): ReviewSummary {
+  const bugbot = pr.reviews.bugbot ?? { state: "pending" as const, why: "not read", findings: [] };
+  const open = bugbot.findings.filter((f) => f.open);
+  const count = (severity: Severity) => open.filter((f) => f.severity === severity).length;
   return {
     headSha: pr.headSha,
     files: pr.files.slice(0, REVIEW_FILE_LIMIT).map(({ path, additions, deletions }) => ({ path, additions, deletions })),
     fileCount: pr.files.length,
-    bugbot: { state: pr.bugbot.review.state, high: count("high"), medium: count("medium"), low: count("low"), resolved: pr.bugbot.findings.length - open.length },
+    bugbot: { state: bugbot.state, high: count("high"), medium: count("medium"), low: count("low"), resolved: bugbot.findings.length - open.length },
   };
 }
 

@@ -1,6 +1,7 @@
 import { z } from "zod";
 import type { ReviewComment } from "../inbox";
-import { DEFAULT_NO_CI_GRACE_MS, type BugbotFinding, type BugbotReview, type ChangedFile, type CheckState, type MergeMethod } from "../merge-decision";
+import { DEFAULT_NO_CI_GRACE_MS, type BugbotReview, type ChangedFile, type CheckState, type MergeMethod } from "../merge-decision";
+import type { ReviewerReport, ReviewFinding, Severity } from "../reviewers";
 import { GITHUB_API, GitHubError, githubRequest, installationTokens, type RepoName, type TokenSource } from "./app";
 
 export type PullState = "open" | "closed" | "merged";
@@ -160,7 +161,13 @@ const threadsSchema = z.object({
         reviewThreads: z.object({
           nodes: z.array(
             z.object({
+              id: z.string(),
               isResolved: z.boolean(),
+              isOutdated: z.boolean(),
+              path: z.string(),
+              line: z.number().nullable(),
+              /** Who resolved it; not read for Bugbot, whose threads count as resolved whoever closed them. */
+              resolvedBy: z.object({ login: z.string() }).nullable(),
               comments: z.object({ nodes: z.array(z.object({ author: z.object({ login: z.string() }).nullable(), body: z.string() })) }),
             }),
           ),
@@ -171,19 +178,41 @@ const threadsSchema = z.object({
 });
 
 /** Bugbot's findings: its review threads, each with the severity its first comment states. */
-export function bugbotFindingsOf(json: unknown): BugbotFinding[] {
+function bugbotThreadsOf(json: unknown): ReviewFinding[] {
   const { nodes } = threadsSchema.parse(json).data.repository.pullRequest.reviewThreads;
   return nodes.flatMap((thread) => {
     const first = thread.comments.nodes[0];
     const severity = first && BUGBOT_LOGIN.test(first.author?.login ?? "") ? SEVERITY.exec(first.body)?.[1] : undefined;
-    return severity ? [{ severity: severity.toLowerCase() as BugbotFinding["severity"], resolved: thread.isResolved }] : [];
+    if (!severity) return [];
+    return [
+      {
+        id: thread.id,
+        severity: severity.toLowerCase() as Severity,
+        category: null,
+        open: !thread.isResolved,
+        where: { path: thread.path, line: thread.line, outdated: thread.isOutdated },
+      },
+    ];
   });
+}
+
+/** Bugbot's run on the head together with the findings on its review threads. */
+export function bugbotReportOf(review: BugbotReview, threadsJson: unknown): ReviewerReport {
+  const findings = bugbotThreadsOf(threadsJson);
+  switch (review.state) {
+    case "pending":
+      return { state: "pending", why: "Bugbot has no finished run on the head", findings };
+    case "failed":
+      return { state: "failed", why: review.conclusion, findings };
+    case "reviewed":
+      return { state: "reviewed", findings };
+  }
 }
 
 const THREADS_QUERY = `query($owner: String!, $name: String!, $number: Int!) {
   repository(owner: $owner, name: $name) {
     pullRequest(number: $number) {
-      reviewThreads(first: 100) { nodes { isResolved comments(first: 1) { nodes { author { login } body } } } }
+      reviewThreads(first: 100) { nodes { id isResolved isOutdated path line resolvedBy { login } comments(first: 1) { nodes { author { login } body } } } }
     }
   }
 }`;
@@ -216,6 +245,16 @@ export function pullsClient({ api, tokens }: { api: string; tokens: TokenSource 
       if (items.length >= total || batch.items.length === 0) break;
     }
     return { items, complete: items.length >= total };
+  }
+
+  /** The PR's first 100 review threads, as GitHub's GraphQL answers; a GraphQL error is an error, not zero findings. */
+  async function reviewThreads(url: string): Promise<unknown> {
+    const { repo, number } = parsePullUrl(url);
+    const [owner, name] = repo.split("/");
+    const { json } = await request(repo, "POST", "/graphql", { body: { query: THREADS_QUERY, variables: { owner, name, number } } });
+    const errors = z.object({ errors: z.array(z.object({ message: z.string() })) }).safeParse(json);
+    if (errors.success) throw new Error(`GitHub GraphQL: ${errors.data.errors.map((e) => e.message).join("; ")}`);
+    return json;
   }
 
   /** The commit a merged PR landed as, from its "merged" event; null when GitHub lists none. */
@@ -338,13 +377,9 @@ export function pullsClient({ api, tokens }: { api: string; tokens: TokenSource 
       return (await commitReport(repo, head)).runs.some(isBugbot);
     },
 
-    async bugbotFindings(url: string): Promise<BugbotFinding[]> {
-      const { repo, number } = parsePullUrl(url);
-      const [owner, name] = repo.split("/");
-      const { json } = await request(repo, "POST", "/graphql", { body: { query: THREADS_QUERY, variables: { owner, name, number } } });
-      const errors = z.object({ errors: z.array(z.object({ message: z.string() })) }).safeParse(json);
-      if (errors.success) throw new Error(`GitHub GraphQL: ${errors.data.errors.map((e) => e.message).join("; ")}`);
-      return bugbotFindingsOf(json);
+    /** Bugbot's report on a head whose check-run state is `review` (from checkState). */
+    async readBugbot(url: string, review: BugbotReview): Promise<ReviewerReport> {
+      return bugbotReportOf(review, await reviewThreads(url));
     },
 
     /** `sha` pins the head, so a push since the decision makes GitHub refuse the merge. */
