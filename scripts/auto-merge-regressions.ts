@@ -75,7 +75,7 @@ const pulls = new Map<string, Pull>();
 const pullKey = (repo: string, n: number) => `${repo}#${n}`;
 const repoFlags = new Map<string, Record<string, unknown>>();
 const checksOf = new Map<string, { runs: { name: string; status: string; conclusion: string | null }[]; statuses: { context: string; state: string }[] }>();
-const comments = new Map<string, { id: number; body: string }[]>();
+const comments = new Map<string, { id: number; body: string; user: { type: string } }[]>();
 const writes: { method: string; path: string; body: Record<string, unknown> }[] = [];
 let nextComment = 1;
 let nextPull = 900;
@@ -142,7 +142,7 @@ const server = await serve(0, async (request) => {
   if ((m = /^\/repos\/([^/]+\/[^/]+)\/issues\/(\d+)\/comments$/.exec(path))) {
     const list = comments.get(pullKey(m[1]!, Number(m[2]))) ?? [];
     if (request.method === "GET") return Response.json(list);
-    list.push({ id: nextComment++, body: String(body.body) });
+    list.push({ id: nextComment++, body: String(body.body), user: { type: "Bot" } });
     comments.set(pullKey(m[1]!, Number(m[2])), list);
     return Response.json({}, { status: 201 });
   }

@@ -85,13 +85,16 @@ function bugbotRunOf(runs: readonly CheckRun[]): ReviewRun {
 const KODY_CHECK = "Kody Code Review";
 const isKody = (run: CheckRun) => run.name === KODY_CHECK && run.app?.slug === "kody-ai";
 
-/** Only Kody's success is a whole review: neutral (completed with warnings) is a partial one, and skipped is a head it did not review. */
+/**
+ * Only Kody's success is a whole review: neutral (completed with warnings) is a partial one, and
+ * skipped is a head it did not review. A head it skipped and then reviewed on request has both runs.
+ */
 function kodyRunOf(runs: readonly CheckRun[]): ReviewRun {
   if (runs.length === 0) return { state: "pending", why: "Kody has no run on the head" };
   if (runs.some((run) => run.status !== "completed")) return { state: "pending", why: "Kody is still reviewing the head" };
   const failed = runs.find((run) => !PASSING.has(run.conclusion ?? ""));
   if (failed) return { state: "failed", why: failed.conclusion ?? "no conclusion" };
-  if (runs.some((run) => run.conclusion === "skipped")) return { state: "skipped", why: "Kody skipped the head" };
+  if (runs.every((run) => run.conclusion === "skipped")) return { state: "skipped", why: "Kody skipped the head" };
   if (runs.some((run) => run.conclusion === "neutral")) return { state: "pending", why: "Kody completed with warnings, a partial review" };
   return { state: "reviewed" };
 }
@@ -130,9 +133,11 @@ export function checkStateOf(
   const states: CheckState[] = runs.filter((run) => !isReviewRun(run)).map(runState);
   if (status.total_count > 0) states.push(status.state === "success" ? "success" : status.state === "pending" ? "pending" : "failure");
   if (!complete) states.push("pending");
-  const passedReviews = new Set(runs.filter((run) => isReviewRun(run) && runState(run) === "success").map((run) => run.name));
-  const unreported =
-    states.length === 0 && noCi !== undefined && noCi.required.every((name) => passedReviews.has(name)) && noCi.now - noCi.pushedAt >= noCi.graceMs;
+  const passed = (name: string) => {
+    const named = runs.filter((run) => run.name === name);
+    return named.length > 0 && named.every((run) => runState(run) === "success");
+  };
+  const unreported = states.length === 0 && noCi !== undefined && noCi.required.every(passed) && noCi.now - noCi.pushedAt >= noCi.graceMs;
   const checks: CheckState = states.includes("failure") ? "failure" : unreported ? "none" : states.length === 0 || states.includes("pending") ? "pending" : "success";
   return { checks, reviewRuns: reviewRunsOf(runs) };
 }
@@ -335,23 +340,31 @@ export function pullsClient({ api, tokens }: { api: string; tokens: TokenSource 
     return Math.max(committed, seenAt ?? 0);
   }
 
-  /** Creates or edits the one comment on the PR that carries `marker`, so a decision is never posted twice. */
+  /**
+   * Creates or edits the one comment on the PR that carries `marker`, so a decision is never posted
+   * twice. Ours is a bot's comment with the marker on a line of its own: a person quoting it, or a
+   * bot quoting it in a reply, is left alone. Past the pages it reads it can't tell, so it throws.
+   */
   async function upsertComment(url: string, marker: string, body: string): Promise<CommentWrite> {
     const { repo, number } = parsePullUrl(url);
-    const commentSchema = z.array(z.object({ id: z.number(), body: z.string().nullable().optional() }));
+    const commentSchema = z.array(
+      z.object({ id: z.number(), body: z.string().nullable().optional(), user: z.object({ type: z.string() }).nullable().optional() }),
+    );
     for (let page = 1; page <= FILE_PAGES; page++) {
       const { json } = await request(repo, "GET", `/repos/${repo}/issues/${number}/comments?per_page=100&page=${page}`);
       const batch = commentSchema.parse(json);
-      const ours = batch.find((c) => c.body?.includes(marker));
+      const ours = batch.find((c) => c.user?.type === "Bot" && (c.body ?? "").split("\n").includes(marker));
       if (ours) {
         if (ours.body === body) return "unchanged";
         await request(repo, "PATCH", `/repos/${repo}/issues/comments/${ours.id}`, { body: { body } });
         return "updated";
       }
-      if (batch.length < 100) break;
+      if (batch.length < 100) {
+        await request(repo, "POST", `/repos/${repo}/issues/${number}/comments`, { body: { body } });
+        return "created";
+      }
     }
-    await request(repo, "POST", `/repos/${repo}/issues/${number}/comments`, { body: { body } });
-    return "created";
+    throw new Error(`GitHub: ${url} has more than ${FILE_PAGES * 100} comments, so ours may be among the unread ones`);
   }
 
   return {

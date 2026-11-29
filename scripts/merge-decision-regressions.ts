@@ -281,6 +281,11 @@ assert.deepEqual(kodyRun("completed", "success"), { checks: "success", reviewRun
 assert.deepEqual(kodyRun("in_progress", null).reviewRuns.kody, { state: "pending", why: "Kody is still reviewing the head" }, "findings land while it runs, so a running Kody is pending");
 assert.deepEqual(kodyRun("completed", "neutral").reviewRuns.kody, { state: "pending", why: "Kody completed with warnings, a partial review" }, "neutral is a partial review");
 assert.deepEqual(kodyRun("completed", "skipped").reviewRuns.kody, { state: "skipped", why: "Kody skipped the head" });
+assert.deepEqual(
+  checkStateOf([kody("completed", "skipped"), kody("completed", "success")], none).reviewRuns.kody,
+  { state: "reviewed" },
+  "a head Kody skipped and then reviewed on request is reviewed",
+);
 for (const conclusion of ["failure", "timed_out", "cancelled"]) {
   const state = kodyRun("completed", conclusion);
   assert.deepEqual([state.checks, state.reviewRuns.kody], ["success", { state: "failed", why: conclusion }], `Kody ${conclusion} is no review, and no failed check`);
@@ -305,6 +310,11 @@ assert.equal(checkStateOf([run("Cursor Bugbot", "completed", "success")], none, 
 assert.equal(checkStateOf([kody("completed", "success")], none, true, unreported()).checks, "none", "nor is Kody");
 assert.equal(checkStateOf([kody("completed", "success")], none, true, unreported({ required: ["Kody Code Review"] })).checks, "none", "a base requiring only Kody's run, passed, has no CI");
 assert.equal(checkStateOf([kody("in_progress", null)], none, true, unreported({ required: ["Kody Code Review"] })).checks, "pending", "until that run passes it is pending");
+assert.equal(
+  checkStateOf([kody("completed", "success"), kody("in_progress", null)], none, true, unreported({ required: ["Kody Code Review"] })).checks,
+  "pending",
+  "every run of that name has to pass, not just one",
+);
 assert.equal(checkStateOf([], none, true, unreported({ pushedAt: NOW - GRACE + 1 })).checks, "pending", "inside the grace period CI may still start");
 assert.equal(checkStateOf([], none, true, unreported({ required: ["ci"] })).checks, "pending", "a required check that never reported is pending, never none");
 assert.equal(checkStateOf([], none, false, unreported()).checks, "pending", "an incomplete listing is never none");
@@ -400,8 +410,9 @@ assert.equal(
 }
 
 const seen: string[] = [];
-const comments: { id: number; body: string }[] = [];
+const comments: { id: number; body: string; user: { type: string } }[] = [];
 const filePage = (n: number, from: number) => Array.from({ length: n }, (_, i) => ({ filename: `f${from + i}.ts`, additions: 1, deletions: 2 }));
+const crowded = Array.from({ length: 100 }, (_, i) => ({ id: 1000 + i, body: "looks good", user: { type: "User" } }));
 const stub = await serve(0, async (request) => {
   const url = new URL(request.url);
   seen.push(`${request.method} ${url.pathname}${url.search}`);
@@ -409,9 +420,10 @@ const stub = await serve(0, async (request) => {
   if (url.pathname === "/repos/o/r/issues/9/comments") {
     if (request.method === "GET") return Response.json(comments);
     const { body } = (await request.json()) as { body: string };
-    comments.push({ id: comments.length + 1, body });
+    comments.push({ id: comments.length + 1, body, user: { type: "Bot" } });
     return Response.json({ id: comments.length }, { status: 201 });
   }
+  if (url.pathname === "/repos/o/r/issues/12/comments") return Response.json(crowded);
   if (url.pathname === "/repos/o/r/pulls/9/files") return Response.json(url.searchParams.get("page") === "1" ? filePage(100, 0) : filePage(3, 100));
   if (url.pathname === "/repos/o/r/commits/h9/check-runs") return Response.json({ total_count: 1, check_runs: [run("ci", "completed", "success")] });
   if (url.pathname === "/repos/o/r/commits/h9/status") return Response.json({ state: "pending", total_count: 0 });
@@ -469,15 +481,22 @@ try {
   assert.deepEqual(await client.readReviews("https://github.com/o/r/pull/9", reviewed, []), {}, "no reviewer to read");
   assert.equal(seen.length, asked, "asks GitHub nothing");
 
-  assert.equal(await client.startKodyReview("https://github.com/o/r/pull/9", "h9"), "created");
+  const marker = "<!-- marshal-factory:kody-start-review h9 -->";
+  const pasted = { id: 900, body: `@kody start-review\n\n${marker}`, user: { type: "User" } };
+  const quoted = { id: 901, body: `> ${marker}\n\nOn it.`, user: { type: "Bot" } };
+  comments.push(pasted, quoted);
+  assert.equal(await client.startKodyReview("https://github.com/o/r/pull/9", "h9"), "created", "a person's copy and a bot's quote of the marker are not ours");
   assert.equal(await client.startKodyReview("https://github.com/o/r/pull/9", "h9"), "unchanged", "asking again for the same head posts nothing");
   assert.equal(await client.startKodyReview("https://github.com/o/r/pull/9", "h9b"), "created", "a new head is asked once more");
+  comments.splice(0, 2);
   assert.equal(comments.length, 2);
   for (const { body } of comments) {
     assert.match(body, /^@kody start-review\n/, "Kody reads a command only at the start of the comment");
     assert.doesNotMatch(body, /<!--\s*kody-codereview\s*-->/i, "Kody's own marker would cancel the command");
   }
   assert.ok(!seen.some((s) => s.startsWith("PATCH ")), "an edited comment would read as a new command");
+  await assert.rejects(client.startKodyReview("https://github.com/o/r/pull/12", "h12"), /more than 3000 comments/, "past the pages it reads, it can't tell ours is absent");
+  assert.ok(!seen.some((s) => s === "POST /repos/o/r/issues/12/comments"), "so it posts nothing");
 } finally {
   await stub.close();
 }
