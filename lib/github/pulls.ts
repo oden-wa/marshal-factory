@@ -83,7 +83,7 @@ function bugbotRunOf(runs: readonly CheckRun[]): ReviewRun {
 }
 
 const KODY_CHECK = "Kody Code Review";
-const isKody = (run: CheckRun) => run.name === KODY_CHECK;
+const isKody = (run: CheckRun) => run.name === KODY_CHECK && run.app?.slug === "kody-ai";
 
 /** Only Kody's success is a whole review: neutral (completed with warnings) is a partial one, and skipped is a head it did not review. */
 function kodyRunOf(runs: readonly CheckRun[]): ReviewRun {
@@ -103,6 +103,9 @@ const RUNS: Record<Reviewer, { is: (run: CheckRun) => boolean; read: (runs: read
 
 const isReviewRun = (run: CheckRun) => REVIEWERS.some((reviewer) => RUNS[reviewer].is(run));
 
+const runState = (run: CheckRun): CheckState =>
+  run.status !== "completed" ? "pending" : PASSING.has(run.conclusion ?? "") ? "success" : "failure";
+
 const reviewRunsOf = (runs: readonly CheckRun[]) =>
   Object.fromEntries(REVIEWERS.map((reviewer) => [reviewer, RUNS[reviewer].read(runs.filter(RUNS[reviewer].is))])) as Record<Reviewer, ReviewRun>;
 
@@ -115,8 +118,8 @@ export type NoCiFacts = { pushedAt: number; now: number; graceMs: number; requir
 /**
  * Every check run and commit status on a commit, the review bots' runs aside: those come back as
  * each reviewer's run. A commit nothing reported on yet is pending: CI may not have started. It has
- * none once it is older than the grace period and its base branch requires no check. One GitHub
- * listed more checks for than it returned is pending.
+ * none once it is older than the grace period and its base branch requires no check but review
+ * bots' runs that passed. One GitHub listed more checks for than it returned is pending.
  */
 export function checkStateOf(
   runs: readonly CheckRun[],
@@ -124,13 +127,12 @@ export function checkStateOf(
   complete = true,
   noCi?: NoCiFacts,
 ): { checks: CheckState; reviewRuns: Record<Reviewer, ReviewRun> } {
-  const others = runs.filter((run) => !isReviewRun(run));
-  const states: CheckState[] = others.map((run) =>
-    run.status !== "completed" ? "pending" : PASSING.has(run.conclusion ?? "") ? "success" : "failure",
-  );
+  const states: CheckState[] = runs.filter((run) => !isReviewRun(run)).map(runState);
   if (status.total_count > 0) states.push(status.state === "success" ? "success" : status.state === "pending" ? "pending" : "failure");
   if (!complete) states.push("pending");
-  const unreported = states.length === 0 && noCi !== undefined && noCi.required.length === 0 && noCi.now - noCi.pushedAt >= noCi.graceMs;
+  const passedReviews = new Set(runs.filter((run) => isReviewRun(run) && runState(run) === "success").map((run) => run.name));
+  const unreported =
+    states.length === 0 && noCi !== undefined && noCi.required.every((name) => passedReviews.has(name)) && noCi.now - noCi.pushedAt >= noCi.graceMs;
   const checks: CheckState = states.includes("failure") ? "failure" : unreported ? "none" : states.length === 0 || states.includes("pending") ? "pending" : "success";
   return { checks, reviewRuns: reviewRunsOf(runs) };
 }
@@ -177,7 +179,7 @@ export function mergeMethodOf(repo: Partial<Record<(typeof MERGE_METHOD_FLAGS)[M
 const SEVERITY = /\*\*(High|Medium|Low) Severity\*\*/;
 const BUGBOT_LOGIN = /^cursor(\[bot\])?$/;
 const KODY_LOGIN = /^kody-ai(\[bot\])?$/;
-/** Kody opens a finding with badges: its own, the finding's category, then its severity. */
+/** Kody opens a finding with one line of badges: its own, the finding's category, then its severity. */
 const KODY_CATEGORY = /!\[([^\]]+)\]\(https:\/\/img\.shields\.io\/badge\/(?!kody-|severity_level-)/;
 const KODY_SEVERITY = /\/badge\/severity_level-(critical|high|medium|low)-/;
 const TOO_MANY_THREADS = "レビューのスレッドが 100 件を超え、指摘を数えきれません";
@@ -219,10 +221,11 @@ function bugbotFindingOf(thread: Thread): ReviewFinding | null {
 function kodyFindingOf(thread: Thread): ReviewFinding | null {
   const first = thread.comments.nodes[0];
   if (!first || !KODY_LOGIN.test(first.author?.login ?? "")) return null;
+  const badges = first.body.split("\n", 1)[0];
   return {
     id: thread.id,
-    severity: (KODY_SEVERITY.exec(first.body)?.[1] as Severity | undefined) ?? null,
-    category: KODY_CATEGORY.exec(first.body)?.[1] ?? null,
+    severity: (KODY_SEVERITY.exec(badges)?.[1] as Severity | undefined) ?? null,
+    category: KODY_CATEGORY.exec(badges)?.[1] ?? null,
     open: !(thread.isResolved && KODY_LOGIN.test(thread.resolvedBy?.login ?? "")),
     where: whereOf(thread),
   };

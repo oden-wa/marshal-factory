@@ -40,7 +40,7 @@ assert.equal(mergeMethodOf({ allow_squash_merge: false, allow_merge_commit: true
 assert.equal(mergeMethodOf({ allow_squash_merge: false, allow_merge_commit: false, allow_rebase_merge: true }), "rebase");
 const checkRun = (name: string, conclusion: string) => ({ name, status: "completed", conclusion });
 assert.deepEqual(
-  failedChecksOf([checkRun("build", "failure"), checkRun("Cursor Bugbot", "failure"), checkRun("Kody Code Review", "failure"), checkRun("lint", "success")], {
+  failedChecksOf([checkRun("build", "failure"), checkRun("Cursor Bugbot", "failure"), { ...checkRun("Kody Code Review", "failure"), app: { slug: "kody-ai" } }, checkRun("lint", "success")], {
     state: "failure",
     total_count: 2,
     statuses: [

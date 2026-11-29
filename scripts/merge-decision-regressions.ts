@@ -275,7 +275,8 @@ assert.deepEqual(checkStateOf([run("Cursor Bugbot", "completed", "success")], no
 for (const conclusion of ["failure", "timed_out", "cancelled", "action_required", "stale", "skipped"]) {
   assert.deepEqual(checkStateOf([run("Cursor Bugbot", "completed", conclusion)], none).reviewRuns.bugbot, { state: "failed", why: conclusion }, `Bugbot ${conclusion} is no review`);
 }
-const kodyRun = (status: string, conclusion: string | null) => checkStateOf([run("ci", "completed", "success"), run("Kody Code Review", status, conclusion)], none);
+const kody = (status: string, conclusion: string | null) => ({ ...run("Kody Code Review", status, conclusion), app: { slug: "kody-ai" } });
+const kodyRun = (status: string, conclusion: string | null) => checkStateOf([run("ci", "completed", "success"), kody(status, conclusion)], none);
 assert.deepEqual(kodyRun("completed", "success"), { checks: "success", reviewRuns: { bugbot: PENDING, kody: { state: "reviewed" } } }, "Kody success: reviewed, and not a check");
 assert.deepEqual(kodyRun("in_progress", null).reviewRuns.kody, { state: "pending", why: "Kody is still reviewing the head" }, "findings land while it runs, so a running Kody is pending");
 assert.deepEqual(kodyRun("completed", "neutral").reviewRuns.kody, { state: "pending", why: "Kody completed with warnings, a partial review" }, "neutral is a partial review");
@@ -284,6 +285,11 @@ for (const conclusion of ["failure", "timed_out", "cancelled"]) {
   const state = kodyRun("completed", conclusion);
   assert.deepEqual([state.checks, state.reviewRuns.kody], ["success", { state: "failed", why: conclusion }], `Kody ${conclusion} is no review, and no failed check`);
 }
+assert.deepEqual(
+  checkStateOf([run("Kody Code Review", "completed", "failure")], none),
+  { checks: "failure", reviewRuns: NO_REVIEWS },
+  "a run that only takes Kody's name is CI, not Kody's review",
+);
 handsOver({ pr: facts({ bugbot: { review: { state: "failed", conclusion: "timed_out" }, findings: [] } }) }, /^Bugbot がレビューを完了しませんでした（timed_out）。$/, "a crashed Bugbot with no threads");
 assert.equal(checkStateOf([run("ci", "completed", "success")], { state: "success", total_count: 1 }, false).checks, "pending", "an incomplete listing is never green");
 assert.equal(checkStateOf([run("ci", "completed", "success"), run("Cursor Bugbot", "completed", "failure")], none).checks, "success", "Bugbot's own conclusion is not a check");
@@ -296,7 +302,9 @@ const GRACE = 5 * 60_000;
 const unreported = (over: { pushedAt?: number; required?: string[] } = {}) => ({ pushedAt: NOW - GRACE, now: NOW, graceMs: GRACE, required: [], ...over });
 assert.equal(checkStateOf([], none, true, unreported()).checks, "none", "nothing reported past the grace period, nothing required: no CI");
 assert.equal(checkStateOf([run("Cursor Bugbot", "completed", "success")], none, true, unreported()).checks, "none", "Bugbot alone is no CI");
-assert.equal(checkStateOf([run("Kody Code Review", "completed", "success")], none, true, unreported()).checks, "none", "nor is Kody");
+assert.equal(checkStateOf([kody("completed", "success")], none, true, unreported()).checks, "none", "nor is Kody");
+assert.equal(checkStateOf([kody("completed", "success")], none, true, unreported({ required: ["Kody Code Review"] })).checks, "none", "a base requiring only Kody's run, passed, has no CI");
+assert.equal(checkStateOf([kody("in_progress", null)], none, true, unreported({ required: ["Kody Code Review"] })).checks, "pending", "until that run passes it is pending");
 assert.equal(checkStateOf([], none, true, unreported({ pushedAt: NOW - GRACE + 1 })).checks, "pending", "inside the grace period CI may still start");
 assert.equal(checkStateOf([], none, true, unreported({ required: ["ci"] })).checks, "pending", "a required check that never reported is pending, never none");
 assert.equal(checkStateOf([], none, false, unreported()).checks, "pending", "an incomplete listing is never none");
@@ -349,6 +357,15 @@ const kodyBody = (severity: string | null, category = "Bug") =>
     `![${category}](https://img.shields.io/badge/${category}-blue)`,
     ...(severity ? [`![${severity}](https://img.shields.io/badge/severity_level-${severity}-red)`] : []),
   ].join(" ") + "\n\n<!-- kody-codereview -->\n\nx";
+assert.equal(
+  reviewsOf(
+    { bugbot: PENDING, kody: { state: "reviewed" } },
+    graph([thread("kody-ai", `${kodyBody(null)}\n\n![low](https://img.shields.io/badge/severity_level-low-red)`)]),
+    ["kody"],
+  ).kody!.findings[0]!.severity,
+  null,
+  "a severity badge below the first line is quoted, not the finding's",
+);
 {
   const reviewed = { bugbot: { state: "reviewed" }, kody: { state: "reviewed" } } as const;
   const threads = graph([
