@@ -558,8 +558,9 @@ async function reapOnboarding(rows: readonly RepoSettingsRow[]) {
 }
 
 /**
- * Sets required_reviewers from each recipe PR still watched: [bugbot] once Bugbot has a check run on it,
- * [] once noCiGraceMinutes passed without one. A probe the row no longer holds writes nothing.
+ * Adds bugbot to required_reviewers for each recipe PR still watched once Bugbot has a check run on it,
+ * removes it once noCiGraceMinutes passed without one. Every other reviewer stays as it was.
+ * A probe the row no longer holds writes nothing.
  */
 async function probeBugbot(rows: readonly RepoSettingsRow[]) {
   const graceMs = config.factory.noCiGraceMinutes * 60_000;
@@ -573,13 +574,14 @@ async function probeBugbot(rows: readonly RepoSettingsRow[]) {
       const set = await db.transaction(async (tx) => {
         const [current] = await tx.select().from(repoSettings).where(eq(repoSettings.repo, row.repo)).for("update");
         const detail = parseDetail(current?.onboarding_detail);
-        if (detail.bugbotProbe?.pr !== probe.pr || detail.bugbotProbe.since !== probe.since) return false;
-        await tx.update(repoSettings).set({ required_reviewers: verdict ? ["bugbot"] : [], onboarding_detail: { ...detail, bugbotProbe: undefined } }).where(eq(repoSettings.repo, row.repo));
-        return true;
+        if (!current || detail.bugbotProbe?.pr !== probe.pr || detail.bugbotProbe.since !== probe.since) return undefined;
+        const required = [...current.required_reviewers.filter((name) => name !== "bugbot"), ...(verdict ? ["bugbot"] : [])];
+        await tx.update(repoSettings).set({ required_reviewers: required, onboarding_detail: { ...detail, bugbotProbe: undefined } }).where(eq(repoSettings.repo, row.repo));
+        return required;
       });
       if (!set) continue;
-      log("onboarding:bugbot", { repo: row.repo, requiredReviewers: verdict ? ["bugbot"] : [], pr: probe.pr });
-      results.push({ repo: row.repo, requiredReviewers: verdict ? ["bugbot"] : [] });
+      log("onboarding:bugbot", { repo: row.repo, requiredReviewers: set, pr: probe.pr });
+      results.push({ repo: row.repo, requiredReviewers: set });
     } catch (error) {
       results.push({ repo: row.repo, error: message(error) });
     }

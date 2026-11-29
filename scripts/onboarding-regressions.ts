@@ -398,6 +398,19 @@ try {
   bugbotOn.add(bugbotPr);
   await runner.advanceOnboarding({ only: await ours() });
   assert.deepEqual([(await row(BUGBOT)).required_reviewers, (await detail(BUGBOT)).bugbotProbe], [["bugbot"], undefined], "a Bugbot run on the recipe PR makes Bugbot required at once");
+  // The probe adds or removes only bugbot: a reviewer it does not know stays, in place.
+  const KEPT_ON = `${NS}/kept-on`;
+  const keptOnPr = `https://github.com/${KEPT_ON}/pull/4`;
+  await insert(KEPT_ON, "needs_input", { bugbotProbe: { pr: keptOnPr, since: new Date().toISOString() } });
+  await db.update(repoSettings).set({ required_reviewers: ["retired-bot"] }).where(eq(repoSettings.repo, KEPT_ON));
+  bugbotOn.add(keptOnPr);
+  await runner.advanceOnboarding({ only: await ours() });
+  assert.deepEqual((await row(KEPT_ON)).required_reviewers, ["retired-bot", "bugbot"], "Bugbot found: bugbot joins the list and the other reviewer stays");
+  const KEPT_OFF = `${NS}/kept-off`;
+  await insert(KEPT_OFF, "needs_input", { bugbotProbe: { pr: `https://github.com/${KEPT_OFF}/pull/5`, since: new Date(0).toISOString() } });
+  await db.update(repoSettings).set({ required_reviewers: ["retired-bot", "bugbot"] }).where(eq(repoSettings.repo, KEPT_OFF));
+  await runner.advanceOnboarding({ only: await ours() });
+  assert.deepEqual((await row(KEPT_OFF)).required_reviewers, ["retired-bot"], "Bugbot absent: only bugbot leaves the list");
   assert.equal(onboarding.bugbotVerdict(false, new Date(0).toISOString(), 5 * 60_000 - 1, 5 * 60_000), undefined);
   assert.equal(onboarding.bugbotVerdict(false, new Date(0).toISOString(), 5 * 60_000, 5 * 60_000), false);
 
