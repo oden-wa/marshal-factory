@@ -19,7 +19,7 @@ const { ingest } = await import("../lib/ingest");
 const { hosts } = await import("../lib/host");
 const { github, bugbotReportOf, checkStateOf, pullsClient } = await import("../lib/github/pulls");
 const { parseAssessment } = await import("../lib/assessment");
-const { decideMerge, DEFAULT_POLICY, noCiReason } = await import("../lib/merge-decision");
+const { decideMerge, DEFAULT_POLICY, noCiReason, reviewSummary } = await import("../lib/merge-decision");
 const { globToRegExp } = await import("../lib/globs");
 const { readRepoSettings, resolvePolicy, writeRepoAutonomy } = await import("../lib/settings");
 const { decideMerges, RECHECK_MS } = await import("../runner/merge-decision");
@@ -150,6 +150,13 @@ handsOver({ pr: facts({ checks: "failure" }) }, /チェックが失敗しまし�
 handsOver({ pr: facts({ mergeable: "conflicting" }) }, /コンフリクト/, "a conflict");
 handsOver({ pr: facts({ bugbot: { review: { state: "reviewed" }, findings: [{ severity: "medium", resolved: false }] } }) }, /未解決の medium または high の指摘が 1 件あります/, "an open Bugbot finding");
 assert.equal(decideMerge(input({ pr: facts({ bugbot: { review: { state: "reviewed" }, findings: [{ severity: "high", resolved: true }, { severity: "low", resolved: false }] } }) })).outcome, "merge", "resolved and low findings pass");
+// A thread stays open across pushes, so a run still pending keeps the findings of the last one: they hold the PR and show in the summary.
+handsOver({ pr: facts({ bugbot: { review: { state: "pending" }, findings: [{ severity: "high", resolved: false }] } }) }, /未解決の medium または high の指摘が 1 件あります/, "an open finding while Bugbot is pending again");
+assert.deepEqual(
+  reviewSummary(facts({ bugbot: { review: { state: "pending" }, findings: [{ severity: "high", resolved: false }, { severity: "low", resolved: true }] } })).bugbot,
+  { state: "pending", high: 1, medium: 0, low: 0, resolved: 1 },
+  "and the summary counts them while pending",
+);
 // Size, retries, a branch behind its base, migrations and major bumps are the agent's and GitHub's to judge, not hard limits.
 const mergesAlone = (pr: PrFacts, why: string) => assert.deepEqual(decideMerge(input({ pr })), { outcome: "merge", reasons: [] }, why);
 mergesAlone(facts({ files: [{ path: "a.ts", additions: 200, deletions: 103 }] }), "a 303-line pull request");
