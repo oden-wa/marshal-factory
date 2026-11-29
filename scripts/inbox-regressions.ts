@@ -105,7 +105,7 @@ assert.deepEqual(
   reviewSummary({
     headSha: "h1",
     files: [{ path: "a.ts", additions: 3, deletions: 1 }],
-    bugbot: { review: { state: "reviewed" }, findings: [{ severity: "high", resolved: false }, { severity: "low", resolved: false }, { severity: "medium", resolved: true }] },
+    reviews: { bugbot: { state: "reviewed", findings: [{ id: "t1", severity: "high", category: null, open: true, where: { path: "a.ts", line: 1, outdated: false } }, { id: "t2", severity: "low", category: null, open: true, where: { path: "a.ts", line: 1, outdated: false } }, { id: "t3", severity: "medium", category: null, open: false, where: { path: "a.ts", line: 1, outdated: false } }] } },
   }),
   { headSha: "h1", files: [{ path: "a.ts", additions: 3, deletions: 1 }], fileCount: 1, bugbot: { state: "reviewed", high: 1, medium: 0, low: 1, resolved: 1 } },
   "the summary keeps counts, not patches",
@@ -194,7 +194,7 @@ const server = await serve(0, async (request) => {
   if (/^\/repos\/[^/]+\/[^/]+\/branches\/main$/.test(path)) return Response.json({ message: "Resource not accessible by integration" }, { status: 403 });
   if (/^\/repos\/[^/]+\/[^/]+\/rules\/branches\/main$/.test(path)) return Response.json({ message: "Not Found" }, { status: 404 });
   if (path === "/graphql") {
-    const finding = { isResolved: false, comments: { nodes: [{ author: { login: "cursor" }, body: "**High Severity** bug" }] } };
+    const finding = { id: "PRRT_1", isResolved: false, isOutdated: false, path: "src/a.ts", line: 3, resolvedBy: null, comments: { nodes: [{ author: { login: "cursor" }, body: "**High Severity** bug" }] } };
     return Response.json({ data: { repository: { pullRequest: { reviewThreads: { nodes: [finding] } } } } });
   }
   if (/\/issues\/\d+\/comments$/.test(path)) return request.method === "GET" ? Response.json([]) : Response.json({}, { status: 201 });

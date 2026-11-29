@@ -8,6 +8,7 @@ import { executionSchema, type Execution } from "@/lib/execution";
 import type { Harness } from "@/lib/harness";
 import { autonomySchema } from "@/lib/merge-decision";
 import { displayName, REPO_NAME, repoName } from "@/lib/repo-name";
+import { REVIEWERS } from "@/lib/reviewers";
 import type { EffectiveHarness, SettingsOutcome } from "@/lib/settings";
 import { OVERRIDE_GROUPS, type SourceOverrides } from "@/lib/ticket-overrides";
 
@@ -169,7 +170,7 @@ export const repositoryInputSchema = z.object({
   provider: z.string().trim().min(1).nullable(),
   execution: executionSchema.nullable(),
   autonomy: autonomySchema,
-  requireBugbot: z.boolean({ error: "Say whether pull requests wait for Bugbot." }),
+  requiredReviewers: z.array(z.enum(REVIEWERS), { error: "Say which reviewers pull requests wait for." }),
 });
 export type RepositoryInput = z.input<typeof repositoryInputSchema>;
 export type RepositoryChoice = z.output<typeof repositoryInputSchema>;
@@ -186,7 +187,7 @@ export async function writeRepository(database: Db, choice: RepositoryChoice, by
       provider: choice.provider,
       execution: choice.execution,
       autonomy: choice.autonomy,
-      require_bugbot: choice.requireBugbot,
+      required_reviewers: [...new Set(choice.requiredReviewers)],
       updated_at: at,
       updated_by: by,
     })

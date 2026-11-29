@@ -22,6 +22,7 @@ import { parseInventory, rebuildText, reportedDrift, reportedHarnesses, reported
 import { AUTONOMY_LABELS, AUTONOMY_LEVELS, type Autonomy } from "@/lib/merge-decision";
 import { parseDetail, repoImage, type LocalCheckout } from "@/lib/onboarding";
 import { displayName } from "@/lib/repo-name";
+import { REVIEWERS, REVIEWER_LABELS, type Reviewer } from "@/lib/reviewers";
 import type { RepoStats } from "@/lib/repositories";
 import { RUNS_ON_LABELS } from "@/lib/ticket-overrides";
 import { cn } from "@/lib/utils";
@@ -168,6 +169,11 @@ function Row({ entry, open, cursor, onFocus }: { entry: Entry; open: boolean; cu
   );
 }
 
+const REVIEWER_HELP: Record<Reviewer, string> = {
+  bugbot:
+    "A pull request waits for Bugbot's review and doesn't merge on its own with an unresolved medium or high finding. Turn it off for a repo without Bugbot, so the factory neither waits for its review nor reads its findings.",
+};
+
 function Detail({ entry, harnesses, panelTakesSecrets }: { entry: Entry; harnesses: readonly Harness[]; panelTakesSecrets: boolean }) {
   const router = useRouter();
   const { row, stats, places } = entry;
@@ -176,7 +182,7 @@ function Detail({ entry, harnesses, panelTakesSecrets }: { entry: Entry; harness
   const [provider, setProvider] = useState(row.provider ?? SETTINGS_DEFAULT);
   const [execution, setExecution] = useState<Execution | typeof SETTINGS_DEFAULT>(row.execution ?? SETTINGS_DEFAULT);
   const [autonomy, setAutonomy] = useState<Autonomy>(row.autonomy);
-  const [requireBugbot, setRequireBugbot] = useState(row.require_bugbot);
+  const [requiredReviewers, setRequiredReviewers] = useState<Reviewer[]>(row.required_reviewers);
   const [failure, setFailure] = useState<string | null>(null);
   const [savedNow, setSavedNow] = useState(false);
   const [pending, startTransition] = useTransition();
@@ -214,7 +220,7 @@ function Detail({ entry, harnesses, panelTakesSecrets }: { entry: Entry; harness
         provider: provider === SETTINGS_DEFAULT ? null : provider,
         execution: execution === SETTINGS_DEFAULT ? null : execution,
         autonomy,
-        requireBugbot,
+        requiredReviewers,
       }),
     );
   };
@@ -338,15 +344,18 @@ function Detail({ entry, harnesses, panelTakesSecrets }: { entry: Entry; harness
             </Select>
             <FieldDescription>{AUTONOMY_HELP[autonomy]}</FieldDescription>
           </Field>
-          <Field>
-            <FieldLabel>
-              <Switch checked={requireBugbot} onCheckedChange={setRequireBugbot} />
-              Require Bugbot review
-            </FieldLabel>
-            <FieldDescription>
-              A pull request waits for Bugbot&apos;s review and doesn&apos;t merge on its own with an unresolved medium or high finding. Turn it off for a repo without Bugbot, so the factory neither waits for its review nor reads its findings.
-            </FieldDescription>
-          </Field>
+          {REVIEWERS.map((reviewer) => (
+            <Field key={reviewer}>
+              <FieldLabel>
+                <Switch
+                  checked={requiredReviewers.includes(reviewer)}
+                  onCheckedChange={(on) => setRequiredReviewers((current) => (on ? [...current.filter((r) => r !== reviewer), reviewer] : current.filter((r) => r !== reviewer)))}
+                />
+                Require {REVIEWER_LABELS[reviewer]} review
+              </FieldLabel>
+              <FieldDescription>{REVIEWER_HELP[reviewer]}</FieldDescription>
+            </Field>
+          ))}
           {failure && (
             <p role="alert" className="text-sm text-destructive">
               {failure}

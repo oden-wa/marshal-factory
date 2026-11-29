@@ -19,6 +19,7 @@ import type { AssessmentInput } from "../lib/assessment";
 import type { CheckSource, EvidenceCheck, EvidenceSummary, Producer } from "../lib/evidence";
 import { DEFAULT_EXECUTION, type Execution } from "../lib/execution";
 import type { Autonomy, MergeDecision } from "../lib/merge-decision";
+import type { Reviewer } from "../lib/reviewers";
 import type { NotificationConfig } from "../lib/notifications";
 import type { ScreenshotType } from "../lib/screenshots";
 import { ONBOARDING_STATES, type OnboardingDetail } from "../lib/onboarding";
@@ -421,8 +422,8 @@ export const repoSettings = pgTable(
     protected_paths: jsonb("protected_paths").$type<string[]>(),
     /** Most additions plus deletions a PR may have to merge on its own; null means the default. */
     max_changed_lines: integer("max_changed_lines"),
-    /** Whether a PR waits for and is held to Bugbot's review; false for a repo without Bugbot. */
-    require_bugbot: boolean("require_bugbot").notNull().default(true),
+    /** The reviewers a PR waits for and is held to before it merges on its own; empty for a repo with none. */
+    required_reviewers: text("required_reviewers").array().$type<Reviewer[]>().notNull().default(sql`ARRAY['bugbot']::text[]`),
     /** Where onboarding stands (lib/onboarding.ts); null for a repo registered before onboarding existed. */
     onboarding_state: onboardingState("onboarding_state"),
     /** The recipe, its PR, check results, secret names (never values), the warm image and any run in flight. */

@@ -2,7 +2,8 @@ import "./test-guard";
 import assert from "node:assert/strict";
 import { eq, inArray, like } from "drizzle-orm";
 import type { MergeAssessment } from "../lib/assessment";
-import type { DecisionInput, PrFacts } from "../lib/merge-decision";
+import type { BugbotReview, DecisionInput, PrFacts } from "../lib/merge-decision";
+import type { ReviewerReport } from "../lib/reviewers";
 
 const OWNER = "owner@example.com";
 process.env.FACTORY_OWNER_EMAILS = OWNER;
@@ -16,7 +17,7 @@ const { TEST_MACHINE_ID } = await import("../lib/config");
 const { eventSchema, stageReportSchema } = await import("../lib/events");
 const { ingest } = await import("../lib/ingest");
 const { hosts } = await import("../lib/host");
-const { github, bugbotFindingsOf, checkStateOf, pullsClient } = await import("../lib/github/pulls");
+const { github, bugbotReportOf, checkStateOf, pullsClient } = await import("../lib/github/pulls");
 const { parseAssessment } = await import("../lib/assessment");
 const { decideMerge, DEFAULT_POLICY, noCiReason } = await import("../lib/merge-decision");
 const { globToRegExp } = await import("../lib/globs");
@@ -86,11 +87,17 @@ assert.ok(!globToRegExp("*.ts").test("a/b.ts") && globToRegExp("*.ts").test("b.t
 
 // --- decideMerge
 const NOW = 1_800_000_000_000;
-const facts = (over: Partial<PrFacts> = {}): PrFacts => ({
+// The cases below state Bugbot's run and findings as they always have; this builds the ReviewerReport from them.
+type BugbotFacts = { review: BugbotReview; findings: { severity: "high" | "medium" | "low"; resolved: boolean }[] };
+const bugbotReport = ({ review, findings }: BugbotFacts): ReviewerReport => {
+  const all = findings.map((f, i) => ({ id: `t${i}`, severity: f.severity, category: null, open: !f.resolved, where: { path: "src/list.tsx", line: 1, outdated: false } }));
+  return review.state === "failed" ? { state: "failed", why: review.conclusion, findings: all } : review.state === "pending" ? { state: "pending", why: "no finished run", findings: all } : { state: "reviewed", findings: all };
+};
+const facts = ({ bugbot = { review: { state: "reviewed" }, findings: [] }, ...over }: Partial<PrFacts> & { bugbot?: BugbotFacts } = {}): PrFacts => ({
   headSha: "h1",
   mergeable: "mergeable",
   checks: "success",
-  bugbot: { review: { state: "reviewed" }, findings: [] },
+  reviews: { bugbot: bugbotReport(bugbot) },
   files: [{ path: "src/list.tsx", additions: 10, deletions: 2 }],
   ...over,
 });
@@ -209,7 +216,7 @@ assert.deepEqual(
 );
 
 // --- Require Bugbot review off: Bugbot is neither awaited nor read
-const noBugbot = { policy: { ...DEFAULT_POLICY, autonomy: "auto" as const, requireBugbot: false } };
+const noBugbot = { policy: { ...DEFAULT_POLICY, autonomy: "auto" as const, requiredReviewers: [] } };
 assert.deepEqual(decideMerge(input({ ...noBugbot, pr: facts({ checks: "none", bugbot: { review: { state: "pending" }, findings: [] } }) })), { outcome: "merge", reasons: [noCiReason("h1")] }, "no waiting for a Bugbot that never comes");
 assert.equal(decideMerge(input({ ...noBugbot, pr: facts({ bugbot: { review: { state: "pending" }, findings: [] } }), headSeenAt: NOW - 61 * 60_000 })).outcome, "merge", "and no timeout for it");
 assert.equal(decideMerge(input({ ...noBugbot, pr: facts({ bugbot: { review: { state: "failed", conclusion: "timed_out" }, findings: [{ severity: "high", resolved: false }] } }) })).outcome, "merge", "nor its findings");
@@ -244,11 +251,15 @@ assert.equal(checkStateOf([], none, false, unreported()).checks, "pending", "an 
 assert.equal(checkStateOf([run("ci", "completed", "failure")], none, true, unreported()).checks, "failure", "a reported check decides as before");
 assert.equal(checkStateOf([run("ci", "in_progress", null)], none, true, unreported()).checks, "pending");
 
-const thread = (login: string | null, body: string, isResolved = false) => ({ isResolved, comments: { nodes: [{ author: login ? { login } : null, body }] } });
+let threadId = 0;
+const thread = (login: string | null, body: string, isResolved = false) => ({ id: `PRRT_${++threadId}`, isResolved, isOutdated: false, path: "src/a.ts", line: 3, resolvedBy: isResolved ? { login: "owner" } : null, comments: { nodes: [{ author: login ? { login } : null, body }] } });
 const graph = (nodes: unknown[]) => ({ data: { repository: { pullRequest: { reviewThreads: { nodes } } } } });
+const legacyFindings = (report: ReviewerReport) => report.findings.map((f) => ({ severity: f.severity, resolved: !f.open }));
 assert.deepEqual(
-  bugbotFindingsOf(
-    graph([
+  legacyFindings(
+    bugbotReportOf(
+      { state: "reviewed" },
+      graph([
       thread("cursor", "### Bug\n\n**High Severity**\n\nx"),
       thread("cursor[bot]", "**Medium Severity** y", true),
       thread("cursor", "**Low Severity** z"),
@@ -256,6 +267,7 @@ assert.deepEqual(
       thread("cursor", "a note with no severity"),
       thread(null, "**High Severity** ghost"),
     ]),
+    ),
   ),
   [
     { severity: "high", resolved: false },
@@ -264,6 +276,12 @@ assert.deepEqual(
   ],
   "only Bugbot's threads with a stated severity count",
 );
+{
+  const [found] = bugbotReportOf({ state: "reviewed" }, graph([{ ...thread("cursor", "**High Severity**"), id: "PRRT_x", path: "lib/a.ts", line: null, isOutdated: true }])).findings;
+  assert.deepEqual(found, { id: "PRRT_x", severity: "high", category: null, open: true, where: { path: "lib/a.ts", line: null, outdated: true } }, "a finding says which thread, where, and whether the diff moved on");
+  assert.deepEqual(bugbotReportOf({ state: "pending" }, graph([thread("cursor", "**High Severity**")])).findings.length, 1, "a run still pending keeps what the last one found");
+  assert.deepEqual(bugbotReportOf({ state: "failed", conclusion: "timed_out" }, graph([])), { state: "failed", why: "timed_out", findings: [] });
+}
 
 const seen: string[] = [];
 const filePage = (n: number, from: number) => Array.from({ length: n }, (_, i) => ({ filename: `f${from + i}.ts`, additions: 1, deletions: 2 }));
@@ -321,8 +339,8 @@ try {
   assert.equal((await client.checkState("o/r", "ruled", { ...opts, baseRef: "ruled" })).checks, "pending", "and so does a ruleset's");
   assert.equal((await client.checkState("o/r", "old", opts)).checks, "pending", "without the base branch it never says none");
   assert.equal((await client.checkState("o/r", "h9", { ...opts, baseRef: "main" })).checks, "success", "a head with CI asks nothing more");
-  assert.deepEqual(await client.bugbotFindings("https://github.com/o/r/pull/9"), [{ severity: "high", resolved: false }]);
-  await assert.rejects(client.bugbotFindings("https://github.com/o/r/pull/10"), /GitHub GraphQL: Something went wrong/, "a GraphQL error is an error, not zero findings");
+  assert.deepEqual(legacyFindings(await client.readBugbot("https://github.com/o/r/pull/9", { state: "reviewed" })), [{ severity: "high", resolved: false }]);
+  await assert.rejects(client.readBugbot("https://github.com/o/r/pull/10", { state: "reviewed" }), /GitHub GraphQL: Something went wrong/, "a GraphQL error is an error, not zero findings");
 } finally {
   await stub.close();
 }
@@ -350,9 +368,9 @@ try {
   assert.deepEqual(resolvePolicy(await readRepoSettings(db), REPO), DEFAULT_POLICY, "an unset repo is off with the defaults");
   await writeRepoAutonomy(db, { repo: REPO, autonomy: "trial" }, OWNER, new Date());
   assert.deepEqual(resolvePolicy(await readRepoSettings(db), REPO), { ...DEFAULT_POLICY, autonomy: "trial" });
-  await db.update(repoSettings).set({ require_bugbot: false }).where(eq(repoSettings.repo, REPO));
-  assert.equal(resolvePolicy(await readRepoSettings(db), REPO).requireBugbot, false, "the repo's Require Bugbot review reaches its policy");
-  await db.update(repoSettings).set({ require_bugbot: true }).where(eq(repoSettings.repo, REPO));
+  await db.update(repoSettings).set({ required_reviewers: [] }).where(eq(repoSettings.repo, REPO));
+  assert.deepEqual(resolvePolicy(await readRepoSettings(db), REPO).requiredReviewers, [], "the repo's required reviewers reach its policy");
+  await db.update(repoSettings).set({ required_reviewers: ["bugbot"] }).where(eq(repoSettings.repo, REPO));
 
   // Ingest: the pr report's assessment lands on the job and stays in the event.
   const INGEST = await insert("INGEST", { stage: "verifying", stage_at: new Date(Date.now() - 60_000) });
@@ -387,7 +405,7 @@ try {
   github.pullFiles = async () => (calls.push("files"), [{ path: "src/list.tsx", additions: 5, deletions: 1 }]);
   let checks: "success" | "pending" = "success";
   github.checkState = async () => (calls.push("checks"), { checks, bugbot: { state: "reviewed" as const } });
-  github.bugbotFindings = async () => (calls.push("bugbot"), []);
+  github.readBugbot = async (_url, review) => (calls.push("bugbot"), bugbotReport({ review, findings: [] }));
   const labels = new Map<string, string[]>();
   SOURCES.linear.labels = async (job) => (calls.push(`labels ${job.key}`), labels.get(job.key) ?? ["factory"]);
   const commented: string[] = [];

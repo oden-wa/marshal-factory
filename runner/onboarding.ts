@@ -558,8 +558,8 @@ async function reapOnboarding(rows: readonly RepoSettingsRow[]) {
 }
 
 /**
- * Sets require_bugbot from each recipe PR still watched: true once Bugbot has a check run on it,
- * false once noCiGraceMinutes passed without one. A probe the row no longer holds writes nothing.
+ * Sets required_reviewers from each recipe PR still watched: [bugbot] once Bugbot has a check run on it,
+ * [] once noCiGraceMinutes passed without one. A probe the row no longer holds writes nothing.
  */
 async function probeBugbot(rows: readonly RepoSettingsRow[]) {
   const graceMs = config.factory.noCiGraceMinutes * 60_000;
@@ -574,12 +574,12 @@ async function probeBugbot(rows: readonly RepoSettingsRow[]) {
         const [current] = await tx.select().from(repoSettings).where(eq(repoSettings.repo, row.repo)).for("update");
         const detail = parseDetail(current?.onboarding_detail);
         if (detail.bugbotProbe?.pr !== probe.pr || detail.bugbotProbe.since !== probe.since) return false;
-        await tx.update(repoSettings).set({ require_bugbot: verdict, onboarding_detail: { ...detail, bugbotProbe: undefined } }).where(eq(repoSettings.repo, row.repo));
+        await tx.update(repoSettings).set({ required_reviewers: verdict ? ["bugbot"] : [], onboarding_detail: { ...detail, bugbotProbe: undefined } }).where(eq(repoSettings.repo, row.repo));
         return true;
       });
       if (!set) continue;
-      log("onboarding:bugbot", { repo: row.repo, requireBugbot: verdict, pr: probe.pr });
-      results.push({ repo: row.repo, requireBugbot: verdict });
+      log("onboarding:bugbot", { repo: row.repo, requiredReviewers: verdict ? ["bugbot"] : [], pr: probe.pr });
+      results.push({ repo: row.repo, requiredReviewers: verdict ? ["bugbot"] : [] });
     } catch (error) {
       results.push({ repo: row.repo, error: message(error) });
     }
