@@ -19,9 +19,12 @@ export const CHECKS_TIMEOUT_MS = 60 * 60_000;
 export const DEFAULT_NO_CI_GRACE_MS = 5 * 60_000;
 export const REVIEW_LABEL = "review";
 
-/** A reviewer the repo does not require is neither awaited nor held against the PR. */
-export type RepoPolicy = { autonomy: Autonomy; requiredReviewers: Reviewer[] };
-export const DEFAULT_POLICY: RepoPolicy = { autonomy: "off", requiredReviewers: ["bugbot"] };
+/**
+ * A reviewer the repo does not require is neither awaited nor held against the PR. A saved name this
+ * build cannot read (unknownReviewers) hands the PR over rather than letting it merge unreviewed.
+ */
+export type RepoPolicy = { autonomy: Autonomy; requiredReviewers: Reviewer[]; unknownReviewers: string[] };
+export const DEFAULT_POLICY: RepoPolicy = { autonomy: "off", requiredReviewers: ["bugbot"], unknownReviewers: [] };
 
 export const MERGE_OUTCOMES = ["merge", "handover", "pending"] as const;
 export type MergeOutcome = (typeof MERGE_OUTCOMES)[number];
@@ -178,6 +181,7 @@ function hardLimits(input: DecisionInput, pr: PrFacts) {
     const open = report.findings.filter((f) => blocks(reviewer, f));
     if (open.length > 0) reasons.push(`${label} の未解決の medium または high の指摘が ${open.length} 件あります。`);
   }
+  for (const name of input.policy.unknownReviewers) reasons.push(`リポジトリの設定にある必須レビュアー「${name}」を、このファクトリーは読めません。リポジトリの設定を保存し直すと外れます。`);
   return reasons;
 }
 

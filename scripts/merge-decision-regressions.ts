@@ -222,6 +222,9 @@ assert.deepEqual(
   "the runner verifies the head itself, as with CI",
 );
 
+// --- A saved reviewer this build cannot read (left by a reverted change) hands over, naming it
+handsOver({ ...auto, policy: { ...auto.policy, unknownReviewers: ["retired-bot"] } }, /^リポジトリの設定にある必須レビュアー「retired-bot」を、このファクトリーは読めません。リポジトリの設定を保存し直すと外れます。$/, "an unreadable required reviewer never lets the PR merge");
+
 // --- Require Bugbot review off: Bugbot is neither awaited nor read
 const noBugbot = { policy: { ...DEFAULT_POLICY, autonomy: "auto" as const, requiredReviewers: [] } };
 assert.deepEqual(decideMerge(input({ ...noBugbot, pr: facts({ checks: "none", bugbot: { review: { state: "pending" }, findings: [] } }) })), { outcome: "merge", reasons: [noCiReason("h1")] }, "no waiting for a Bugbot that never comes");
@@ -377,6 +380,8 @@ try {
   assert.deepEqual(resolvePolicy(await readRepoSettings(db), REPO), { ...DEFAULT_POLICY, autonomy: "trial" });
   await db.update(repoSettings).set({ required_reviewers: [] }).where(eq(repoSettings.repo, REPO));
   assert.deepEqual(resolvePolicy(await readRepoSettings(db), REPO).requiredReviewers, [], "the repo's required reviewers reach its policy");
+  await db.update(repoSettings).set({ required_reviewers: ["bugbot", "retired-bot"] }).where(eq(repoSettings.repo, REPO));
+  assert.deepEqual(resolvePolicy(await readRepoSettings(db), REPO), { autonomy: "trial", requiredReviewers: ["bugbot"], unknownReviewers: ["retired-bot"] }, "a saved reviewer this build cannot read is kept apart, not dropped");
   await db.update(repoSettings).set({ required_reviewers: ["bugbot"] }).where(eq(repoSettings.repo, REPO));
 
   // Ingest: the pr report's assessment lands on the job and stays in the event.

@@ -22,7 +22,7 @@ import { parseInventory, rebuildText, reportedDrift, reportedHarnesses, reported
 import { AUTONOMY_LABELS, AUTONOMY_LEVELS, type Autonomy } from "@/lib/merge-decision";
 import { parseDetail, repoImage, type LocalCheckout } from "@/lib/onboarding";
 import { displayName } from "@/lib/repo-name";
-import { REVIEWERS, REVIEWER_LABELS, type Reviewer } from "@/lib/reviewers";
+import { isReviewer, REVIEWERS, REVIEWER_LABELS, type Reviewer } from "@/lib/reviewers";
 import type { RepoStats } from "@/lib/repositories";
 import { RUNS_ON_LABELS } from "@/lib/ticket-overrides";
 import { cn } from "@/lib/utils";
@@ -182,7 +182,7 @@ function Detail({ entry, harnesses, panelTakesSecrets }: { entry: Entry; harness
   const [provider, setProvider] = useState(row.provider ?? SETTINGS_DEFAULT);
   const [execution, setExecution] = useState<Execution | typeof SETTINGS_DEFAULT>(row.execution ?? SETTINGS_DEFAULT);
   const [autonomy, setAutonomy] = useState<Autonomy>(row.autonomy);
-  const [requiredReviewers, setRequiredReviewers] = useState<Reviewer[]>(row.required_reviewers);
+  const [requiredReviewers, setRequiredReviewers] = useState<Reviewer[]>(row.required_reviewers.filter(isReviewer));
   const [failure, setFailure] = useState<string | null>(null);
   const [savedNow, setSavedNow] = useState(false);
   const [pending, startTransition] = useTransition();
