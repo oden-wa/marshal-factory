@@ -19,7 +19,7 @@ const { ingest } = await import("../lib/ingest");
 const { hosts } = await import("../lib/host");
 const { github, reviewsOf, checkStateOf, pullsClient } = await import("../lib/github/pulls");
 const { parseAssessment } = await import("../lib/assessment");
-const { decideMerge, DEFAULT_POLICY, noCiReason, reviewSummary } = await import("../lib/merge-decision");
+const { decideMerge, DEFAULT_POLICY, mergeDecisionSchema, noCiReason, reviewSummary } = await import("../lib/merge-decision");
 const { globToRegExp } = await import("../lib/globs");
 const { readRepoSettings, resolvePolicy, writeRepoAutonomy } = await import("../lib/settings");
 const { decideMerges, RECHECK_MS } = await import("../runner/merge-decision");
@@ -59,6 +59,14 @@ reject({ ...prReport, assessment: assessment({ confidence: { confident: false, r
 reject({ ...prReport, assessment: { ...assessment(), confidence: undefined } }, "confidence is required");
 reject({ ...prReport, assessment: assessment({ interpretation: "x".repeat(2001) }) }, "an interpretation over the size limit");
 reject({ ...prReport, assessment: assessment({ assumptions: Array.from({ length: 13 }, () => "a") }) }, "too many assumptions");
+{
+  const dismissal = { reviewer: "kody", finding: "https://github.com/o/r/pull/1#discussion_r1", kind: "false-positive", reason: "The list is never empty here." } as const;
+  accept({ ...prReport, assessment: assessment({ dismissals: [dismissal] }) }, "a dismissal names its finding by URL");
+  reject({ ...prReport, assessment: assessment({ dismissals: Array.from({ length: 11 }, () => dismissal) }) }, "more than ten dismissals");
+  reject({ ...prReport, assessment: { ...assessment(), dismissals: [{ ...dismissal, finding: "PRRT_1" }] } }, "a dismissal naming a thread id");
+  reject({ ...prReport, assessment: { ...assessment(), dismissals: [{ ...dismissal, reviewer: "sonar" }] } }, "a dismissal for a reviewer the factory can't read");
+  assert.deepEqual(parseAssessment(assessment({ dismissals: [dismissal] }))?.dismissals, [dismissal], "the dismissals reach the decision");
+}
 // Agents started before the change report six checks; those still validate, with no "all six ok" rule.
 accept({ ...prReport, assessment: legacy() }, "the six-check shape");
 accept({ ...prReport, assessment: legacy({ checks: { ...legacy().checks, contained: { ok: false, note: "It expands the public API." } } }) }, "a six-check merge with a failed check");
@@ -91,7 +99,7 @@ const NOW = 1_800_000_000_000;
 type BugbotReview = { state: "pending" } | { state: "reviewed" } | { state: "failed"; conclusion: string };
 type BugbotFacts = { review: BugbotReview; findings: { severity: "high" | "medium" | "low"; resolved: boolean }[] };
 const bugbotReport = ({ review, findings }: BugbotFacts): ReviewerReport => {
-  const all = findings.map((f, i) => ({ id: `t${i}`, severity: f.severity, category: null, open: !f.resolved, where: { path: "src/list.tsx", line: 1, outdated: false } }));
+  const all = findings.map((f, i) => ({ id: `t${i}`, url: `https://github.com/o/r/pull/1#discussion_r${i}`, severity: f.severity, category: null, open: !f.resolved, where: { path: "src/list.tsx", line: 1, outdated: false } }));
   return review.state === "failed" ? { state: "failed", why: review.conclusion, findings: all } : review.state === "pending" ? { state: "pending", why: "no finished run", findings: all } : { state: "reviewed", findings: all };
 };
 const facts = ({ bugbot = { review: { state: "reviewed" }, findings: [] }, ...over }: Partial<PrFacts> & { bugbot?: BugbotFacts } = {}): PrFacts => ({
@@ -154,8 +162,8 @@ assert.equal(decideMerge(input({ pr: facts({ bugbot: { review: { state: "reviewe
 // A thread stays open across pushes, so a run still pending keeps the findings of the last one: they hold the PR and show in the summary.
 handsOver({ pr: facts({ bugbot: { review: { state: "pending" }, findings: [{ severity: "high", resolved: false }] } }) }, /未解決の指摘（low を除く）が 1 件あります/, "an open finding while Bugbot is pending again");
 assert.deepEqual(
-  reviewSummary(facts({ bugbot: { review: { state: "pending" }, findings: [{ severity: "high", resolved: false }, { severity: "low", resolved: true }] } })).bugbot,
-  { state: "pending", high: 1, medium: 0, low: 0, resolved: 1 },
+  reviewSummary(facts({ bugbot: { review: { state: "pending" }, findings: [{ severity: "high", resolved: false }, { severity: "low", resolved: true }] } }), input().policy, null).reviewers,
+  [{ reviewer: "bugbot", state: "pending", why: "no finished run", open: { critical: 0, high: 1, medium: 0, low: 0, unrated: 0 }, resolved: 1 }],
   "and the summary counts them while pending",
 );
 // Size, retries, a branch behind its base, migrations and major bumps are the agent's and GitHub's to judge, not hard limits.
@@ -238,7 +246,7 @@ handsOver({ ...auto, pr: facts({ checks: "none", bugbot: { review: { state: "pen
 const KODY_NONE = { state: "pending", why: "Kody has no run on the head" } as const;
 const kodyReport = (run: ReviewRun, findings: Partial<ReviewFinding>[] = []): ReviewerReport => ({
   ...run,
-  findings: findings.map((f, i) => ({ id: `k${i}`, severity: "high", category: "Bug", open: true, where: { path: "src/list.tsx", line: null, outdated: true }, ...f })),
+  findings: findings.map((f, i) => ({ id: `k${i}`, url: `https://github.com/o/r/pull/1#discussion_r${100 + i}`, severity: "high", category: "Bug", open: true, where: { path: "src/list.tsx", line: null, outdated: true }, ...f })),
 });
 const withKody = { policy: { ...DEFAULT_POLICY, autonomy: "auto" as const, requiredReviewers: ["kody"] as Reviewer[] } };
 const kodyPr = (report: ReviewerReport | undefined) => facts({ reviews: report ? { kody: report } : {} });
@@ -257,7 +265,79 @@ assert.equal(decideMerge(input({ ...withKody, pr: kodyPr(kodyReport({ state: "re
 assert.equal(
   decideMerge(input({ ...withKody, pr: facts({ reviews: { kody: kodyReport({ state: "reviewed" }), bugbot: bugbotReport({ review: { state: "pending" }, findings: [{ severity: "high", resolved: false }] }) } }) })).outcome,
   "merge",
-  "Bugbot read for the summary but not required neither holds nor waits",
+  "a Bugbot report the repo doesn't require neither holds nor waits",
+);
+
+// --- Dismissals
+const BOTH = { policy: { ...DEFAULT_POLICY, autonomy: "auto" as const, requiredReviewers: ["bugbot", "kody"] as Reviewer[] } };
+const findingUrl = (i: number) => `https://github.com/o/r/pull/1#discussion_r${i}`;
+const KODY_0 = findingUrl(100);
+const BUGBOT_0 = findingUrl(0);
+const dismiss = (reviewer: Reviewer, finding: string, kind: "false-positive" | "over-engineering" = "false-positive") => ({ reviewer, finding, kind, reason: "The list is never empty here." });
+const dismissing = (...dismissals: ReturnType<typeof dismiss>[]) => assessment({ dismissals });
+const bothPr = (kody: Partial<ReviewFinding>[], bugbot: BugbotFacts["findings"] = []) =>
+  facts({ reviews: { kody: kodyReport({ state: "reviewed" }, kody), bugbot: bugbotReport({ review: { state: "reviewed" }, findings: bugbot }) } });
+{
+  const mediums = bothPr([{ severity: "medium" }], [{ severity: "medium", resolved: false }]);
+  const both = dismissing(dismiss("kody", KODY_0), dismiss("bugbot", BUGBOT_0, "over-engineering"));
+  assert.deepEqual(decideMerge(input({ ...BOTH, pr: mediums, assessment: both })), { outcome: "merge", reasons: [] }, "dismissed findings stop blocking");
+  const closed = { critical: 0, high: 0, medium: 0, low: 0, unrated: 0 };
+  assert.deepEqual(
+    reviewSummary(mediums, BOTH.policy, both),
+    {
+      headSha: "h1",
+      files: [{ path: "src/list.tsx", additions: 10, deletions: 2 }],
+      fileCount: 1,
+      reviewers: [
+        { reviewer: "bugbot", state: "reviewed", open: closed, resolved: 0 },
+        { reviewer: "kody", state: "reviewed", open: closed, resolved: 0 },
+      ],
+      dismissed: [
+        { reviewer: "kody", url: KODY_0, severity: "medium", kind: "false-positive", reason: "The list is never empty here.", path: "src/list.tsx", line: null },
+        { reviewer: "bugbot", url: BUGBOT_0, severity: "medium", kind: "over-engineering", reason: "The list is never empty here.", path: "src/list.tsx", line: 1 },
+      ],
+    },
+    "the summary lists each dismissal with its thread and leaves it out of the open counts",
+  );
+  assert.equal(reviewSummary(mediums, BOTH.policy, dismissing(dismiss("kody", KODY_0), dismiss("kody", KODY_0))).dismissed.length, 1, "a finding dismissed twice counts once");
+  handsOver({ ...BOTH, pr: mediums, assessment: { ...unsure("Not sure the sort is stable."), dismissals: both.dismissals } }, /^Kody の未解決の指摘/, "a handover dismisses nothing");
+}
+handsOver({ ...BOTH, pr: bothPr([{ severity: "critical" }]), assessment: dismissing(dismiss("kody", KODY_0)) }, /^Kody の指摘（Bug、critical）はオーナーしか却下できません: /, "Kody critical is the owner's to dismiss");
+handsOver({ ...BOTH, pr: bothPr([{ severity: "medium", category: "SECURITY" }]), assessment: dismissing(dismiss("kody", KODY_0)) }, /^Kody の指摘（SECURITY、medium）はオーナーしか/, "so is a Security finding, in any case");
+handsOver({ ...BOTH, pr: bothPr([{ severity: null, category: null }]), assessment: dismissing(dismiss("kody", KODY_0)) }, /^Kody の指摘（重要度なし）はオーナーしか/, "and one without a severity");
+handsOver({ ...BOTH, pr: bothPr([], [{ severity: "high", resolved: false }]), assessment: dismissing(dismiss("bugbot", BUGBOT_0)) }, /^Bugbot の指摘（high）はオーナーしか/, "and Bugbot high");
+handsOver({ ...BOTH, pr: bothPr([{ severity: "medium" }]), assessment: dismissing(dismiss("kody", findingUrl(999))) }, /^エージェントが却下した指摘が Kody の指摘に見つかりません: /, "a URL that names no finding");
+handsOver(
+  { ...BOTH, pr: bothPr([{ severity: "medium" }, { severity: "critical" }]), assessment: dismissing(dismiss("kody", KODY_0), dismiss("kody", findingUrl(101))) },
+  /^Kody の未解決の指摘（low を除く）が 2 件あります。$/,
+  "one dismissal the agent may not make voids them all",
+);
+assert.deepEqual(
+  decideMerge(input({ ...withKody, pr: bothPr([], [{ severity: "high", resolved: false }]), assessment: dismissing(dismiss("bugbot", BUGBOT_0)) })),
+  { outcome: "merge", reasons: [] },
+  "a dismissal for a reviewer the repo doesn't require is passed over",
+);
+{
+  const low = bothPr([{ severity: "low" }]);
+  const lowDismissed = dismissing(dismiss("kody", KODY_0));
+  assert.deepEqual(decideMerge(input({ ...BOTH, pr: low, assessment: lowDismissed })), { outcome: "merge", reasons: [] }, "a dismissed low finding is passed over, not refused");
+  assert.deepEqual(reviewSummary(low, BOTH.policy, lowDismissed).dismissed, [], "and not listed as dismissed");
+}
+assert.deepEqual(
+  (({ outcome, review }) => ({ outcome, review }))(
+    mergeDecisionSchema.parse({
+      outcome: "merge",
+      autonomy: "auto",
+      reasons: [],
+      evaluatedAt: "2027-01-01T00:00:00.000Z",
+      headSha: "h1",
+      headSeenAt: null,
+      stageEventId: null,
+      review: { headSha: "h1", files: [], fileCount: 0, bugbot: { state: "reviewed", high: 0, medium: 0, low: 0, resolved: 0 } },
+    }),
+  ),
+  { outcome: "merge", review: undefined },
+  "a decision stored before reviewers were listed one by one still reads, without its review",
 );
 
 // --- GitHub parsing
@@ -329,7 +409,7 @@ const thread = (login: string | null, body: string, isResolved = false, resolver
   path: "src/a.ts",
   line: 3,
   resolvedBy: isResolved ? { login: resolver } : null,
-  comments: { nodes: [{ author: login ? { login } : null, body }] },
+  comments: { nodes: [{ author: login ? { login } : null, body, url: `https://github.com/o/r/pull/9#discussion_r${threadId}` }] },
 });
 const graph = (nodes: unknown[], hasNextPage = false) => ({ data: { repository: { pullRequest: { reviewThreads: { pageInfo: { hasNextPage }, nodes } } } } });
 const bugbotReportOf = (run: ReviewRun, json: unknown) => reviewsOf({ bugbot: run, kody: KODY_NONE }, json, ["bugbot"]).bugbot!;
@@ -357,7 +437,7 @@ assert.deepEqual(
 );
 {
   const [found] = bugbotReportOf({ state: "reviewed" }, graph([{ ...thread("cursor", "**High Severity**"), id: "PRRT_x", path: "lib/a.ts", line: null, isOutdated: true }])).findings;
-  assert.deepEqual(found, { id: "PRRT_x", severity: "high", category: null, open: true, where: { path: "lib/a.ts", line: null, outdated: true } }, "a finding says which thread, where, and whether the diff moved on");
+  assert.deepEqual(found, { id: "PRRT_x", url: `https://github.com/o/r/pull/9#discussion_r${threadId}`, severity: "high", category: null, open: true, where: { path: "lib/a.ts", line: null, outdated: true } }, "a finding says which thread, where, and whether the diff moved on");
   assert.deepEqual(bugbotReportOf(PENDING, graph([thread("cursor", "**High Severity**")])).findings.length, 1, "a run still pending keeps what the last one found");
   assert.deepEqual(bugbotReportOf({ state: "failed", why: "timed_out" }, graph([])), { state: "failed", why: "timed_out", findings: [] });
 }
@@ -619,7 +699,8 @@ try {
         headSha: "h1",
         fileCount: 1,
         files: [{ path: "src/list.tsx", additions: 5, deletions: 1 }],
-        bugbot: { state: "reviewed", high: 0, medium: 0, low: 0, resolved: 0 },
+        reviewers: [{ reviewer: "bugbot", state: "reviewed", open: { critical: 0, high: 0, medium: 0, low: 0, unrated: 0 }, resolved: 0 }],
+        dismissed: [],
       },
     },
   );
@@ -679,7 +760,7 @@ try {
   assert.deepEqual(await decideMerges({ only: [KODY], now: at(70) }), [`${KODY}:pending`]);
   assert.deepEqual((await row(KODY)).merge_decision!.reasons, ["待機中: Kody"]);
   assert.deepEqual(kodyAsked, [`${prUrl(10)} h1`], "asked for the head it skipped");
-  assert.ok(calls.includes("reviews bugbot,kody"), `Bugbot for the summary, Kody for the gate: ${JSON.stringify(calls)}`);
+  assert.ok(calls.includes("reviews kody"), `only the reviewers the repo requires are read: ${JSON.stringify(calls)}`);
   bases.set(prUrl(10), "feature");
   assert.deepEqual(await decideMerges({ only: [KODY], now: at(71) }), []);
   assert.equal(kodyAsked.length, 1, "a PR into another branch is not asked");

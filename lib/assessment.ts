@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { REVIEWERS } from "./reviewers";
 import { screenshotsInputSchema, type ScreenshotRef } from "./screenshots";
 
 // The agent's merge assessment, sent with stage pr. The agent recommends merge when it is confident
@@ -17,6 +18,18 @@ const confidenceSchema = z.object({
     .optional()
     .describe("Required when not confident: why, in one or two sentences, so the owner knows what to check."),
 });
+
+export const DISMISSALS_MAX = 10;
+
+export const DISMISSAL_KINDS = ["false-positive", "over-engineering"] as const;
+
+const dismissalSchema = z.object({
+  reviewer: z.enum(REVIEWERS).describe("The bot that posted the finding."),
+  finding: z.url().describe("The URL of the finding's first review comment."),
+  kind: z.enum(DISMISSAL_KINDS).describe("false-positive when the finding is wrong; over-engineering when it asks for more than the issue needs."),
+  reason: z.string().min(1).max(REASON_MAX).describe("Why, in one or two sentences the owner can check."),
+});
+export type Dismissal = z.infer<typeof dismissalSchema>;
 
 const LEGACY_CHECKS = ["interpretation", "proven", "contained", "reversible", "noTasteCalls", "noSurprises"] as const;
 const LEGACY_LABELS: Record<(typeof LEGACY_CHECKS)[number], string> = {
@@ -46,6 +59,13 @@ export const assessmentInputSchema = z
     screenshots: screenshotsInputSchema
       .optional()
       .describe("Browser screenshots of every page or screen you changed, as the playwright server saved them, each with a caption. Required when the change shows on a page."),
+    dismissals: z
+      .array(dismissalSchema)
+      .max(DISMISSALS_MAX)
+      .optional()
+      .describe(
+        "Open review findings you leave unfixed because you are sure they are wrong, at this head. List only findings that block the merge (not low); the factory skips them, records them on the PR and lets the owner see them. One it can't accept hands the PR over.",
+      ),
   })
   .refine((a) => a.confidence !== undefined || legacyFieldsSchema.safeParse(a).success, { message: "the assessment needs confidence", path: ["confidence"] })
   .refine((a) => a.confidence?.confident !== false || a.confidence.reason, { message: "say why you aren't confident in confidence.reason", path: ["confidence", "reason"] })
@@ -62,6 +82,7 @@ export type MergeAssessment = {
   confidence: { confident: boolean; reason?: string };
   notes?: string;
   screenshots?: ScreenshotRef[];
+  dismissals?: Dismissal[];
 };
 
 /** A six-check report: merge meant confident; a handover's failed checks, or else its review focus, are the reason. */
@@ -75,7 +96,13 @@ function fromLegacy(a: AssessmentInput, { checks, reviewFocus }: z.infer<typeof 
 
 /** A validated report in either shape, in the current one. */
 export function normalizeAssessment(a: AssessmentInput): MergeAssessment {
-  const base = { recommendation: a.recommendation, interpretation: a.interpretation, assumptions: a.assumptions, ...(a.screenshots?.length && { screenshots: a.screenshots }) };
+  const base = {
+    recommendation: a.recommendation,
+    interpretation: a.interpretation,
+    assumptions: a.assumptions,
+    ...(a.screenshots?.length && { screenshots: a.screenshots }),
+    ...(a.dismissals?.length && { dismissals: a.dismissals }),
+  };
   if (a.confidence) return { ...base, confidence: a.confidence, ...(a.notes && { notes: a.notes }) };
   return { ...base, ...fromLegacy(a, legacyFieldsSchema.parse(a)) };
 }

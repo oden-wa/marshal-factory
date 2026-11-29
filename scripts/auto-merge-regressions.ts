@@ -56,6 +56,16 @@ assert.equal(prCommentBody({ ...base, outcome: "pending", autonomy: "auto" }, as
 assert.equal(prCommentBody({ ...base, outcome: "merge", autonomy: "auto" }, assessment), null, "an auto merge speaks once it merged");
 assert.equal(sourceCommentBody({ ...base, outcome: "handover", autonomy: "off" }, "u"), null, "off says nothing");
 assert.match(prCommentBody({ ...base, outcome: "handover", autonomy: "trial", reasons: ["最新のコミットでチェックが失敗しました。"] }, null)!, /引き継ぎと判断（試行）。理由:\n\n- 最新のコミットでチェックが失敗しました。/);
+{
+  const dismissed = { reviewer: "kody", url: "https://github.com/o/r/pull/1#discussion_r7", severity: "medium", kind: "false-positive", reason: "The list is never empty here.", path: "src/list.tsx", line: null } as const;
+  const review = { headSha: "h", files: [], fileCount: 0, reviewers: [], dismissed: [dismissed] };
+  assert.match(
+    prCommentBody({ ...base, outcome: "merge", autonomy: "trial", review }, assessment)!,
+    /\*\*却下した指摘\*\*\n\n- \[Kody · medium\]\(https:\/\/github\.com\/o\/r\/pull\/1#discussion_r7\) `src\/list\.tsx` 誤検知: The list is never empty here\./,
+    "a merge lists each finding the agent dismissed, linked to its thread",
+  );
+  assert.doesNotMatch(prCommentBody({ ...base, outcome: "merge", autonomy: "trial" }, assessment)!, /却下した指摘/, "and says nothing of dismissals when there were none");
+}
 
 // --- fake GitHub
 type Pull = {

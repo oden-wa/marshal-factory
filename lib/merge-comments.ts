@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import type { MergeAssessment } from "./assessment";
 import { shortSha } from "./evidence";
 import type { MergeDecision } from "./merge-decision";
+import { REVIEWER_LABELS } from "./reviewers";
 
 // The comments a merge decision leaves on its PR and in its source. Each body follows from the
 // decision alone, so the runner posts one only when its fingerprint changes.
@@ -24,6 +25,17 @@ function assessmentBlock(assessment: MergeAssessment | null) {
     `**確信度**\n\n${confidenceLine(assessment)}`,
     assessment.notes ? `**補足**\n\n${assessment.notes}` : "",
   ];
+}
+
+const KIND_LABELS = { "false-positive": "誤検知", "over-engineering": "過剰な指摘" } as const;
+
+function dismissedBlock({ review }: MergeDecision) {
+  if (!review?.dismissed.length) return "";
+  const items = review.dismissed.map(({ reviewer, url, severity, kind, reason, path, line }) => {
+    const where = line === null ? path : `${path}:${line}`;
+    return `[${REVIEWER_LABELS[reviewer]} · ${severity ?? "重要度なし"}](${url}) \`${where}\` ${KIND_LABELS[kind]}: ${reason}`;
+  });
+  return `**却下した指摘**\n\n${bullets(items)}`;
 }
 
 function watchLine({ watch, merged }: MergeDecision) {
@@ -54,13 +66,13 @@ function evidenceLine({ evidence }: MergeDecision) {
 /** The PR comment for the decision, or null when it has nothing to say there yet. */
 export function prCommentBody(decision: MergeDecision, assessment: MergeAssessment | null): string | null {
   const parts = (() => {
-    if (decision.merged) return ["✅ ファクトリーがマージしました", evidenceLine(decision), watchLine(decision), ...assessmentBlock(assessment)];
+    if (decision.merged) return ["✅ ファクトリーがマージしました", evidenceLine(decision), watchLine(decision), dismissedBlock(decision), ...assessmentBlock(assessment)];
     if (decision.autonomy === "off") return null;
     switch (decision.outcome) {
       case "pending":
         return null;
       case "merge":
-        return decision.autonomy === "trial" ? ["マージ可と判断（試行）", evidenceLine(decision), ...assessmentBlock(assessment)] : null;
+        return decision.autonomy === "trial" ? ["マージ可と判断（試行）", evidenceLine(decision), dismissedBlock(decision), ...assessmentBlock(assessment)] : null;
       case "handover":
         if (decision.autonomy === "trial") return [`引き継ぎと判断（試行）。理由:\n\n${bullets(decision.reasons)}`];
         return [
