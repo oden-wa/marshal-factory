@@ -1,10 +1,10 @@
 // The review bots a repo may require before the factory merges its PRs on its own. A reviewer is
 // selectable only once the gate can read it: add its name here together with its reader.
 
-export const REVIEWERS = ["bugbot"] as const;
+export const REVIEWERS = ["bugbot", "kody"] as const;
 export type Reviewer = (typeof REVIEWERS)[number];
 
-export const REVIEWER_LABELS: Record<Reviewer, string> = { bugbot: "Bugbot" };
+export const REVIEWER_LABELS: Record<Reviewer, string> = { bugbot: "Bugbot", kody: "Kody" };
 
 export const isReviewer = (value: string): value is Reviewer => (REVIEWERS as readonly string[]).includes(value);
 
@@ -22,21 +22,25 @@ export type ReviewFinding = {
   where: { path: string; line: number | null; outdated: boolean };
 };
 
+/** A reviewer's check run on the head. Skipped is a run that did not review this head. */
+export type ReviewRun =
+  | { state: "pending"; why: string }
+  | { state: "skipped"; why: string }
+  | { state: "failed"; why: string }
+  | { state: "reviewed" };
+
 /**
  * A reviewer's run on the head and every finding it has on the PR. Findings ride along in every
  * state: a thread stays open across pushes, so a new run still pending (or failed) must not hide
  * what the last one found.
  */
-export type ReviewerReport = { findings: ReviewFinding[] } & (
-  | { state: "pending"; why: string }
-  | { state: "failed"; why: string }
-  | { state: "reviewed" }
-);
+export type ReviewerReport = ReviewRun & { findings: ReviewFinding[] };
 
-/** Whether an open finding stops the merge. Bugbot: anything but Low. */
+/** Whether an open finding stops the merge: anything but Low, so a finding without a badge does too. */
 export function blocks(reviewer: Reviewer, finding: ReviewFinding): boolean {
   switch (reviewer) {
     case "bugbot":
+    case "kody":
       return finding.open && finding.severity !== "low";
     default: {
       const never: never = reviewer;

@@ -346,10 +346,10 @@ try {
   await pr(GONE, { sandbox_id: "sb-evidence-gone" });
   await pr(LOCAL, { execution: "local" });
   await pr(TRIAL, { sandbox_id: "sb-evidence-trial", pr_url: `https://github.com/${TRIAL_REPO}/pull/1` });
-  github.pullDetail = async (url) => ({ state: "open", mergeable: "mergeable", headSha: heads.get(byUrl.get(url)!)!, baseRef: "main" });
+  github.pullDetail = async (url) => ({ state: "open", mergeable: "mergeable", headSha: heads.get(byUrl.get(url)!)!, baseRef: "main", defaultBranch: "main" });
   github.pullFiles = async () => [{ path: "src/a.ts", additions: 1, deletions: 1 }];
-  github.checkState = async () => ({ checks: "success", bugbot: { state: "reviewed" } });
-  github.readBugbot = async () => ({ state: "reviewed", findings: [] });
+  github.checkState = async () => ({ checks: "success", reviewRuns: { bugbot: { state: "reviewed" }, kody: { state: "pending", why: "Kody has no run on the head" } } });
+  github.readReviews = async (_url, runs, reviewers) => Object.fromEntries(reviewers.map((r) => [r, { ...runs[r], findings: [] }]));
   github.upsertComment = async () => "created";
   github.mergeCandidate = async () => ({ state: "open", headSha: "moved", baseRef: "main", title: "t", number: 1, commits: 1, mergeCommitSha: null, mergedByBot: false });
   SOURCES.linear.labels = async () => ["factory"];

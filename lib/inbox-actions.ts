@@ -19,7 +19,7 @@ import {
   type InboxAction,
   type RetryDetail,
 } from "@/lib/inbox";
-import { mergeDecisionSchema, reviewSummary, type ReviewSummary } from "@/lib/merge-decision";
+import { INBOX_REVIEWER, mergeDecisionSchema, reviewSummary, type ReviewSummary } from "@/lib/merge-decision";
 import { createJob, type NewJobDeps } from "@/lib/new-job";
 import { parseJob } from "@/lib/sources";
 import type { Job, JobId } from "@/lib/sources/types";
@@ -303,7 +303,7 @@ export async function intentOutcome(deps: Pick<InboxDeps, "db" | "user">, intent
   return describeOutcome(intent.kind as (typeof INBOX_INTENTS)[number], intent.result);
 }
 
-export type ReviewDeps = Pick<InboxDeps, "db" | "user"> & { pulls: Pick<PullsClient, "pullDetail" | "pullFiles" | "checkState" | "readBugbot"> };
+export type ReviewDeps = Pick<InboxDeps, "db" | "user"> & { pulls: Pick<PullsClient, "pullDetail" | "pullFiles" | "checkState" | "readReviews"> };
 
 /**
  * The changed files and Bugbot's findings the inbox shows: what the runner stored with its decision
@@ -320,6 +320,6 @@ export async function inboxReview(deps: ReviewDeps, jobId: JobId): Promise<Revie
     deps.pulls.pullFiles(job.pr_url),
     deps.pulls.checkState(job.repo as RepoName, detail.headSha, { baseRef: detail.baseRef }),
   ]);
-  const bugbot = await deps.pulls.readBugbot(job.pr_url, state.bugbot);
-  return reviewSummary({ headSha: detail.headSha, files, reviews: { bugbot } });
+  const reviews = await deps.pulls.readReviews(job.pr_url, state.reviewRuns, [INBOX_REVIEWER]);
+  return reviewSummary({ headSha: detail.headSha, files, reviews });
 }

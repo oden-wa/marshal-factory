@@ -2,8 +2,8 @@ import "./test-guard";
 import assert from "node:assert/strict";
 import { eq, inArray, like } from "drizzle-orm";
 import type { MergeAssessment } from "../lib/assessment";
-import type { BugbotReview, DecisionInput, PrFacts } from "../lib/merge-decision";
-import type { ReviewerReport } from "../lib/reviewers";
+import type { DecisionInput, PrFacts } from "../lib/merge-decision";
+import type { Reviewer, ReviewerReport, ReviewFinding, ReviewRun } from "../lib/reviewers";
 
 const OWNER = "owner@example.com";
 process.env.FACTORY_OWNER_EMAILS = OWNER;
@@ -17,7 +17,7 @@ const { TEST_MACHINE_ID } = await import("../lib/config");
 const { eventSchema, stageReportSchema } = await import("../lib/events");
 const { ingest } = await import("../lib/ingest");
 const { hosts } = await import("../lib/host");
-const { github, bugbotReportOf, checkStateOf, pullsClient } = await import("../lib/github/pulls");
+const { github, reviewsOf, checkStateOf, pullsClient } = await import("../lib/github/pulls");
 const { parseAssessment } = await import("../lib/assessment");
 const { decideMerge, DEFAULT_POLICY, noCiReason, reviewSummary } = await import("../lib/merge-decision");
 const { globToRegExp } = await import("../lib/globs");
@@ -88,6 +88,7 @@ assert.ok(!globToRegExp("*.ts").test("a/b.ts") && globToRegExp("*.ts").test("b.t
 // --- decideMerge
 const NOW = 1_800_000_000_000;
 // The cases below state Bugbot's run and findings as they always have; this builds the ReviewerReport from them.
+type BugbotReview = { state: "pending" } | { state: "reviewed" } | { state: "failed"; conclusion: string };
 type BugbotFacts = { review: BugbotReview; findings: { severity: "high" | "medium" | "low"; resolved: boolean }[] };
 const bugbotReport = ({ review, findings }: BugbotFacts): ReviewerReport => {
   const all = findings.map((f, i) => ({ id: `t${i}`, severity: f.severity, category: null, open: !f.resolved, where: { path: "src/list.tsx", line: 1, outdated: false } }));
@@ -148,10 +149,10 @@ assert.deepEqual(
 handsOver({ labels: ["factory", "Review"] }, /"review" ラベル/, "the review label forces a handover");
 handsOver({ pr: facts({ checks: "failure" }) }, /チェックが失敗しました/, "a failed check");
 handsOver({ pr: facts({ mergeable: "conflicting" }) }, /コンフリクト/, "a conflict");
-handsOver({ pr: facts({ bugbot: { review: { state: "reviewed" }, findings: [{ severity: "medium", resolved: false }] } }) }, /未解決の medium または high の指摘が 1 件あります/, "an open Bugbot finding");
+handsOver({ pr: facts({ bugbot: { review: { state: "reviewed" }, findings: [{ severity: "medium", resolved: false }] } }) }, /未解決の指摘（low を除く）が 1 件あります/, "an open Bugbot finding");
 assert.equal(decideMerge(input({ pr: facts({ bugbot: { review: { state: "reviewed" }, findings: [{ severity: "high", resolved: true }, { severity: "low", resolved: false }] } }) })).outcome, "merge", "resolved and low findings pass");
 // A thread stays open across pushes, so a run still pending keeps the findings of the last one: they hold the PR and show in the summary.
-handsOver({ pr: facts({ bugbot: { review: { state: "pending" }, findings: [{ severity: "high", resolved: false }] } }) }, /未解決の medium または high の指摘が 1 件あります/, "an open finding while Bugbot is pending again");
+handsOver({ pr: facts({ bugbot: { review: { state: "pending" }, findings: [{ severity: "high", resolved: false }] } }) }, /未解決の指摘（low を除く）が 1 件あります/, "an open finding while Bugbot is pending again");
 assert.deepEqual(
   reviewSummary(facts({ bugbot: { review: { state: "pending" }, findings: [{ severity: "high", resolved: false }, { severity: "low", resolved: true }] } })).bugbot,
   { state: "pending", high: 1, medium: 0, low: 0, resolved: 1 },
@@ -233,15 +234,55 @@ assert.equal(decideMerge(input({ ...noBugbot, pr: facts({ bugbot: { review: { st
 assert.deepEqual(decideMerge(input({ ...auto, pr: facts({ checks: "none", bugbot: { review: { state: "pending" }, findings: [] } }) })), { outcome: "pending", reasons: ["待機中: Bugbot"] }, "required, Bugbot is still waited for");
 handsOver({ ...auto, pr: facts({ checks: "none", bugbot: { review: { state: "pending" }, findings: [] } }), headSeenAt: NOW - 61 * 60_000 }, /^60 分以内に終わりませんでした: Bugbot$/, "until the timeout");
 
+// --- Kody required: only a whole review counts, and only Kody closes its findings
+const KODY_NONE = { state: "pending", why: "Kody has no run on the head" } as const;
+const kodyReport = (run: ReviewRun, findings: Partial<ReviewFinding>[] = []): ReviewerReport => ({
+  ...run,
+  findings: findings.map((f, i) => ({ id: `k${i}`, severity: "high", category: "Bug", open: true, where: { path: "src/list.tsx", line: null, outdated: true }, ...f })),
+});
+const withKody = { policy: { ...DEFAULT_POLICY, autonomy: "auto" as const, requiredReviewers: ["kody"] as Reviewer[] } };
+const kodyPr = (report: ReviewerReport | undefined) => facts({ reviews: report ? { kody: report } : {} });
+assert.deepEqual(decideMerge(input({ ...withKody, pr: kodyPr(kodyReport({ state: "reviewed" })) })), { outcome: "merge", reasons: [] }, "a clean Kody review merges");
+assert.deepEqual(decideMerge(input({ ...withKody, pr: kodyPr(undefined) })), { outcome: "pending", reasons: ["待機中: Kody"] }, "Kody never read is waited for");
+for (const run of [KODY_NONE, { state: "pending", why: "Kody completed with warnings, a partial review" }, { state: "skipped", why: "Kody skipped the head" }] as const) {
+  assert.deepEqual(decideMerge(input({ ...withKody, pr: kodyPr(kodyReport(run)) })), { outcome: "pending", reasons: ["待機中: Kody"] }, `${run.why}: waited for`);
+  handsOver({ ...withKody, pr: kodyPr(kodyReport(run)), headSeenAt: NOW - 61 * 60_000 }, /^60 分以内に終わりませんでした: Kody$/, `${run.why}: until the timeout`);
+}
+handsOver({ ...withKody, pr: kodyPr(kodyReport({ state: "failed", why: "failure" })) }, /^Kody がレビューを完了しませんでした（failure）。$/, "a failed Kody run");
+handsOver({ ...withKody, pr: kodyPr(kodyReport({ state: "reviewed" }, [{}])) }, /^Kody の未解決の指摘（low を除く）が 1 件あります。$/, "an open finding, outdated with no line, still blocks");
+for (const severity of ["critical", null] as const) {
+  handsOver({ ...withKody, pr: kodyPr(kodyReport({ state: "reviewed" }, [{ severity }])) }, /^Kody の未解決の指摘/, `a ${severity ?? "badgeless"} finding blocks`);
+}
+assert.equal(decideMerge(input({ ...withKody, pr: kodyPr(kodyReport({ state: "reviewed" }, [{ severity: "low" }, { open: false }])) })).outcome, "merge", "low and closed findings pass");
+assert.equal(
+  decideMerge(input({ ...withKody, pr: facts({ reviews: { kody: kodyReport({ state: "reviewed" }), bugbot: bugbotReport({ review: { state: "pending" }, findings: [{ severity: "high", resolved: false }] }) } }) })).outcome,
+  "merge",
+  "Bugbot read for the summary but not required neither holds nor waits",
+);
+
 // --- GitHub parsing
 const run = (name: string, status: string, conclusion: string | null) => ({ name, status, conclusion });
 const none = { state: "pending", total_count: 0 };
-const PENDING = { state: "pending" } as const;
-assert.deepEqual(checkStateOf([], none), { checks: "pending", bugbot: PENDING }, "nothing reported yet is pending");
-assert.deepEqual(checkStateOf([run("ci", "completed", "success"), run("Cursor Bugbot", "completed", "neutral")], none), { checks: "success", bugbot: { state: "reviewed" } }, "neutral: reviewed, findings posted");
-assert.deepEqual(checkStateOf([run("Cursor Bugbot", "completed", "success")], none).bugbot, { state: "reviewed" }, "success: reviewed, nothing found");
+const PENDING = { state: "pending", why: "Bugbot has no finished run on the head" } as const;
+const NO_REVIEWS = { bugbot: PENDING, kody: KODY_NONE };
+assert.deepEqual(checkStateOf([], none), { checks: "pending", reviewRuns: NO_REVIEWS }, "nothing reported yet is pending");
+assert.deepEqual(
+  checkStateOf([run("ci", "completed", "success"), run("Cursor Bugbot", "completed", "neutral")], none),
+  { checks: "success", reviewRuns: { bugbot: { state: "reviewed" }, kody: KODY_NONE } },
+  "neutral: reviewed, findings posted",
+);
+assert.deepEqual(checkStateOf([run("Cursor Bugbot", "completed", "success")], none).reviewRuns.bugbot, { state: "reviewed" }, "success: reviewed, nothing found");
 for (const conclusion of ["failure", "timed_out", "cancelled", "action_required", "stale", "skipped"]) {
-  assert.deepEqual(checkStateOf([run("Cursor Bugbot", "completed", conclusion)], none).bugbot, { state: "failed", conclusion }, `Bugbot ${conclusion} is no review`);
+  assert.deepEqual(checkStateOf([run("Cursor Bugbot", "completed", conclusion)], none).reviewRuns.bugbot, { state: "failed", why: conclusion }, `Bugbot ${conclusion} is no review`);
+}
+const kodyRun = (status: string, conclusion: string | null) => checkStateOf([run("ci", "completed", "success"), run("Kody Code Review", status, conclusion)], none);
+assert.deepEqual(kodyRun("completed", "success"), { checks: "success", reviewRuns: { bugbot: PENDING, kody: { state: "reviewed" } } }, "Kody success: reviewed, and not a check");
+assert.deepEqual(kodyRun("in_progress", null).reviewRuns.kody, { state: "pending", why: "Kody is still reviewing the head" }, "findings land while it runs, so a running Kody is pending");
+assert.deepEqual(kodyRun("completed", "neutral").reviewRuns.kody, { state: "pending", why: "Kody completed with warnings, a partial review" }, "neutral is a partial review");
+assert.deepEqual(kodyRun("completed", "skipped").reviewRuns.kody, { state: "skipped", why: "Kody skipped the head" });
+for (const conclusion of ["failure", "timed_out", "cancelled"]) {
+  const state = kodyRun("completed", conclusion);
+  assert.deepEqual([state.checks, state.reviewRuns.kody], ["success", { state: "failed", why: conclusion }], `Kody ${conclusion} is no review, and no failed check`);
 }
 handsOver({ pr: facts({ bugbot: { review: { state: "failed", conclusion: "timed_out" }, findings: [] } }) }, /^Bugbot がレビューを完了しませんでした（timed_out）。$/, "a crashed Bugbot with no threads");
 assert.equal(checkStateOf([run("ci", "completed", "success")], { state: "success", total_count: 1 }, false).checks, "pending", "an incomplete listing is never green");
@@ -250,11 +291,12 @@ assert.equal(checkStateOf([run("ci", "in_progress", null)], none).checks, "pendi
 assert.equal(checkStateOf([run("ci", "completed", "success"), run("lint", "completed", "timed_out")], none).checks, "failure");
 assert.equal(checkStateOf([run("ci", "completed", "skipped")], { state: "failure", total_count: 1 }).checks, "failure", "a failed commit status counts");
 assert.equal(checkStateOf([], { state: "success", total_count: 2 }).checks, "success", "statuses alone are enough");
-assert.deepEqual(checkStateOf([run("Cursor Bugbot", "in_progress", null)], { state: "success", total_count: 1 }), { checks: "success", bugbot: PENDING });
+assert.deepEqual(checkStateOf([run("Cursor Bugbot", "in_progress", null)], { state: "success", total_count: 1 }), { checks: "success", reviewRuns: NO_REVIEWS });
 const GRACE = 5 * 60_000;
 const unreported = (over: { pushedAt?: number; required?: string[] } = {}) => ({ pushedAt: NOW - GRACE, now: NOW, graceMs: GRACE, required: [], ...over });
 assert.equal(checkStateOf([], none, true, unreported()).checks, "none", "nothing reported past the grace period, nothing required: no CI");
 assert.equal(checkStateOf([run("Cursor Bugbot", "completed", "success")], none, true, unreported()).checks, "none", "Bugbot alone is no CI");
+assert.equal(checkStateOf([run("Kody Code Review", "completed", "success")], none, true, unreported()).checks, "none", "nor is Kody");
 assert.equal(checkStateOf([], none, true, unreported({ pushedAt: NOW - GRACE + 1 })).checks, "pending", "inside the grace period CI may still start");
 assert.equal(checkStateOf([], none, true, unreported({ required: ["ci"] })).checks, "pending", "a required check that never reported is pending, never none");
 assert.equal(checkStateOf([], none, false, unreported()).checks, "pending", "an incomplete listing is never none");
@@ -262,8 +304,17 @@ assert.equal(checkStateOf([run("ci", "completed", "failure")], none, true, unrep
 assert.equal(checkStateOf([run("ci", "in_progress", null)], none, true, unreported()).checks, "pending");
 
 let threadId = 0;
-const thread = (login: string | null, body: string, isResolved = false) => ({ id: `PRRT_${++threadId}`, isResolved, isOutdated: false, path: "src/a.ts", line: 3, resolvedBy: isResolved ? { login: "owner" } : null, comments: { nodes: [{ author: login ? { login } : null, body }] } });
-const graph = (nodes: unknown[]) => ({ data: { repository: { pullRequest: { reviewThreads: { nodes } } } } });
+const thread = (login: string | null, body: string, isResolved = false, resolver = "owner") => ({
+  id: `PRRT_${++threadId}`,
+  isResolved,
+  isOutdated: false,
+  path: "src/a.ts",
+  line: 3,
+  resolvedBy: isResolved ? { login: resolver } : null,
+  comments: { nodes: [{ author: login ? { login } : null, body }] },
+});
+const graph = (nodes: unknown[], hasNextPage = false) => ({ data: { repository: { pullRequest: { reviewThreads: { pageInfo: { hasNextPage }, nodes } } } } });
+const bugbotReportOf = (run: ReviewRun, json: unknown) => reviewsOf({ bugbot: run, kody: KODY_NONE }, json, ["bugbot"]).bugbot!;
 const legacyFindings = (report: ReviewerReport) => report.findings.map((f) => ({ severity: f.severity, resolved: !f.open }));
 assert.deepEqual(
   legacyFindings(
@@ -289,16 +340,61 @@ assert.deepEqual(
 {
   const [found] = bugbotReportOf({ state: "reviewed" }, graph([{ ...thread("cursor", "**High Severity**"), id: "PRRT_x", path: "lib/a.ts", line: null, isOutdated: true }])).findings;
   assert.deepEqual(found, { id: "PRRT_x", severity: "high", category: null, open: true, where: { path: "lib/a.ts", line: null, outdated: true } }, "a finding says which thread, where, and whether the diff moved on");
-  assert.deepEqual(bugbotReportOf({ state: "pending" }, graph([thread("cursor", "**High Severity**")])).findings.length, 1, "a run still pending keeps what the last one found");
-  assert.deepEqual(bugbotReportOf({ state: "failed", conclusion: "timed_out" }, graph([])), { state: "failed", why: "timed_out", findings: [] });
+  assert.deepEqual(bugbotReportOf(PENDING, graph([thread("cursor", "**High Severity**")])).findings.length, 1, "a run still pending keeps what the last one found");
+  assert.deepEqual(bugbotReportOf({ state: "failed", why: "timed_out" }, graph([])), { state: "failed", why: "timed_out", findings: [] });
+}
+const kodyBody = (severity: string | null, category = "Bug") =>
+  [
+    "![kody code-review](https://img.shields.io/badge/kody-code--review-green)",
+    `![${category}](https://img.shields.io/badge/${category}-blue)`,
+    ...(severity ? [`![${severity}](https://img.shields.io/badge/severity_level-${severity}-red)`] : []),
+  ].join(" ") + "\n\n<!-- kody-codereview -->\n\nx";
+{
+  const reviewed = { bugbot: { state: "reviewed" }, kody: { state: "reviewed" } } as const;
+  const threads = graph([
+    thread("kody-ai", kodyBody("high")),
+    thread("kody-ai", kodyBody("critical", "Security"), true, "kody-ai[bot]"),
+    thread("kody-ai", kodyBody("medium"), true, "owner"),
+    thread("kody-ai", kodyBody("low", "Performance")),
+    thread("kody-ai", kodyBody(null)),
+    thread("someone", kodyBody("high")),
+    thread("cursor", "**High Severity**"),
+  ]);
+  const { bugbot, kody } = reviewsOf(reviewed, threads, ["bugbot", "kody"]);
+  assert.deepEqual(
+    kody!.findings.map((f) => ({ severity: f.severity, category: f.category, open: f.open })),
+    [
+      { severity: "high", category: "Bug", open: true },
+      { severity: "critical", category: "Security", open: false },
+      { severity: "medium", category: "Bug", open: true },
+      { severity: "low", category: "Performance", open: true },
+      { severity: null, category: "Bug", open: true },
+    ],
+    "Kody's threads, closed only when Kody resolved them; a badgeless one has no severity",
+  );
+  assert.equal(kody!.state, "reviewed");
+  assert.deepEqual(bugbot!.findings.map((f) => f.severity), ["high"], "each reviewer reads only its own threads");
+  assert.deepEqual(Object.keys(reviewsOf(reviewed, threads, ["kody"])), ["kody"], "only the reviewers asked for");
+  const tooMany = reviewsOf(reviewed, graph([thread("kody-ai", kodyBody("high"))], true), ["bugbot", "kody"]);
+  for (const reviewer of ["bugbot", "kody"] as const) {
+    assert.equal(tooMany[reviewer]!.state, "failed", `${reviewer}: more threads than one page can't be counted whole`);
+    assert.match((tooMany[reviewer] as { why: string }).why, /100 件を超え/);
+  }
 }
 
 const seen: string[] = [];
+const comments: { id: number; body: string }[] = [];
 const filePage = (n: number, from: number) => Array.from({ length: n }, (_, i) => ({ filename: `f${from + i}.ts`, additions: 1, deletions: 2 }));
 const stub = await serve(0, async (request) => {
   const url = new URL(request.url);
   seen.push(`${request.method} ${url.pathname}${url.search}`);
-  if (url.pathname === "/repos/o/r/pulls/9") return Response.json({ state: "open", merged_at: null, closed_at: null, mergeable: true, head: { sha: "h9" }, base: { ref: "main" } });
+  if (url.pathname === "/repos/o/r/pulls/9") return Response.json({ state: "open", merged_at: null, closed_at: null, mergeable: true, head: { sha: "h9" }, base: { ref: "next", repo: { default_branch: "main" } } });
+  if (url.pathname === "/repos/o/r/issues/9/comments") {
+    if (request.method === "GET") return Response.json(comments);
+    const { body } = (await request.json()) as { body: string };
+    comments.push({ id: comments.length + 1, body });
+    return Response.json({ id: comments.length }, { status: 201 });
+  }
   if (url.pathname === "/repos/o/r/pulls/9/files") return Response.json(url.searchParams.get("page") === "1" ? filePage(100, 0) : filePage(3, 100));
   if (url.pathname === "/repos/o/r/commits/h9/check-runs") return Response.json({ total_count: 1, check_runs: [run("ci", "completed", "success")] });
   if (url.pathname === "/repos/o/r/commits/h9/status") return Response.json({ state: "pending", total_count: 0 });
@@ -333,11 +429,11 @@ const stub = await serve(0, async (request) => {
 });
 try {
   const client = pullsClient({ api: `http://localhost:${stub.port}`, tokens: { get: async () => "ghs_stub", evict: () => {} } });
-  assert.deepEqual(await client.pullDetail("https://github.com/o/r/pull/9"), { state: "open", mergeable: "mergeable", headSha: "h9", baseRef: "main" });
+  assert.deepEqual(await client.pullDetail("https://github.com/o/r/pull/9"), { state: "open", mergeable: "mergeable", headSha: "h9", baseRef: "next", defaultBranch: "main" });
   const files = await client.pullFiles("https://github.com/o/r/pull/9");
   assert.equal(files.length, 103, "files page until a short page");
   assert.deepEqual(files[0], { path: "f0.ts", additions: 1, deletions: 2 });
-  assert.deepEqual(await client.checkState("o/r", "h9"), { checks: "success", bugbot: PENDING });
+  assert.deepEqual(await client.checkState("o/r", "h9"), { checks: "success", reviewRuns: NO_REVIEWS });
   assert.equal((await client.checkState("o/r", "h10")).checks, "failure", "a failed run past the first page counts");
   assert.equal((await client.checkState("o/r", "h11")).checks, "pending", "runs GitHub listed but never returned are not green");
   assert.deepEqual(await client.commitChecks("o/r", "h12"), { checks: "failure", failed: ["ci/late"] }, "statuses page too");
@@ -349,8 +445,22 @@ try {
   assert.equal((await client.checkState("o/r", "ruled", { ...opts, baseRef: "ruled" })).checks, "pending", "and so does a ruleset's");
   assert.equal((await client.checkState("o/r", "old", opts)).checks, "pending", "without the base branch it never says none");
   assert.equal((await client.checkState("o/r", "h9", { ...opts, baseRef: "main" })).checks, "success", "a head with CI asks nothing more");
-  assert.deepEqual(legacyFindings(await client.readBugbot("https://github.com/o/r/pull/9", { state: "reviewed" })), [{ severity: "high", resolved: false }]);
-  await assert.rejects(client.readBugbot("https://github.com/o/r/pull/10", { state: "reviewed" }), /GitHub GraphQL: Something went wrong/, "a GraphQL error is an error, not zero findings");
+  const reviewed = { bugbot: { state: "reviewed" }, kody: KODY_NONE } as const;
+  assert.deepEqual(legacyFindings((await client.readReviews("https://github.com/o/r/pull/9", reviewed, ["bugbot"])).bugbot!), [{ severity: "high", resolved: false }]);
+  await assert.rejects(client.readReviews("https://github.com/o/r/pull/10", reviewed, ["bugbot"]), /GitHub GraphQL: Something went wrong/, "a GraphQL error is an error, not zero findings");
+  const asked = seen.length;
+  assert.deepEqual(await client.readReviews("https://github.com/o/r/pull/9", reviewed, []), {}, "no reviewer to read");
+  assert.equal(seen.length, asked, "asks GitHub nothing");
+
+  assert.equal(await client.startKodyReview("https://github.com/o/r/pull/9", "h9"), "created");
+  assert.equal(await client.startKodyReview("https://github.com/o/r/pull/9", "h9"), "unchanged", "asking again for the same head posts nothing");
+  assert.equal(await client.startKodyReview("https://github.com/o/r/pull/9", "h9b"), "created", "a new head is asked once more");
+  assert.equal(comments.length, 2);
+  for (const { body } of comments) {
+    assert.match(body, /^@kody start-review\n/, "Kody reads a command only at the start of the comment");
+    assert.doesNotMatch(body, /<!--\s*kody-codereview\s*-->/i, "Kody's own marker would cancel the command");
+  }
+  assert.ok(!seen.some((s) => s.startsWith("PATCH ")), "an edited comment would read as a new command");
 } finally {
   await stub.close();
 }
@@ -359,6 +469,7 @@ try {
 const stamp = Date.now() % 1_000_000;
 const REPO = `regress/merge-${stamp}`;
 const OFF_REPO = `regress/merge-off-${stamp}`;
+const KODY_REPO = `regress/merge-kody-${stamp}`;
 const keys: string[] = [];
 const row = async (k: string) => (await db.select().from(jobs).where(eq(jobs.key, k)))[0]!;
 const prUrl = (n: number) => `https://github.com/${REPO}/pull/${stamp}${n}`;
@@ -413,11 +524,15 @@ try {
   };
   const heads = new Map<string, string>();
   const calls: string[] = [];
-  github.pullDetail = async (url) => (calls.push(`detail ${url}`), { state: "open", mergeable: "mergeable", headSha: heads.get(url) ?? "h1", baseRef: "main" });
+  const bases = new Map<string, string>();
+  github.pullDetail = async (url) => (calls.push(`detail ${url}`), { state: "open", mergeable: "mergeable", headSha: heads.get(url) ?? "h1", baseRef: bases.get(url) ?? "main", defaultBranch: "main" });
   github.pullFiles = async () => (calls.push("files"), [{ path: "src/list.tsx", additions: 5, deletions: 1 }]);
   let checks: "success" | "pending" = "success";
-  github.checkState = async () => (calls.push("checks"), { checks, bugbot: { state: "reviewed" as const } });
-  github.readBugbot = async (_url, review) => (calls.push("bugbot"), bugbotReport({ review, findings: [] }));
+  let reviewRuns: Record<Reviewer, ReviewRun> = { bugbot: { state: "reviewed" }, kody: KODY_NONE };
+  github.checkState = async () => (calls.push("checks"), { checks, reviewRuns });
+  github.readReviews = async (_url, runs, reviewers) => (calls.push(`reviews ${reviewers.join(",")}`), Object.fromEntries(reviewers.map((r) => [r, { ...runs[r], findings: [] }])));
+  const kodyAsked: string[] = [];
+  github.startKodyReview = async (url, headSha) => (kodyAsked.push(`${url} ${headSha}`), "created");
   const labels = new Map<string, string[]>();
   SOURCES.linear.labels = async (job) => (calls.push(`labels ${job.key}`), labels.get(job.key) ?? ["factory"]);
   const commented: string[] = [];
@@ -519,10 +634,34 @@ try {
   assert.deepEqual(await decideMerges({ only: [GOOD], now: t1 + 62 * 60_000 }), [`${GOOD}:merge`]);
   assert.deepEqual((await row(GOOD)).merge_decision!.reasons, []);
 
+  await writeRepoAutonomy(db, { repo: KODY_REPO, autonomy: "trial" }, OWNER, new Date());
+  await db.update(repoSettings).set({ required_reviewers: ["kody"] }).where(eq(repoSettings.repo, KODY_REPO));
+  const KODY = await insert("KODY", { stage: "pr", pr_url: prUrl(10), repo: KODY_REPO, merge_assessment: assessment() });
+  await verified(KODY, "h1");
+  reviewRuns = { bugbot: { state: "reviewed" }, kody: { state: "skipped", why: "Kody skipped the head" } };
+  calls.length = 0;
+  assert.deepEqual(await decideMerges({ only: [KODY], now: at(70) }), [`${KODY}:pending`]);
+  assert.deepEqual((await row(KODY)).merge_decision!.reasons, ["待機中: Kody"]);
+  assert.deepEqual(kodyAsked, [`${prUrl(10)} h1`], "asked for the head it skipped");
+  assert.ok(calls.includes("reviews bugbot,kody"), `Bugbot for the summary, Kody for the gate: ${JSON.stringify(calls)}`);
+  bases.set(prUrl(10), "feature");
+  assert.deepEqual(await decideMerges({ only: [KODY], now: at(71) }), []);
+  assert.equal(kodyAsked.length, 1, "a PR into another branch is not asked");
+  bases.delete(prUrl(10));
+  reviewRuns = { bugbot: { state: "reviewed" }, kody: { state: "reviewed" } };
+  assert.deepEqual(await decideMerges({ only: [KODY], now: at(72) }), [`${KODY}:merge`], "Kody's review in, the PR would merge");
+  assert.equal(kodyAsked.length, 1);
+  await db.update(repoSettings).set({ required_reviewers: ["bugbot"] }).where(eq(repoSettings.repo, KODY_REPO));
+  reviewRuns = { bugbot: { state: "reviewed" }, kody: { state: "skipped", why: "Kody skipped the head" } };
+  calls.length = 0;
+  await decideMerges({ only: [KODY], now: at(72) + RECHECK_MS + 1 });
+  assert.equal(kodyAsked.length, 1, "a repo that doesn't require Kody never asks it");
+  assert.ok(calls.includes("reviews bugbot"), JSON.stringify(calls));
+
   // A job that left pr meanwhile keeps no decision written for the old report.
   github.pullDetail = async (url) => {
     await db.update(jobs).set({ stage: "implementing", stage_event_id: "merge-regress-conflict" }).where(eq(jobs.pr_url, url));
-    return { state: "open", mergeable: "mergeable", headSha: "h3", baseRef: "main" };
+    return { state: "open", mergeable: "mergeable", headSha: "h3", baseRef: "main", defaultBranch: "main" };
   };
   const before = (await row(ASLEEP)).merge_decision;
   assert.deepEqual(await decideMerges({ only: [ASLEEP], now: at(50) }), []);
@@ -539,6 +678,6 @@ try {
   if (keys.length > 0) await db.delete(jobEvidence).where(inArray(jobEvidence.job_key, keys));
   if (keys.length > 0) await db.delete(runs).where(inArray(runs.job_key, keys));
   await db.delete(jobs).where(like(jobs.id, `${jobId("linear", "merge-regress-")}%`));
-  await db.delete(repoSettings).where(inArray(repoSettings.repo, [REPO, OFF_REPO]));
+  await db.delete(repoSettings).where(inArray(repoSettings.repo, [REPO, OFF_REPO, KODY_REPO]));
   process.exit(process.exitCode ?? 0);
 }

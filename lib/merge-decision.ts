@@ -129,15 +129,13 @@ export type MergeDecision = z.infer<typeof mergeDecisionSchema>;
 
 /** `none`: no check run or status reported on the head past the grace period, and the base branch requires none. */
 export type CheckState = "success" | "pending" | "failure" | "none";
-/** Bugbot's check run on the head: still running (or not started), reviewed, or ended without a review. */
-export type BugbotReview = { state: "pending" } | { state: "reviewed" } | { state: "failed"; conclusion: string };
 export type ChangedFile = { path: string; additions: number; deletions: number };
 
 /** What GitHub says about the PR head. */
 export type PrFacts = {
   headSha: string;
   mergeable: "mergeable" | "conflicting" | "unknown";
-  /** Every check run and commit status on the head, Bugbot's aside; pending also when none reported yet, none once the repo has no CI. */
+  /** Every check run and commit status on the head, the review bots' aside; pending also when none reported yet, none once the repo has no CI. */
   checks: CheckState;
   /** Each reviewer's report; a required reviewer without one is treated as still pending. */
   reviews: Partial<Record<Reviewer, ReviewerReport>>;
@@ -179,7 +177,7 @@ function hardLimits(input: DecisionInput, pr: PrFacts) {
     const label = REVIEWER_LABELS[reviewer];
     if (report.state === "failed") reasons.push(`${label} がレビューを完了しませんでした（${report.why}）。`);
     const open = report.findings.filter((f) => blocks(reviewer, f));
-    if (open.length > 0) reasons.push(`${label} の未解決の medium または high の指摘が ${open.length} 件あります。`);
+    if (open.length > 0) reasons.push(`${label} の未解決の指摘（low を除く）が ${open.length} 件あります。`);
   }
   for (const name of input.policy.unknownReviewers) reasons.push(`リポジトリの設定にある必須レビュアー「${name}」を、このファクトリーは読めません。リポジトリの設定を保存し直すと外れます。`);
   return reasons;
@@ -241,7 +239,8 @@ function waitingOn(input: DecisionInput, pr: PrFacts) {
   const waiting: string[] = [];
   if (pr.checks === "pending") waiting.push("チェック");
   for (const reviewer of input.policy.requiredReviewers) {
-    if ((pr.reviews[reviewer]?.state ?? "pending") === "pending") waiting.push(REVIEWER_LABELS[reviewer]);
+    const state = pr.reviews[reviewer]?.state ?? "pending";
+    if (state === "pending" || state === "skipped") waiting.push(REVIEWER_LABELS[reviewer]);
   }
   if (pr.mergeable === "unknown") waiting.push("GitHub のマージ可否の確認");
   if (evidenceReasons(input, pr).length === 0 && input.evidence.state !== "verified") waiting.push(verificationWait(pr));
@@ -271,22 +270,25 @@ export function decideMerge(input: DecisionInput): Decision {
 /** Said on a merge where the factory's evidence at the head stood in for CI. */
 export const noCiReason = (headSha: string) => `このリポジトリには CI がないため、${shortSha(headSha)} でのファクトリー自身のチェックを根拠にしています。`;
 
-/** The inbox's summary is Bugbot's alone; a PR whose Bugbot was never read shows it as pending with nothing found. */
+/** The reviewer whose findings the inbox summarizes, read on every PR whether or not the repo requires it. */
+export const INBOX_REVIEWER = "bugbot" satisfies Reviewer;
+
+/** A PR whose Bugbot was never read shows it as pending with nothing found. */
 export function reviewSummary(pr: Pick<PrFacts, "headSha" | "files" | "reviews">): ReviewSummary {
-  const bugbot = pr.reviews.bugbot ?? { state: "pending" as const, why: "not read", findings: [] };
+  const bugbot = pr.reviews[INBOX_REVIEWER] ?? { state: "pending" as const, why: "not read", findings: [] };
   const open = bugbot.findings.filter((f) => f.open);
   const count = (severity: Severity) => open.filter((f) => f.severity === severity).length;
   return {
     headSha: pr.headSha,
     files: pr.files.slice(0, REVIEW_FILE_LIMIT).map(({ path, additions, deletions }) => ({ path, additions, deletions })),
     fileCount: pr.files.length,
-    bugbot: { state: bugbot.state, high: count("high"), medium: count("medium"), low: count("low"), resolved: bugbot.findings.length - open.length },
+    bugbot: { state: bugbot.state === "skipped" ? "pending" : bugbot.state, high: count("high"), medium: count("medium"), low: count("low"), resolved: bugbot.findings.length - open.length },
   };
 }
 
 /**
  * What still stops a merge the owner approved. Only facts about the PR count: the agent's
- * reasons, the policy's limits and Bugbot's findings are the owner's to overrule.
+ * reasons, the policy's limits and the reviewers' findings are the owner's to overrule.
  */
 export function approvalBlockers(pr: Pick<PrFacts, "checks" | "mergeable">): string[] {
   const reasons: string[] = [];

@@ -171,7 +171,7 @@ const server = await serve(0, async (request) => {
       merged_at: p.merged ? T(0).toISOString() : null,
       closed_at: p.state === "closed" ? T(0).toISOString() : null,
       head: { sha: p.head },
-      base: { ref: "main" },
+      base: { ref: "main", repo: { default_branch: "main" } },
       mergeable: p.mergeable,
       title: `Title ${p.number}`,
       commits: 1,
@@ -195,7 +195,7 @@ const server = await serve(0, async (request) => {
   if (/^\/repos\/[^/]+\/[^/]+\/rules\/branches\/main$/.test(path)) return Response.json({ message: "Not Found" }, { status: 404 });
   if (path === "/graphql") {
     const finding = { id: "PRRT_1", isResolved: false, isOutdated: false, path: "src/a.ts", line: 3, resolvedBy: null, comments: { nodes: [{ author: { login: "cursor" }, body: "**High Severity** bug" }] } };
-    return Response.json({ data: { repository: { pullRequest: { reviewThreads: { nodes: [finding] } } } } });
+    return Response.json({ data: { repository: { pullRequest: { reviewThreads: { pageInfo: { hasNextPage: false }, nodes: [finding] } } } } });
   }
   if (/\/issues\/\d+\/comments$/.test(path)) return request.method === "GET" ? Response.json([]) : Response.json({}, { status: 201 });
   return Response.json({ message: `no fake for ${request.method} ${path}` }, { status: 500 });

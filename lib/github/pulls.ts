@@ -1,7 +1,7 @@
 import { z } from "zod";
 import type { ReviewComment } from "../inbox";
-import { DEFAULT_NO_CI_GRACE_MS, type BugbotReview, type ChangedFile, type CheckState, type MergeMethod } from "../merge-decision";
-import type { ReviewerReport, ReviewFinding, Severity } from "../reviewers";
+import { DEFAULT_NO_CI_GRACE_MS, type ChangedFile, type CheckState, type MergeMethod } from "../merge-decision";
+import { REVIEWERS, type Reviewer, type ReviewerReport, type ReviewFinding, type ReviewRun, type Severity } from "../reviewers";
 import { GITHUB_API, GitHubError, githubRequest, installationTokens, type RepoName, type TokenSource } from "./app";
 
 export type PullState = "open" | "closed" | "merged";
@@ -53,7 +53,7 @@ const mergeableOf = (mergeable: boolean | null): Mergeable =>
 
 const messageOf = (json: unknown) => z.object({ message: z.string() }).safeParse(json).data?.message ?? "";
 
-export type PullDetail = { state: PullState; mergeable: Mergeable; headSha: string; baseRef: string };
+export type PullDetail = { state: PullState; mergeable: Mergeable; headSha: string; baseRef: string; defaultBranch: string };
 
 const fileSchema = z.object({
   filename: z.string(),
@@ -76,12 +76,35 @@ const PASSING = new Set(["success", "neutral", "skipped"]);
 const BUGBOT_REVIEWED = new Set(["success", "neutral"]);
 const isBugbot = (run: CheckRun) => /bugbot/i.test(run.name);
 
-function bugbotReviewOf(runs: readonly CheckRun[]): BugbotReview {
-  const bugbot = runs.filter(isBugbot);
-  if (bugbot.length === 0 || bugbot.some((run) => run.status !== "completed")) return { state: "pending" };
-  const failed = bugbot.find((run) => !BUGBOT_REVIEWED.has(run.conclusion ?? ""));
-  return failed ? { state: "failed", conclusion: failed.conclusion ?? "no conclusion" } : { state: "reviewed" };
+function bugbotRunOf(runs: readonly CheckRun[]): ReviewRun {
+  if (runs.length === 0 || runs.some((run) => run.status !== "completed")) return { state: "pending", why: "Bugbot has no finished run on the head" };
+  const failed = runs.find((run) => !BUGBOT_REVIEWED.has(run.conclusion ?? ""));
+  return failed ? { state: "failed", why: failed.conclusion ?? "no conclusion" } : { state: "reviewed" };
 }
+
+const KODY_CHECK = "Kody Code Review";
+const isKody = (run: CheckRun) => run.name === KODY_CHECK;
+
+/** Only Kody's success is a whole review: neutral (completed with warnings) is a partial one, and skipped is a head it did not review. */
+function kodyRunOf(runs: readonly CheckRun[]): ReviewRun {
+  if (runs.length === 0) return { state: "pending", why: "Kody has no run on the head" };
+  if (runs.some((run) => run.status !== "completed")) return { state: "pending", why: "Kody is still reviewing the head" };
+  const failed = runs.find((run) => !PASSING.has(run.conclusion ?? ""));
+  if (failed) return { state: "failed", why: failed.conclusion ?? "no conclusion" };
+  if (runs.some((run) => run.conclusion === "skipped")) return { state: "skipped", why: "Kody skipped the head" };
+  if (runs.some((run) => run.conclusion === "neutral")) return { state: "pending", why: "Kody completed with warnings, a partial review" };
+  return { state: "reviewed" };
+}
+
+const RUNS: Record<Reviewer, { is: (run: CheckRun) => boolean; read: (runs: readonly CheckRun[]) => ReviewRun }> = {
+  bugbot: { is: isBugbot, read: bugbotRunOf },
+  kody: { is: isKody, read: kodyRunOf },
+};
+
+const isReviewRun = (run: CheckRun) => REVIEWERS.some((reviewer) => RUNS[reviewer].is(run));
+
+const reviewRunsOf = (runs: readonly CheckRun[]) =>
+  Object.fromEntries(REVIEWERS.map((reviewer) => [reviewer, RUNS[reviewer].read(runs.filter(RUNS[reviewer].is))])) as Record<Reviewer, ReviewRun>;
 
 /**
  * What tells a commit nothing reported on from one whose CI has not started yet: when it was pushed,
@@ -90,17 +113,18 @@ function bugbotReviewOf(runs: readonly CheckRun[]): BugbotReview {
 export type NoCiFacts = { pushedAt: number; now: number; graceMs: number; required: readonly string[] };
 
 /**
- * Every check run and commit status on a commit, Bugbot's run aside. A commit nothing reported on
- * yet is pending: CI may not have started. It has none once it is older than the grace period and
- * its base branch requires no check. One GitHub listed more checks for than it returned is pending.
+ * Every check run and commit status on a commit, the review bots' runs aside: those come back as
+ * each reviewer's run. A commit nothing reported on yet is pending: CI may not have started. It has
+ * none once it is older than the grace period and its base branch requires no check. One GitHub
+ * listed more checks for than it returned is pending.
  */
 export function checkStateOf(
   runs: readonly CheckRun[],
   status: z.infer<typeof combinedStatusSchema>,
   complete = true,
   noCi?: NoCiFacts,
-): { checks: CheckState; bugbot: BugbotReview } {
-  const others = runs.filter((run) => !isBugbot(run));
+): { checks: CheckState; reviewRuns: Record<Reviewer, ReviewRun> } {
+  const others = runs.filter((run) => !isReviewRun(run));
   const states: CheckState[] = others.map((run) =>
     run.status !== "completed" ? "pending" : PASSING.has(run.conclusion ?? "") ? "success" : "failure",
   );
@@ -108,12 +132,11 @@ export function checkStateOf(
   if (!complete) states.push("pending");
   const unreported = states.length === 0 && noCi !== undefined && noCi.required.length === 0 && noCi.now - noCi.pushedAt >= noCi.graceMs;
   const checks: CheckState = states.includes("failure") ? "failure" : unreported ? "none" : states.length === 0 || states.includes("pending") ? "pending" : "success";
-  return { checks, bugbot: bugbotReviewOf(runs) };
+  return { checks, reviewRuns: reviewRunsOf(runs) };
 }
 
-/** Whether no check but Bugbot's reported on the commit; only then is it worth asking whether the repo has CI. */
-const nothingReported = (report: { runs: readonly CheckRun[]; status: { total_count: number }; complete: boolean }) =>
-  report.complete && report.runs.every(isBugbot) && report.status.total_count === 0;
+const onlyReviewBotsReported = (report: { runs: readonly CheckRun[]; status: { total_count: number }; complete: boolean }) =>
+  report.complete && report.runs.every(isReviewRun) && report.status.total_count === 0;
 
 const branchProtectionSchema = z.object({
   protection: z
@@ -136,9 +159,9 @@ export type CheckStateOptions = { baseRef?: string; seenAt?: number; graceMs?: n
 
 const statusesSchema = combinedStatusSchema.extend({ statuses: z.array(z.object({ context: z.string(), state: z.string() })).default([]) });
 
-/** The names of the failed check runs and commit statuses on a commit, Bugbot's run aside. */
+/** The names of the failed check runs and commit statuses on a commit, the review bots' runs aside. */
 export function failedChecksOf(runs: readonly CheckRun[], status: z.infer<typeof statusesSchema>): string[] {
-  const failedRuns = runs.filter((run) => !isBugbot(run) && run.status === "completed" && !PASSING.has(run.conclusion ?? "")).map((run) => run.name);
+  const failedRuns = runs.filter((run) => !isReviewRun(run) && run.status === "completed" && !PASSING.has(run.conclusion ?? "")).map((run) => run.name);
   const statuses = status.statuses.filter((s) => s.state === "failure" || s.state === "error").map((s) => s.context);
   return [...new Set([...failedRuns, ...statuses])];
 }
@@ -153,12 +176,18 @@ export function mergeMethodOf(repo: Partial<Record<(typeof MERGE_METHOD_FLAGS)[M
 
 const SEVERITY = /\*\*(High|Medium|Low) Severity\*\*/;
 const BUGBOT_LOGIN = /^cursor(\[bot\])?$/;
+const KODY_LOGIN = /^kody-ai(\[bot\])?$/;
+/** Kody opens a finding with badges: its own, the finding's category, then its severity. */
+const KODY_CATEGORY = /!\[([^\]]+)\]\(https:\/\/img\.shields\.io\/badge\/(?!kody-|severity_level-)/;
+const KODY_SEVERITY = /\/badge\/severity_level-(critical|high|medium|low)-/;
+const TOO_MANY_THREADS = "レビューのスレッドが 100 件を超え、指摘を数えきれません";
 
 const threadsSchema = z.object({
   data: z.object({
     repository: z.object({
       pullRequest: z.object({
         reviewThreads: z.object({
+          pageInfo: z.object({ hasNextPage: z.boolean() }),
           nodes: z.array(
             z.object({
               id: z.string(),
@@ -166,7 +195,6 @@ const threadsSchema = z.object({
               isOutdated: z.boolean(),
               path: z.string(),
               line: z.number().nullable(),
-              /** Who resolved it; not read for Bugbot, whose threads count as resolved whoever closed them. */
               resolvedBy: z.object({ login: z.string() }).nullable(),
               comments: z.object({ nodes: z.array(z.object({ author: z.object({ login: z.string() }).nullable(), body: z.string() })) }),
             }),
@@ -177,42 +205,49 @@ const threadsSchema = z.object({
   }),
 });
 
-/** Bugbot's findings: its review threads, each with the severity its first comment states. */
-function bugbotThreadsOf(json: unknown): ReviewFinding[] {
-  const { nodes } = threadsSchema.parse(json).data.repository.pullRequest.reviewThreads;
-  return nodes.flatMap((thread) => {
-    const first = thread.comments.nodes[0];
-    const severity = first && BUGBOT_LOGIN.test(first.author?.login ?? "") ? SEVERITY.exec(first.body)?.[1] : undefined;
-    if (!severity) return [];
-    return [
-      {
-        id: thread.id,
-        severity: severity.toLowerCase() as Severity,
-        category: null,
-        open: !thread.isResolved,
-        where: { path: thread.path, line: thread.line, outdated: thread.isOutdated },
-      },
-    ];
-  });
+type Thread = z.infer<typeof threadsSchema>["data"]["repository"]["pullRequest"]["reviewThreads"]["nodes"][number];
+
+const whereOf = (thread: Thread) => ({ path: thread.path, line: thread.line, outdated: thread.isOutdated });
+
+function bugbotFindingOf(thread: Thread): ReviewFinding | null {
+  const first = thread.comments.nodes[0];
+  const severity = first && BUGBOT_LOGIN.test(first.author?.login ?? "") ? SEVERITY.exec(first.body)?.[1] : undefined;
+  if (!severity) return null;
+  return { id: thread.id, severity: severity.toLowerCase() as Severity, category: null, open: !thread.isResolved, where: whereOf(thread) };
 }
 
-/** Bugbot's run on the head together with the findings on its review threads. */
-export function bugbotReportOf(review: BugbotReview, threadsJson: unknown): ReviewerReport {
-  const findings = bugbotThreadsOf(threadsJson);
-  switch (review.state) {
-    case "pending":
-      return { state: "pending", why: "Bugbot has no finished run on the head", findings };
-    case "failed":
-      return { state: "failed", why: review.conclusion, findings };
-    case "reviewed":
-      return { state: "reviewed", findings };
+function kodyFindingOf(thread: Thread): ReviewFinding | null {
+  const first = thread.comments.nodes[0];
+  if (!first || !KODY_LOGIN.test(first.author?.login ?? "")) return null;
+  return {
+    id: thread.id,
+    severity: (KODY_SEVERITY.exec(first.body)?.[1] as Severity | undefined) ?? null,
+    category: KODY_CATEGORY.exec(first.body)?.[1] ?? null,
+    open: !(thread.isResolved && KODY_LOGIN.test(thread.resolvedBy?.login ?? "")),
+    where: whereOf(thread),
+  };
+}
+
+const FINDINGS: Record<Reviewer, (thread: Thread) => ReviewFinding | null> = { bugbot: bugbotFindingOf, kody: kodyFindingOf };
+
+/**
+ * Each reviewer's run on the head (from checkStateOf) with every finding it has on the PR. Past the
+ * first 100 threads no reviewer's findings can be counted whole, so every report fails instead.
+ */
+export function reviewsOf(runs: Record<Reviewer, ReviewRun>, threadsJson: unknown, reviewers: readonly Reviewer[]): Partial<Record<Reviewer, ReviewerReport>> {
+  const { pageInfo, nodes } = threadsSchema.parse(threadsJson).data.repository.pullRequest.reviewThreads;
+  const reviews: Partial<Record<Reviewer, ReviewerReport>> = {};
+  for (const reviewer of reviewers) {
+    const findings = nodes.flatMap((thread) => FINDINGS[reviewer](thread) ?? []);
+    reviews[reviewer] = pageInfo.hasNextPage ? { state: "failed", why: TOO_MANY_THREADS, findings } : { ...runs[reviewer], findings };
   }
+  return reviews;
 }
 
 const THREADS_QUERY = `query($owner: String!, $name: String!, $number: Int!) {
   repository(owner: $owner, name: $name) {
     pullRequest(number: $number) {
-      reviewThreads(first: 100) { nodes { id isResolved isOutdated path line resolvedBy { login } comments(first: 1) { nodes { author { login } body } } } }
+      reviewThreads(first: 100) { pageInfo { hasNextPage } nodes { id isResolved isOutdated path line resolvedBy { login } comments(first: 1) { nodes { author { login } body } } } }
     }
   }
 }`;
@@ -247,7 +282,7 @@ export function pullsClient({ api, tokens }: { api: string; tokens: TokenSource 
     return { items, complete: items.length >= total };
   }
 
-  /** The PR's first 100 review threads, as GitHub's GraphQL answers; a GraphQL error is an error, not zero findings. */
+  /** GitHub's GraphQL can answer an error with status 200 (an exceeded rate limit does), so its `errors` are thrown here rather than read as zero findings. */
   async function reviewThreads(url: string): Promise<unknown> {
     const { repo, number } = parsePullUrl(url);
     const [owner, name] = repo.split("/");
@@ -297,6 +332,25 @@ export function pullsClient({ api, tokens }: { api: string; tokens: TokenSource 
     return Math.max(committed, seenAt ?? 0);
   }
 
+  /** Creates or edits the one comment on the PR that carries `marker`, so a decision is never posted twice. */
+  async function upsertComment(url: string, marker: string, body: string): Promise<CommentWrite> {
+    const { repo, number } = parsePullUrl(url);
+    const commentSchema = z.array(z.object({ id: z.number(), body: z.string().nullable().optional() }));
+    for (let page = 1; page <= FILE_PAGES; page++) {
+      const { json } = await request(repo, "GET", `/repos/${repo}/issues/${number}/comments?per_page=100&page=${page}`);
+      const batch = commentSchema.parse(json);
+      const ours = batch.find((c) => c.body?.includes(marker));
+      if (ours) {
+        if (ours.body === body) return "unchanged";
+        await request(repo, "PATCH", `/repos/${repo}/issues/comments/${ours.id}`, { body: { body } });
+        return "updated";
+      }
+      if (batch.length < 100) break;
+    }
+    await request(repo, "POST", `/repos/${repo}/issues/${number}/comments`, { body: { body } });
+    return "created";
+  }
+
   return {
     async pullRequest(url: string): Promise<PullRequest> {
       const { repo, number } = parsePullUrl(url);
@@ -336,8 +390,16 @@ export function pullsClient({ api, tokens }: { api: string; tokens: TokenSource 
     async pullDetail(url: string): Promise<PullDetail> {
       const { repo, number } = parsePullUrl(url);
       const { json } = await request(repo, "GET", `/repos/${repo}/pulls/${number}`);
-      const pull = pullSchema.extend({ mergeable: z.boolean().nullable(), base: z.object({ ref: z.string() }) }).parse(json);
-      return { state: stateOf(pull), mergeable: mergeableOf(pull.mergeable), headSha: pull.head.sha, baseRef: pull.base.ref };
+      const pull = pullSchema
+        .extend({ mergeable: z.boolean().nullable(), base: z.object({ ref: z.string(), repo: z.object({ default_branch: z.string() }) }) })
+        .parse(json);
+      return {
+        state: stateOf(pull),
+        mergeable: mergeableOf(pull.mergeable),
+        headSha: pull.head.sha,
+        baseRef: pull.base.ref,
+        defaultBranch: pull.base.repo.default_branch,
+      };
     },
 
     /** A file's text at a branch or commit, or null when it has none there. */
@@ -364,7 +426,7 @@ export function pullsClient({ api, tokens }: { api: string; tokens: TokenSource 
     async checkState(repo: RepoName, sha: string, { baseRef, seenAt, graceMs = DEFAULT_NO_CI_GRACE_MS, now = Date.now() }: CheckStateOptions = {}) {
       const report = await commitReport(repo, sha);
       // Without the base branch its required checks are unknown, so an empty report stays pending.
-      if (!nothingReported(report) || !baseRef) return checkStateOf(report.runs, report.status, report.complete);
+      if (!onlyReviewBotsReported(report) || !baseRef) return checkStateOf(report.runs, report.status, report.complete);
       const [pushed, required] = await Promise.all([pushedAt(repo, sha, seenAt), requiredStatusChecks(repo, baseRef)]);
       return checkStateOf(report.runs, report.status, report.complete, { pushedAt: pushed, now, graceMs, required });
     },
@@ -377,9 +439,22 @@ export function pullsClient({ api, tokens }: { api: string; tokens: TokenSource 
       return (await commitReport(repo, head)).runs.some(isBugbot);
     },
 
-    /** Bugbot's report on a head whose check-run state is `review` (from checkState). */
-    async readBugbot(url: string, review: BugbotReview): Promise<ReviewerReport> {
-      return bugbotReportOf(review, await reviewThreads(url));
+    /**
+     * The reports of `reviewers` on a head whose review runs are `runs` (from checkState). Read the
+     * runs first: a reviewer posts findings while its run is still going.
+     */
+    async readReviews(url: string, runs: Record<Reviewer, ReviewRun>, reviewers: readonly Reviewer[]): Promise<Partial<Record<Reviewer, ReviewerReport>>> {
+      if (reviewers.length === 0) return {};
+      return reviewsOf(runs, await reviewThreads(url), reviewers);
+    },
+
+    /**
+     * Asks Kody to review a head it skipped. One comment per head, so asking again changes nothing:
+     * Kody also takes an edited comment as a new command.
+     */
+    async startKodyReview(url: string, headSha: string): Promise<CommentWrite> {
+      const marker = `<!-- marshal-factory:kody-start-review ${headSha} -->`;
+      return upsertComment(url, marker, `@kody start-review\n\n${marker}`);
     },
 
     /** `sha` pins the head, so a push since the decision makes GitHub refuse the merge. */
@@ -439,30 +514,13 @@ export function pullsClient({ api, tokens }: { api: string; tokens: TokenSource 
       return { method: mergeMethodOf(flags), canPush: !describesToken || flags.permissions?.push !== false };
     },
 
-    /** The commit's checks with the names of those that failed, Bugbot's run aside. */
+    /** The commit's checks with the names of those that failed, the review bots' runs aside. */
     async commitChecks(repo: RepoName, sha: string): Promise<{ checks: CheckState; failed: string[] }> {
       const { runs, status, complete } = await commitReport(repo, sha);
       return { checks: checkStateOf(runs, status, complete).checks, failed: failedChecksOf(runs, status) };
     },
 
-    /** Creates or edits the one comment on the PR that carries `marker`, so a decision is never posted twice. */
-    async upsertComment(url: string, marker: string, body: string): Promise<CommentWrite> {
-      const { repo, number } = parsePullUrl(url);
-      const commentSchema = z.array(z.object({ id: z.number(), body: z.string().nullable().optional() }));
-      for (let page = 1; page <= FILE_PAGES; page++) {
-        const { json } = await request(repo, "GET", `/repos/${repo}/issues/${number}/comments?per_page=100&page=${page}`);
-        const batch = commentSchema.parse(json);
-        const ours = batch.find((c) => c.body?.includes(marker));
-        if (ours) {
-          if (ours.body === body) return "unchanged";
-          await request(repo, "PATCH", `/repos/${repo}/issues/comments/${ours.id}`, { body: { body } });
-          return "updated";
-        }
-        if (batch.length < 100) break;
-      }
-      await request(repo, "POST", `/repos/${repo}/issues/${number}/comments`, { body: { body } });
-      return "created";
-    },
+    upsertComment,
 
     /** Closes the PR unmerged; closing one already closed changes nothing. */
     async closePull(url: string): Promise<void> {

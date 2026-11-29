@@ -40,7 +40,7 @@ assert.equal(mergeMethodOf({ allow_squash_merge: false, allow_merge_commit: true
 assert.equal(mergeMethodOf({ allow_squash_merge: false, allow_merge_commit: false, allow_rebase_merge: true }), "rebase");
 const checkRun = (name: string, conclusion: string) => ({ name, status: "completed", conclusion });
 assert.deepEqual(
-  failedChecksOf([checkRun("build", "failure"), checkRun("Cursor Bugbot", "failure"), checkRun("lint", "success")], {
+  failedChecksOf([checkRun("build", "failure"), checkRun("Cursor Bugbot", "failure"), checkRun("Kody Code Review", "failure"), checkRun("lint", "success")], {
     state: "failure",
     total_count: 2,
     statuses: [
@@ -49,7 +49,7 @@ assert.deepEqual(
     ],
   }),
   ["build", "ci/e2e"],
-  "failed runs and statuses by name, Bugbot aside",
+  "failed runs and statuses by name, the review bots aside",
 );
 const base = { reasons: [], evaluatedAt: "2027-01-01T00:00:00.000Z", headSha: "h", headSeenAt: null, stageEventId: null };
 assert.equal(prCommentBody({ ...base, outcome: "pending", autonomy: "auto" }, assessment), null, "pending says nothing");
@@ -90,7 +90,7 @@ const pullJson = (p: Pull, sha: string) => ({
   merged_at: p.merged ? "2027-01-01T00:00:00Z" : null,
   closed_at: p.merged ? "2027-01-01T00:00:00Z" : null,
   head: { sha },
-  base: { ref: p.base },
+  base: { ref: p.base, repo: { default_branch: "main" } },
   mergeable: true,
   title: p.title,
   commits: 1,
@@ -134,7 +134,7 @@ const server = await serve(0, async (request) => {
     const state = checks.statuses.some((s) => s.state !== "success") ? "failure" : "success";
     return Response.json({ state, total_count: checks.statuses.length, statuses: checks.statuses });
   }
-  if (path === "/graphql") return Response.json({ data: { repository: { pullRequest: { reviewThreads: { nodes: [] } } } } });
+  if (path === "/graphql") return Response.json({ data: { repository: { pullRequest: { reviewThreads: { pageInfo: { hasNextPage: false }, nodes: [] } } } } });
   if ((m = /^\/repos\/([^/]+\/[^/]+)\/issues\/(\d+)\/events$/.exec(path))) {
     const p = pulls.get(pullKey(m[1]!, Number(m[2])));
     return Response.json(p?.merged ? [{ event: "labeled", commit_id: null }, { event: "merged", commit_id: p.merged }] : []);
