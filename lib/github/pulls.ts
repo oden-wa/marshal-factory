@@ -220,8 +220,7 @@ function bugbotFindingOf(thread: Thread): ReviewFinding | null {
   const first = thread.comments.nodes[0];
   const severity = first && BUGBOT_LOGIN.test(first.author?.login ?? "") ? (SEVERITY.exec(first.body)?.[1]?.toLowerCase() as Severity | undefined) : undefined;
   if (!severity) return null;
-  const resolved = thread.isResolved && (severity !== "high" || BUGBOT_LOGIN.test(thread.resolvedBy?.login ?? ""));
-  return { id: thread.id, url: first.url, severity, category: null, open: !resolved, where: whereOf(thread) };
+  return { id: thread.id, url: first.url, severity, category: null, open: !(thread.isResolved && BUGBOT_LOGIN.test(thread.resolvedBy?.login ?? "")), where: whereOf(thread) };
 }
 
 function kodyFindingOf(thread: Thread): ReviewFinding | null {

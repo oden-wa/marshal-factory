@@ -232,7 +232,7 @@ function hardLimits(input: DecisionInput, pr: PrFacts) {
     const label = REVIEWER_LABELS[reviewer];
     if (report.state === "failed") reasons.push(`${label} がレビューを完了しませんでした（${report.why}）。`);
     const open = report.findings.filter((f) => blocks(reviewer, f) && !accepted.some((a) => a.finding.id === f.id));
-    if (open.length > 0) reasons.push(`${label} の未解決の指摘（low を除く）が ${open.length} 件あります。`);
+    if (open.length > 0) reasons.push(`${label} が閉じていない指摘（low を除く）が ${open.length} 件あります。`);
   }
   reasons.push(...refused);
   for (const name of input.policy.unknownReviewers) reasons.push(`リポジトリの設定にある必須レビュアー「${name}」を、このファクトリーは読めません。リポジトリの設定を保存し直すと外れます。`);

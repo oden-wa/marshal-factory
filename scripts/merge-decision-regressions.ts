@@ -158,10 +158,10 @@ assert.deepEqual(
 handsOver({ labels: ["factory", "Review"] }, /"review" ラベル/, "the review label forces a handover");
 handsOver({ pr: facts({ checks: "failure" }) }, /チェックが失敗しました/, "a failed check");
 handsOver({ pr: facts({ mergeable: "conflicting" }) }, /コンフリクト/, "a conflict");
-handsOver({ pr: facts({ bugbot: { review: { state: "reviewed" }, findings: [{ severity: "medium", resolved: false }] } }) }, /未解決の指摘（low を除く）が 1 件あります/, "an open Bugbot finding");
+handsOver({ pr: facts({ bugbot: { review: { state: "reviewed" }, findings: [{ severity: "medium", resolved: false }] } }) }, /が閉じていない指摘（low を除く）が 1 件あります/, "an open Bugbot finding");
 assert.equal(decideMerge(input({ pr: facts({ bugbot: { review: { state: "reviewed" }, findings: [{ severity: "high", resolved: true }, { severity: "low", resolved: false }] } }) })).outcome, "merge", "resolved and low findings pass");
 // A thread stays open across pushes, so a run still pending keeps the findings of the last one: they hold the PR and show in the summary.
-handsOver({ pr: facts({ bugbot: { review: { state: "pending" }, findings: [{ severity: "high", resolved: false }] } }) }, /未解決の指摘（low を除く）が 1 件あります/, "an open finding while Bugbot is pending again");
+handsOver({ pr: facts({ bugbot: { review: { state: "pending" }, findings: [{ severity: "high", resolved: false }] } }) }, /が閉じていない指摘（low を除く）が 1 件あります/, "an open finding while Bugbot is pending again");
 assert.deepEqual(
   reviewSummary(facts({ bugbot: { review: { state: "pending" }, findings: [{ severity: "high", resolved: false }, { severity: "low", resolved: true }] } }), input().policy, null).reviewers,
   [{ reviewer: "bugbot", state: "pending", why: "no finished run", open: { critical: 0, high: 1, medium: 0, low: 0, unrated: 0 }, resolved: 1 }],
@@ -258,9 +258,9 @@ for (const run of [KODY_NONE, { state: "pending", why: "Kody completed with warn
   handsOver({ ...withKody, pr: kodyPr(kodyReport(run)), headSeenAt: NOW - 61 * 60_000 }, /^60 分以内に終わりませんでした: Kody$/, `${run.why}: until the timeout`);
 }
 handsOver({ ...withKody, pr: kodyPr(kodyReport({ state: "failed", why: "failure" })) }, /^Kody がレビューを完了しませんでした（failure）。$/, "a failed Kody run");
-handsOver({ ...withKody, pr: kodyPr(kodyReport({ state: "reviewed" }, [{}])) }, /^Kody の未解決の指摘（low を除く）が 1 件あります。$/, "an open finding, outdated with no line, still blocks");
+handsOver({ ...withKody, pr: kodyPr(kodyReport({ state: "reviewed" }, [{}])) }, /^Kody が閉じていない指摘（low を除く）が 1 件あります。$/, "an open finding, outdated with no line, still blocks");
 for (const severity of ["critical", null] as const) {
-  handsOver({ ...withKody, pr: kodyPr(kodyReport({ state: "reviewed" }, [{ severity }])) }, /^Kody の未解決の指摘/, `a ${severity ?? "badgeless"} finding blocks`);
+  handsOver({ ...withKody, pr: kodyPr(kodyReport({ state: "reviewed" }, [{ severity }])) }, /^Kody が閉じていない指摘/, `a ${severity ?? "badgeless"} finding blocks`);
 }
 assert.equal(decideMerge(input({ ...withKody, pr: kodyPr(kodyReport({ state: "reviewed" }, [{ severity: "low" }, { open: false }])) })).outcome, "merge", "low and closed findings pass");
 assert.equal(
@@ -301,7 +301,7 @@ const bothPr = (kody: Partial<ReviewFinding>[], bugbot: BugbotFacts["findings"] 
     "the summary lists each dismissal with its thread and leaves it out of the open counts",
   );
   assert.equal(reviewSummary(mediums, BOTH.policy, dismissing(dismiss("kody", KODY_0), dismiss("kody", KODY_0))).dismissed.length, 1, "a finding dismissed twice counts once");
-  handsOver({ ...BOTH, pr: mediums, assessment: { ...unsure("Not sure the sort is stable."), dismissals: both.dismissals } }, /^Kody の未解決の指摘/, "a handover dismisses nothing");
+  handsOver({ ...BOTH, pr: mediums, assessment: { ...unsure("Not sure the sort is stable."), dismissals: both.dismissals } }, /^Kody が閉じていない指摘/, "a handover dismisses nothing");
 }
 handsOver({ ...BOTH, pr: bothPr([{ severity: "critical" }]), assessment: dismissing(dismiss("kody", KODY_0)) }, /^Kody の指摘（Bug、critical）はオーナーしか却下できません: /, "Kody critical is the owner's to dismiss");
 handsOver({ ...BOTH, pr: bothPr([{ severity: "medium", category: "SECURITY" }]), assessment: dismissing(dismiss("kody", KODY_0)) }, /^Kody の指摘（SECURITY、medium）はオーナーしか/, "so is a Security finding, in any case");
@@ -311,7 +311,7 @@ handsOver({ ...BOTH, pr: bothPr([], [{ severity: "high", resolved: false }]), as
 handsOver({ ...BOTH, pr: bothPr([{ severity: "medium" }]), assessment: dismissing(dismiss("kody", findingUrl(999))) }, /^エージェントが却下した 1 件目の指摘が Kody の指摘に見つかりません。$/, "a URL that names no finding, without echoing it");
 handsOver(
   { ...BOTH, pr: bothPr([{ severity: "medium" }, { severity: "critical" }]), assessment: dismissing(dismiss("kody", KODY_0), dismiss("kody", findingUrl(101))) },
-  /^Kody の未解決の指摘（low を除く）が 2 件あります。$/,
+  /^Kody が閉じていない指摘（low を除く）が 2 件あります。$/,
   "one dismissal the agent may not make voids them all",
 );
 assert.deepEqual(
@@ -329,7 +329,7 @@ assert.deepEqual(
   const medium = bothPr([{ severity: "medium" }]);
   const stale = { ...dismissing(dismiss("kody", KODY_0)), headSha: "a1b2c3d4e5" };
   handsOver({ ...BOTH, pr: medium, assessment: stale }, /^エージェントの却下は a1b2c3d の時点のもので、プルリクエストの最新は h1 です。$/, "dismissals made before a push void them all");
-  handsOver({ ...BOTH, pr: medium, assessment: stale }, /^Kody の未解決の指摘（low を除く）が 1 件あります。$/, "and the finding blocks again");
+  handsOver({ ...BOTH, pr: medium, assessment: stale }, /^Kody が閉じていない指摘（low を除く）が 1 件あります。$/, "and the finding blocks again");
   assert.deepEqual(reviewSummary(medium, BOTH.policy, stale).dismissed, [], "nothing is listed as dismissed");
   handsOver({ ...BOTH, pr: medium, assessment: assessment({ dismissals: [dismiss("kody", KODY_0)] }) }, /^エージェントの却下がどのコミットに対するものか記録がありません/, "so do dismissals with no recorded commit");
   assert.deepEqual(decideMerge(input({ ...BOTH, pr: bothPr([]), assessment: assessment() })), { outcome: "merge", reasons: [] }, "a report with nothing to dismiss needs no commit");
@@ -436,7 +436,7 @@ assert.deepEqual(
       { state: "reviewed" },
       graph([
       thread("cursor", "### Bug\n\n**High Severity**\n\nx"),
-      thread("cursor[bot]", "**Medium Severity** y", true),
+      thread("cursor[bot]", "**Medium Severity** y", true, "cursor[bot]"),
       thread("cursor", "**Low Severity** z"),
       thread("someone", "**High Severity** quoted by a human"),
       thread("cursor", "a note with no severity"),
@@ -456,18 +456,14 @@ assert.deepEqual(
   assert.deepEqual(found, { id: "PRRT_x", url: `https://github.com/o/r/pull/9#discussion_r${threadId}`, severity: "high", category: null, open: true, where: { path: "lib/a.ts", line: null, outdated: true } }, "a finding says which thread, where, and whether the diff moved on");
   assert.deepEqual(bugbotReportOf(PENDING, graph([thread("cursor", "**High Severity**")])).findings.length, 1, "a run still pending keeps what the last one found");
   assert.deepEqual(bugbotReportOf({ state: "failed", why: "timed_out" }, graph([])), { state: "failed", why: "timed_out", findings: [] });
-  const resolvedBy = (login: string | null) => ({ ...thread("cursor", "**High Severity** x", true), resolvedBy: login ? { login } : null });
-  assert.deepEqual(
-    legacyFindings(bugbotReportOf({ state: "reviewed" }, graph([resolvedBy("cursor[bot]"), resolvedBy("cursor"), resolvedBy("owner"), resolvedBy("factory-app[bot]"), resolvedBy(null)]))),
-    [
-      { severity: "high", resolved: true },
-      { severity: "high", resolved: true },
-      { severity: "high", resolved: false },
-      { severity: "high", resolved: false },
-      { severity: "high", resolved: false },
-    ],
-    "a Bugbot high closes only when Bugbot resolves it, since an agent may resolve with the owner's own login",
-  );
+  for (const severity of ["High", "Medium", "Low"]) {
+    const resolvedBy = (login: string | null) => ({ ...thread("cursor", `**${severity} Severity** x`, true), resolvedBy: login ? { login } : null });
+    assert.deepEqual(
+      bugbotReportOf({ state: "reviewed" }, graph([resolvedBy("cursor[bot]"), resolvedBy("cursor"), resolvedBy("owner"), resolvedBy("factory-app[bot]"), resolvedBy(null)])).findings.map((f) => f.open),
+      [false, false, true, true, true],
+      `a Bugbot ${severity.toLowerCase()} closes only when Bugbot resolves it, since an agent may resolve with the owner's own login`,
+    );
+  }
 }
 const kodyBody = (severity: string | null, category = "Bug") =>
   [
