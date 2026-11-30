@@ -184,12 +184,13 @@ export type AcceptedDismissal = Omit<Dismissal, "finding"> & { finding: ReviewFi
 
 /**
  * The agent's dismissals the gate accepts, or why it accepts none. Only a merge recommendation
- * dismisses anything. A finding that doesn't block (low, resolved, or from a reviewer the repo
- * doesn't require) is passed over, and one dismissal the agent may not make voids them all.
- * Dismissals made at another commit, or at one the reporter never recorded, void them all too.
+ * dismisses anything. A dismissal for a reviewer the repo doesn't require, or of a finding that
+ * doesn't block (low or resolved), is passed over, and one dismissal the agent may not make voids
+ * them all. Dismissals made at another commit, or at one the reporter never recorded, void them all too.
  */
 export function dismissalsOf(policy: RepoPolicy, assessment: MergeAssessment | null, pr: Pick<PrFacts, "headSha" | "reviews">): { accepted: AcceptedDismissal[]; refused: string[] } {
-  if (assessment?.recommendation !== "merge" || !assessment.dismissals?.length) return { accepted: [], refused: [] };
+  const dismissals = assessment?.recommendation === "merge" ? [...(assessment.dismissals ?? []).entries()].filter(([, d]) => policy.requiredReviewers.includes(d.reviewer)) : [];
+  if (!assessment || dismissals.length === 0) return { accepted: [], refused: [] };
   if (assessment.headSha !== pr.headSha) {
     const why = assessment.headSha
       ? `エージェントの却下は ${shortSha(assessment.headSha)} の時点のもので、プルリクエストの最新は ${shortSha(pr.headSha)} です。`
@@ -199,8 +200,7 @@ export function dismissalsOf(policy: RepoPolicy, assessment: MergeAssessment | n
   const { reviews } = pr;
   const accepted: AcceptedDismissal[] = [];
   const refused: string[] = [];
-  for (const [i, dismissal] of (assessment.dismissals ?? []).entries()) {
-    if (!policy.requiredReviewers.includes(dismissal.reviewer)) continue;
+  for (const [i, dismissal] of dismissals) {
     const label = REVIEWER_LABELS[dismissal.reviewer];
     const finding = reviews[dismissal.reviewer]?.findings.find((f) => f.url === dismissal.finding);
     if (!finding) {

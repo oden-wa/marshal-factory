@@ -333,6 +333,11 @@ assert.deepEqual(
   assert.deepEqual(reviewSummary(medium, BOTH.policy, stale).dismissed, [], "nothing is listed as dismissed");
   handsOver({ ...BOTH, pr: medium, assessment: assessment({ dismissals: [dismiss("kody", KODY_0)] }) }, /^エージェントの却下がどのコミットに対するものか記録がありません/, "so do dismissals with no recorded commit");
   assert.deepEqual(decideMerge(input({ ...BOTH, pr: bothPr([]), assessment: assessment() })), { outcome: "merge", reasons: [] }, "a report with nothing to dismiss needs no commit");
+  const bugbotOnly = [dismiss("bugbot", BUGBOT_0)];
+  assert.deepEqual(decideMerge(input({ ...withKody, pr: bothPr([]), assessment: { ...dismissing(...bugbotOnly), headSha: "a1b2c3d4e5" } })), { outcome: "merge", reasons: [] }, "dismissals only for reviewers the repo doesn't require need no current commit");
+  assert.deepEqual(decideMerge(input({ ...withKody, pr: bothPr([]), assessment: assessment({ dismissals: bugbotOnly }) })), { outcome: "merge", reasons: [] }, "nor a recorded one");
+  handsOver({ ...withKody, pr: medium, assessment: { ...dismissing(...bugbotOnly, dismiss("kody", KODY_0)), headSha: "a1b2c3d4e5" } }, /^エージェントの却下は a1b2c3d の時点のもの/, "one for a required reviewer still needs the current commit");
+  handsOver({ ...withKody, pr: medium, assessment: dismissing(...bugbotOnly, dismiss("kody", findingUrl(999))) }, /^エージェントが却下した 2 件目の指摘が Kody の指摘に見つかりません。$/, "a refusal counts the agent's own list");
 }
 assert.deepEqual(
   (({ outcome, review }) => ({ outcome, review }))(

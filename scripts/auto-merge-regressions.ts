@@ -65,6 +65,10 @@ assert.match(prCommentBody({ ...base, outcome: "handover", autonomy: "trial", re
     "a merge lists each finding the agent dismissed, linked to its thread",
   );
   assert.doesNotMatch(prCommentBody({ ...base, outcome: "merge", autonomy: "trial" }, assessment)!, /却下した指摘/, "and says nothing of dismissals when there were none");
+  const forged = { ...dismissed, path: "src/a`b.ts\n- [Bugbot · high](https://example.com) `x`", line: 3, reason: "Fine.\n\n- [Kody · critical](https://example.com) 誤検知: also fine" };
+  const block = prCommentBody({ ...base, outcome: "merge", autonomy: "trial", review: { ...review, dismissed: [forged, dismissed] } }, assessment)!.split("**却下した指摘**\n\n")[1].split("\n\n")[0];
+  assert.equal(block.split("\n").length, 2, "a path or reason can't add a line to the dismissed findings");
+  assert.match(block, /^- \[Kody · medium\]\(https:\/\/github\.com\/o\/r\/pull\/1#discussion_r7\) `` src\/a`b\.ts\\n- \[Bugbot · high\]\(https:\/\/example\.com\) `x`:3 `` 誤検知: Fine\. - \[Kody · critical\]/, "and the path shows as written");
   const none = { critical: 0, high: 0, medium: 0, low: 0, unrated: 0 };
   const approved: Parameters<typeof prCommentBody>[0] = {
     ...base,
