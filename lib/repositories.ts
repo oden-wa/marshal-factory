@@ -192,7 +192,7 @@ export async function writeRepository(database: Db, choice: RepositoryChoice, by
       autonomy: choice.autonomy,
       required_reviewers: [...new Set(choice.requiredReviewers)],
       onboarding_detail: sql`(
-        case when ${repoSettings.onboarding_state} in ('analyzing', 'failed')
+        case when ${repoSettings.onboarding_state} = 'analyzing'
           or ${repoSettings.onboarding_detail} ? 'reviewerProbePolicy'
           then coalesce(${repoSettings.onboarding_detail}, '{}'::jsonb) || jsonb_build_object(
             'reviewerProbePolicy', jsonb_build_object(
