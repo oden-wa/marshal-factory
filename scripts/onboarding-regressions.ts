@@ -1151,6 +1151,155 @@ try {
     afterAgentFailure.onboarding_detail?.reviewerProbePolicy, await leases(),
   ], ["failed", undefined, "The onboarding agent could not write a recipe: no recipe", { phase: "pending", manual: false }, []], "the agent can record its own failure even with a prior recipe on the row");
 
+  const agentPushOutcomes = [];
+  for (const arrival of ["during-read", "already-running"]) {
+    const repo = `${NS}/agent-push-${arrival}`;
+    const push = { repo, files: [recipes.RECIPE_PATH] };
+    await insert(repo, "analyzing");
+    await actions.writeRepoRequest(db, "onboard_repo", repo, sameStart);
+    await writeRepository(db, { ...manual, repo, requiredReviewers: [] }, OWNER, sameStart);
+
+    let agentRun: OnboardingDetail["run"];
+    if (arrival === "during-read") {
+      const readingMain = Promise.withResolvers<void>();
+      const releaseMain = Promise.withResolvers<void>();
+      runner.onboardingRuntime.committedRecipe = async () => {
+        runner.onboardingRuntime.committedRecipe = readCommitted;
+        readingMain.resolve();
+        await releaseMain.promise;
+        return JSON.stringify(oldRecipe);
+      };
+      const pushing = runner.repoPushed(push);
+      try {
+        await Promise.race([readingMain.promise, pushing.then(() => assert.fail("the push did not read main"))]);
+        assert.deepEqual(await runner.onboardRepo(repo), { repo, agent: "thread-onb" });
+        agentRun = (await detail(repo)).run;
+      } finally {
+        runner.onboardingRuntime.committedRecipe = readCommitted;
+        releaseMain.resolve();
+        await pushing;
+      }
+    } else {
+      assert.deepEqual(await runner.onboardRepo(repo), { repo, agent: "thread-onb" });
+      agentRun = (await detail(repo)).run;
+      committed[repo] = JSON.stringify(oldRecipe);
+      await runner.repoPushed(push);
+    }
+
+    const waiting = await row(repo);
+    assert.deepEqual([waiting.onboarding_started_at, waiting.onboarding_state, waiting.onboarding_detail?.run, await leases()],
+      [sameStart, "analyzing", agentRun, [[slotA, "onboarding", repo]]], "a recipe push keeps the running agent and its lease");
+    committed[repo] = JSON.stringify(newRecipe);
+    let rereads = 0;
+    runner.onboardingRuntime.committedRecipe = async (reading) => {
+      if (reading === repo && ++rereads === 1) throw new Error("main is temporarily unavailable");
+      return readCommitted(reading);
+    };
+    try {
+      await runner.advanceOnboarding({ only: [repo] });
+      assert.equal(rereads, 0, "main is not reread while the agent is still working");
+      await completeAgent(repo, arrival === "during-read" ? { failed: "no recipe" } : { prUrl: `https://github.com/${repo}/pull/7` });
+      await runner.advanceOnboarding({ only: [repo] });
+      await runner.advanceOnboarding({ only: [repo] });
+      await runner.advanceOnboarding({ only: [repo] });
+    } finally {
+      runner.onboardingRuntime.committedRecipe = readCommitted;
+    }
+    const refreshed = await row(repo);
+    agentPushOutcomes.push({
+      arrival, rereads, state: refreshed.onboarding_state, source: refreshed.onboarding_detail?.recipeSource,
+      recipe: refreshed.onboarding_detail?.recipe, run: refreshed.onboarding_detail?.run,
+      policy: refreshed.onboarding_detail?.reviewerProbePolicy, reviewers: refreshed.required_reviewers,
+    });
+  }
+
+  const RETRY_DEFERRED = `${NS}/retry-during-deferred-main`;
+  await insert(RETRY_DEFERRED, "analyzing");
+  await actions.writeRepoRequest(db, "onboard_repo", RETRY_DEFERRED, sameStart);
+  assert.deepEqual(await runner.onboardRepo(RETRY_DEFERRED), { repo: RETRY_DEFERRED, agent: "thread-onb" });
+  committed[RETRY_DEFERRED] = JSON.stringify(newRecipe);
+  await runner.repoPushed({ repo: RETRY_DEFERRED, files: [recipes.RECIPE_PATH] });
+  const startedRecheck = Promise.withResolvers<void>();
+  const releaseRecheck = Promise.withResolvers<void>();
+  let retryReads = 0;
+  runner.onboardingRuntime.committedRecipe = async (repo) => {
+    assert.equal(repo, RETRY_DEFERRED);
+    retryReads++;
+    startedRecheck.resolve();
+    await releaseRecheck.promise;
+    return readCommitted(repo);
+  };
+  const finishing = (async () => {
+    await completeAgent(RETRY_DEFERRED, { failed: "no recipe" });
+    await runner.advanceOnboarding({ only: [RETRY_DEFERRED] });
+  })();
+  const nextStart = new Date(sameStart.getTime() + 1);
+  const recheckInFlight = await Promise.race([startedRecheck.promise.then(() => true), finishing.then(() => false)]);
+  try {
+    await actions.writeRepoRequest(db, "onboard_repo", RETRY_DEFERRED, nextStart);
+  } finally {
+    releaseRecheck.resolve();
+    try {
+      await finishing;
+      await runner.advanceOnboarding({ only: [RETRY_DEFERRED] });
+    } finally {
+      runner.onboardingRuntime.committedRecipe = readCommitted;
+    }
+  }
+  const afterDeferredRetry = await row(RETRY_DEFERRED);
+
+  const graceOutcomes = [];
+  for (const detected of [[], ["kody"]] satisfies Reviewer[][]) {
+    const repo = `${NS}/grace-crossing-${detected[0] ?? "empty"}`;
+    const pr = await watch(repo, [], ["bugbot"]);
+    const startedListing = Promise.withResolvers<void>();
+    const releaseListing = Promise.withResolvers<void>();
+    let now = probeDeadline - 1;
+    runner.onboardingRuntime.now = () => new Date(now);
+    runner.onboardingRuntime.reviewersRan = async (checking) => {
+      assert.equal(checking, pr);
+      startedListing.resolve();
+      await releaseListing.promise;
+      return { ran: detected, complete: true };
+    };
+    const probing = runner.advanceOnboarding({ only: [repo] });
+    try {
+      await Promise.race([startedListing.promise, probing.then(() => assert.fail("the reviewer listing did not start"))]);
+      now = probeDeadline + 1;
+    } finally {
+      releaseListing.resolve();
+      runner.onboardingRuntime.reviewersRan = readReviewers;
+      try {
+        await probing;
+        const crossing = await row(repo);
+        await runner.advanceOnboarding({ only: [repo] });
+        const afterGrace = await row(repo);
+        graceOutcomes.push({
+          crossing: [crossing.required_reviewers, crossing.onboarding_detail?.reviewerProbe?.pending],
+          afterGrace: [afterGrace.required_reviewers, afterGrace.onboarding_detail?.reviewerProbe?.pending],
+        });
+      } finally {
+        runner.onboardingRuntime.now = realNow;
+      }
+    }
+  }
+
+  assert.deepEqual({
+    agentPushOutcomes,
+    retry: [recheckInFlight, retryReads, afterDeferredRetry.onboarding_started_at, afterDeferredRetry.onboarding_state, afterDeferredRetry.onboarding_detail?.recipe],
+    graceOutcomes,
+  }, {
+    agentPushOutcomes: ["during-read", "already-running"].map((arrival) => ({
+      arrival, rereads: 2, state: "needs_input", source: "committed", recipe: newRecipe, run: undefined,
+      policy: { phase: "completed", manual: true }, reviewers: [],
+    })),
+    retry: [true, 1, nextStart, "analyzing", undefined],
+    graceOutcomes: [
+      { crossing: [["bugbot"], ["bugbot", "kody"]], afterGrace: [[], undefined] },
+      { crossing: [["bugbot", "kody"], ["bugbot"]], afterGrace: [["kody"], undefined] },
+    ],
+  }, "a push survives either agent outcome and a lookup crossing the deadline settles only the reviewers it saw");
+
   // A run that never gets recorded hands its lease back: here the sandbox cannot be created.
   const FLAKY = `${NS}/flaky`;
   await insert(FLAKY, "analyzing");
