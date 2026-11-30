@@ -380,6 +380,7 @@ try {
   const dismissing: AssessmentInput = {
     ...assessment,
     recommendation: "merge",
+    headSha: "h44",
     dismissals: [441, 442].map((r) => ({ reviewer: r === 441 ? "bugbot" : "kody", finding: `${prUrl(44)}#discussion_r${r}`, kind: "false-positive", reason: "The list is never empty here." })),
   };
   const dismissedUrls = async (k: string) => (await row(k)).merge_decision?.review?.dismissed.map((d) => d.url);

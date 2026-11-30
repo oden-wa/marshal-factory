@@ -186,9 +186,17 @@ export type AcceptedDismissal = Omit<Dismissal, "finding"> & { finding: ReviewFi
  * The agent's dismissals the gate accepts, or why it accepts none. Only a merge recommendation
  * dismisses anything. A finding that doesn't block (low, resolved, or from a reviewer the repo
  * doesn't require) is passed over, and one dismissal the agent may not make voids them all.
+ * Dismissals made at another commit, or at one the reporter never recorded, void them all too.
  */
-export function dismissalsOf(policy: RepoPolicy, assessment: MergeAssessment | null, reviews: PrFacts["reviews"]): { accepted: AcceptedDismissal[]; refused: string[] } {
-  if (assessment?.recommendation !== "merge") return { accepted: [], refused: [] };
+export function dismissalsOf(policy: RepoPolicy, assessment: MergeAssessment | null, pr: Pick<PrFacts, "headSha" | "reviews">): { accepted: AcceptedDismissal[]; refused: string[] } {
+  if (assessment?.recommendation !== "merge" || !assessment.dismissals?.length) return { accepted: [], refused: [] };
+  if (assessment.headSha !== pr.headSha) {
+    const why = assessment.headSha
+      ? `エージェントの却下は ${shortSha(assessment.headSha)} の時点のもので、プルリクエストの最新は ${shortSha(pr.headSha)} です。`
+      : `エージェントの却下がどのコミットに対するものか記録がありません（プルリクエストの最新は ${shortSha(pr.headSha)}）。`;
+    return { accepted: [], refused: [why] };
+  }
+  const { reviews } = pr;
   const accepted: AcceptedDismissal[] = [];
   const refused: string[] = [];
   for (const dismissal of assessment.dismissals ?? []) {
@@ -216,7 +224,7 @@ function hardLimits(input: DecisionInput, pr: PrFacts) {
   if (input.labels.some((l) => l.toLowerCase() === REVIEW_LABEL)) reasons.push(`イシューに "${REVIEW_LABEL}" ラベルが付いています。`);
   if (pr.checks === "failure") reasons.push("最新のコミットでチェックが失敗しました。");
   if (pr.mergeable === "conflicting") reasons.push("プルリクエストがベースブランチとコンフリクトしています。");
-  const { accepted, refused } = dismissalsOf(input.policy, input.assessment, pr.reviews);
+  const { accepted, refused } = dismissalsOf(input.policy, input.assessment, pr);
   for (const reviewer of input.policy.requiredReviewers) {
     const report = pr.reviews[reviewer];
     if (!report) continue;
@@ -319,7 +327,7 @@ export const noCiReason = (headSha: string) => `このリポジトリには CI �
 
 /** Each required reviewer's line and the accepted dismissals; a reviewer never read shows as pending with nothing found. */
 export function reviewSummary(pr: Pick<PrFacts, "headSha" | "files" | "reviews">, policy: RepoPolicy, assessment: MergeAssessment | null): ReviewSummary {
-  const { accepted } = dismissalsOf(policy, assessment, pr.reviews);
+  const { accepted } = dismissalsOf(policy, assessment, pr);
   const dismissedIds = new Set(accepted.map((a) => a.finding.id));
   return {
     headSha: pr.headSha,

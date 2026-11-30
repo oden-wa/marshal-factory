@@ -83,6 +83,8 @@ export type MergeAssessment = {
   notes?: string;
   screenshots?: ScreenshotRef[];
   dismissals?: Dismissal[];
+  /** The commit the reporter had checked out when the agent reported; ingest sets it, never the agent. */
+  headSha?: string;
 };
 
 /** A six-check report: merge meant confident; a handover's failed checks, or else its review focus, are the reason. */
@@ -110,5 +112,7 @@ export function normalizeAssessment(a: AssessmentInput): MergeAssessment {
 /** A stored assessment, from before or after the six checks were dropped, or null when it isn't one. */
 export function parseAssessment(value: unknown): MergeAssessment | null {
   const parsed = assessmentInputSchema.safeParse(value);
-  return parsed.success ? normalizeAssessment(parsed.data) : null;
+  if (!parsed.success) return null;
+  const { headSha } = parsed.data;
+  return { ...normalizeAssessment(parsed.data), ...(typeof headSha === "string" && { headSha }) };
 }

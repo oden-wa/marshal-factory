@@ -275,7 +275,7 @@ const findingUrl = (i: number) => `https://github.com/o/r/pull/1#discussion_r${i
 const KODY_0 = findingUrl(100);
 const BUGBOT_0 = findingUrl(0);
 const dismiss = (reviewer: Reviewer, finding: string, kind: "false-positive" | "over-engineering" = "false-positive") => ({ reviewer, finding, kind, reason: "The list is never empty here." });
-const dismissing = (...dismissals: ReturnType<typeof dismiss>[]) => assessment({ dismissals });
+const dismissing = (...dismissals: ReturnType<typeof dismiss>[]) => assessment({ dismissals, headSha: "h1" });
 const bothPr = (kody: Partial<ReviewFinding>[], bugbot: BugbotFacts["findings"] = []) =>
   facts({ reviews: { kody: kodyReport({ state: "reviewed" }, kody), bugbot: bugbotReport({ review: { state: "reviewed" }, findings: bugbot }) } });
 {
@@ -323,6 +323,15 @@ assert.deepEqual(
   const lowDismissed = dismissing(dismiss("kody", KODY_0));
   assert.deepEqual(decideMerge(input({ ...BOTH, pr: low, assessment: lowDismissed })), { outcome: "merge", reasons: [] }, "a dismissed low finding is passed over, not refused");
   assert.deepEqual(reviewSummary(low, BOTH.policy, lowDismissed).dismissed, [], "and not listed as dismissed");
+}
+{
+  const medium = bothPr([{ severity: "medium" }]);
+  const stale = { ...dismissing(dismiss("kody", KODY_0)), headSha: "a1b2c3d4e5" };
+  handsOver({ ...BOTH, pr: medium, assessment: stale }, /^エージェントの却下は a1b2c3d の時点のもので、プルリクエストの最新は h1 です。$/, "dismissals made before a push void them all");
+  handsOver({ ...BOTH, pr: medium, assessment: stale }, /^Kody の未解決の指摘（low を除く）が 1 件あります。$/, "and the finding blocks again");
+  assert.deepEqual(reviewSummary(medium, BOTH.policy, stale).dismissed, [], "nothing is listed as dismissed");
+  handsOver({ ...BOTH, pr: medium, assessment: assessment({ dismissals: [dismiss("kody", KODY_0)] }) }, /^エージェントの却下がどのコミットに対するものか記録がありません/, "so do dismissals with no recorded commit");
+  assert.deepEqual(decideMerge(input({ ...BOTH, pr: bothPr([]), assessment: assessment() })), { outcome: "merge", reasons: [] }, "a report with nothing to dismiss needs no commit");
 }
 assert.deepEqual(
   (({ outcome, review }) => ({ outcome, review }))(
@@ -634,6 +643,11 @@ try {
   await ingest(db, [stage(7, { ...prReport, prUrl: prUrl(0), assessment: second })]);
   await ingest(db, [stage(8, { stage: "implementing", summary: "again" }), stage(9, { ...prReport, prUrl: prUrl(0) })]);
   assert.equal((await row(INGEST)).merge_assessment, null, "a pr report without one clears it");
+  await ingest(db, [stage(10, { ...prReport, prUrl: prUrl(0), headSha: "c0ffee1", assessment: { ...assessment(), headSha: "forged" } })]);
+  assert.deepEqual((await row(INGEST)).merge_assessment, { ...assessment(), headSha: "c0ffee1" }, "the commit is the reporter's, never the agent's");
+  assert.equal(parseAssessment((await row(INGEST)).merge_assessment)?.headSha, "c0ffee1", "and reaches the decision");
+  await ingest(db, [stage(11, { ...prReport, prUrl: prUrl(0), assessment: { ...assessment(), headSha: "forged" } })]);
+  assert.deepEqual((await row(INGEST)).merge_assessment, assessment(), "a report without one stores none");
 
   // The runner pass, against stubbed GitHub and Linear.
   hosts.wake = async (job) => {
