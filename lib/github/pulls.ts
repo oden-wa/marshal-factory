@@ -90,12 +90,18 @@ const isKody = (run: CheckRun) => run.name === KODY_CHECK && run.app?.slug === "
  * Only Kody's success is a whole review: neutral (completed with warnings) is a partial one, and
  * skipped is a head it did not review. Only the latest started run decides; tied runs must all pass.
  */
+function latestKodyRuns(runs: readonly CheckRun[]): CheckRun[] {
+  if (runs.length <= 1) return [...runs];
+  const dated = runs.map((run) => ({ run, startedAt: run.started_at ? Date.parse(run.started_at) : NaN }));
+  if (dated.some(({ startedAt }) => !Number.isFinite(startedAt))) return [];
+  const newest = Math.max(...dated.map(({ startedAt }) => startedAt));
+  return dated.filter(({ startedAt }) => startedAt === newest).map(({ run }) => run);
+}
+
 function kodyRunOf(runs: readonly CheckRun[]): ReviewRun {
   if (runs.length === 0) return { state: "pending", why: "Kody has no run on the head" };
-  const dated = runs.map((run) => ({ run, startedAt: run.started_at ? Date.parse(run.started_at) : NaN }));
-  if (dated.some(({ startedAt }) => !Number.isFinite(startedAt))) return { state: "pending", why: "Kody run order is unknown" };
-  const newest = Math.max(...dated.map(({ startedAt }) => startedAt));
-  const latest = dated.filter(({ startedAt }) => startedAt === newest).map(({ run }) => run);
+  const latest = latestKodyRuns(runs);
+  if (latest.length === 0) return { state: "pending", why: "Kody run order is unknown" };
   if (latest.some((run) => run.status !== "completed")) return { state: "pending", why: "Kody is still reviewing the head" };
   const failed = latest.find((run) => !PASSING.has(run.conclusion ?? ""));
   if (failed) return { state: "failed", why: failed.conclusion ?? "no conclusion" };
@@ -140,7 +146,11 @@ export function checkStateOf(
   if (!complete) states.push("pending");
   const passed = (name: string) => {
     const named = runs.filter((run) => run.name === name);
-    return named.length > 0 && named.every((run) => runState(run) === "success");
+    const kody = named.filter(isKody);
+    const latest = latestKodyRuns(kody);
+    if (kody.length > 0 && latest.length === 0) return false;
+    const current = [...named.filter((run) => !isKody(run)), ...latest];
+    return current.length > 0 && current.every((run) => runState(run) === "success");
   };
   const unreported = states.length === 0 && noCi !== undefined && noCi.required.every(passed) && noCi.now - noCi.pushedAt >= noCi.graceMs;
   const checks: CheckState = states.includes("failure") ? "failure" : unreported ? "none" : states.length === 0 || states.includes("pending") ? "pending" : "success";
@@ -289,7 +299,7 @@ export function pullsClient({ api, tokens }: { api: string; tokens: TokenSource 
     const items: T[] = [];
     let total = 0;
     for (let page = 1; page <= CHECK_PAGES; page++) {
-      const batch = parse((await request(repo, "GET", `${path}?per_page=100&page=${page}`)).json);
+      const batch = parse((await request(repo, "GET", `${path}${path.includes("?") ? "&" : "?"}per_page=100&page=${page}`)).json);
       total = batch.total;
       items.push(...batch.items);
       if (items.length >= total || batch.items.length === 0) break;
@@ -327,6 +337,17 @@ export function pullsClient({ api, tokens }: { api: string; tokens: TokenSource 
         return { total: combined.total_count, items: combined.statuses };
       }),
     ]);
+    if (runs.items.some(isKody)) {
+      const kody = await pages(repo, `/repos/${repo}/commits/${sha}/check-runs?check_name=${encodeURIComponent(KODY_CHECK)}&filter=all`, (json) => {
+        const { total_count, check_runs } = checkRunsSchema.parse(json);
+        return { total: total_count, items: check_runs };
+      });
+      return {
+        runs: [...runs.items.filter((run) => !isKody(run)), ...kody.items.filter(isKody)],
+        status: { ...combined, statuses: statuses.items },
+        complete: runs.complete && statuses.complete && kody.complete && kody.items.some(isKody),
+      };
+    }
     return { runs: runs.items, status: { ...combined, statuses: statuses.items }, complete: runs.complete && statuses.complete };
   }
 
