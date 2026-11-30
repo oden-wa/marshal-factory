@@ -1000,6 +1000,155 @@ try {
     settledLegacy: { policy: { phase: "completed", manual: true }, afterDelayedAgent: [], afterRetry: ["bugbot", "kody"] },
   }, "incomplete reports keep watching, stale main reads do not change newer state, and settled legacy saves keep reviewers off until Retry");
 
+  const FIXED_MAIN = `${NS}/valid-main-retry`;
+  await insert(FIXED_MAIN, "needs_input", { recipe: oldRecipe, recipeSource: "committed" });
+  await actions.writeRepoRequest(db, "onboard_repo", FIXED_MAIN, new Date());
+  await writeRepository(db, { ...manual, repo: FIXED_MAIN, requiredReviewers: [] }, OWNER, new Date());
+  committed[FIXED_MAIN] = "{";
+  const capturedInvalid = Promise.withResolvers<void>();
+  const releaseInvalid = Promise.withResolvers<void>();
+  runner.onboardingRuntime.committedRecipe = async (repo) => {
+    runner.onboardingRuntime.committedRecipe = readCommitted;
+    assert.equal(repo, FIXED_MAIN);
+    const text = await readCommitted(repo);
+    capturedInvalid.resolve();
+    await releaseInvalid.promise;
+    return text;
+  };
+  const invalidPush = runner.repoPushed({ repo: FIXED_MAIN, files: [recipes.RECIPE_PATH], after: "old-invalid" });
+  const fixPush = { repo: FIXED_MAIN, files: [recipes.RECIPE_PATH], after: "new-valid" };
+  try {
+    await Promise.race([capturedInvalid.promise, invalidPush.then(() => { throw new Error("the invalid push did not read main"); })]);
+    committed[FIXED_MAIN] = JSON.stringify(newRecipe);
+    await assert.rejects(pauseAtTransaction("before", () => runner.repoPushed(fixPush), async () => {
+      releaseInvalid.resolve();
+      await invalidPush;
+      assert.equal((await row(FIXED_MAIN)).onboarding_state, "failed", "the old invalid push records its failure first");
+    }), /changed while reading main/);
+  } finally {
+    runner.onboardingRuntime.committedRecipe = readCommitted;
+    releaseInvalid.resolve();
+    await invalidPush;
+  }
+  const beforeRetry = await row(FIXED_MAIN);
+  assert.deepEqual([beforeRetry.onboarding_state, beforeRetry.onboarding_detail?.recipe?.setup], ["failed", oldRecipe.setup]);
+  await runner.repoPushed(fixPush);
+  const recovered = await row(FIXED_MAIN);
+  assert.deepEqual([
+    recovered.onboarding_state, recovered.onboarding_detail?.recipe?.setup,
+    recovered.onboarding_detail?.reviewerProbePolicy, recovered.required_reviewers,
+  ], ["needs_input", newRecipe.setup, { phase: "completed", manual: true }, []], "retry picks up the fix without losing the manual reviewer choice");
+
+  const unrelatedPr = `https://github.com/${NS}/unrelated/pull/4`;
+  const notAPull = `https://github.com/${NS}/not-a-pull/issues/4`;
+  const scopeReads: string[] = [];
+  const allowedReads: string[] = [];
+  runner.onboardingRuntime.reviewersRan = async (pr) => {
+    scopeReads.push(pr);
+    return { ran: ["bugbot", "kody"], complete: true };
+  };
+  try {
+    for (const scenario of ["same", "case-variant", "unrelated", "not-a-pull"]) {
+      const repo = `${NS}/agent-pr-${scenario}`;
+      const allowed = scenario === "same" || scenario === "case-variant";
+      const prRepo = scenario === "case-variant" ? repo.toUpperCase() : repo;
+      const prUrl = scenario === "unrelated" ? unrelatedPr : `https://github.com/${prRepo}/${allowed ? "pull" : "issues"}/7`;
+      if (allowed) allowedReads.push(prUrl);
+      await insert(repo, "analyzing");
+      await runner.onboardRepo(repo);
+      await completeAgent(repo, { prUrl });
+      const accepted = await row(repo);
+      assert.deepEqual([
+        accepted.onboarding_state, accepted.onboarding_detail?.recipe, accepted.onboarding_detail?.recipeSource,
+        accepted.onboarding_detail?.recipePr, accepted.onboarding_detail?.reviewerProbe?.pr,
+      ], ["needs_input", agentRecipe, "agent", allowed ? prUrl : undefined, allowed ? prUrl : undefined], scenario);
+      await runner.advanceOnboarding({ only: [repo] });
+      await checkProbe(repo, allowed ? ["bugbot", "kody"] : ["bugbot"]);
+    }
+
+    const schemaRejected = `${NS}/agent-pr-not-a-string`;
+    await insert(schemaRejected, "analyzing");
+    await runner.onboardRepo(schemaRejected);
+    sandboxOf((await detail(schemaRejected)).run?.sandboxId).files.set(runner.ONBOARDING_RESULT, JSON.stringify({ recipe: agentRecipe, prUrl: 42 }));
+    threadState = "stopped";
+    try {
+      await runner.advanceOnboarding({ only: [schemaRejected] });
+    } finally {
+      threadState = "running";
+    }
+    assert.equal((await row(schemaRejected)).onboarding_state, "failed");
+    assert.equal((await detail(schemaRejected)).recipe, undefined);
+    assert.match((await detail(schemaRejected)).failure?.reason ?? "", /result has no valid recipe/);
+
+    for (const key of probeKeys) {
+      for (const scenario of ["unrelated", "not-a-pull"]) {
+        const repo = `${NS}/stored-${key.toLowerCase()}-${scenario}`;
+        const pr = scenario === "unrelated" ? unrelatedPr : notAPull;
+        const probe = { pr, since: probeStartedAt.toISOString() };
+        const stored = { [key]: key === "bugbotProbe" ? probe : { ...probe, pending: ["bugbot", "kody"] }, summary: "keep me" };
+        await insert(repo, "needs_input");
+        await db.update(repoSettings).set({ onboarding_detail: sql`${JSON.stringify(stored)}::jsonb`, required_reviewers: ["retired-bot"] }).where(eq(repoSettings.repo, repo));
+        await runner.advanceOnboarding({ only: [repo] });
+        await checkProbe(repo, ["retired-bot"]);
+        assert.deepEqual((await row(repo)).onboarding_detail, { summary: "keep me" }, `${key} ${scenario} is removed without changing the rest of the detail`);
+      }
+    }
+
+    const replacedProbe = `${NS}/scope-stale-probe`;
+    const replacement = {
+      pr: `https://github.com/${replacedProbe}/pull/8`, since: probeStartedAt.toISOString(), pending: ["kody"],
+    } satisfies NonNullable<OnboardingDetail["reviewerProbe"]>;
+    await insert(replacedProbe, "needs_input", { reviewerProbe: { ...replacement, pr: unrelatedPr } });
+    await pauseAtTransaction("before", () => runner.advanceOnboarding({ only: [replacedProbe] }), async () => {
+      await db.update(repoSettings).set({ onboarding_detail: { reviewerProbe: replacement } }).where(eq(repoSettings.repo, replacedProbe));
+    });
+    assert.deepEqual((await row(replacedProbe)).onboarding_detail?.reviewerProbe, replacement, "invalidating an old probe does not clear its replacement");
+    assert.deepEqual((await row(replacedProbe)).required_reviewers, ["bugbot"]);
+    assert.deepEqual(scopeReads, allowedReads, "only pull requests in the registered repository are queried");
+  } finally {
+    runner.onboardingRuntime.reviewersRan = readReviewers;
+  }
+
+  for (const source of ["main", "abandoned-agent"]) {
+    const repo = `${NS}/legacy-analyzing-${source}`;
+    if (source === "main") {
+      await insert(repo, "analyzing");
+      committed[repo] = "{";
+      await runner.repoPushed({ repo, files: [recipes.RECIPE_PATH] });
+    } else {
+      await insert(repo, "analyzing", { run: { kind: "agent", machine: "another-machine", startedAt: new Date(Date.now() - 31 * 60_000).toISOString() } });
+      await runner.advanceOnboarding({ only: [repo] });
+    }
+    assert.deepEqual([(await row(repo)).onboarding_state, (await detail(repo)).reviewerProbePolicy], ["failed", { phase: "pending", manual: false }], source);
+    await writeRepository(db, { ...manual, repo, requiredReviewers: [] }, OWNER, new Date());
+    assert.deepEqual((await detail(repo)).reviewerProbePolicy, { phase: "pending", manual: true }, source);
+    assert.deepEqual(await reviewersAfterRetry(repo), [], source);
+    assert.deepEqual((await detail(repo)).reviewerProbePolicy, { phase: "completed", manual: true }, source);
+  }
+
+  const ACTIVE_MAIN = `${NS}/invalid-main-during-agent`;
+  await insert(ACTIVE_MAIN, "analyzing", { recipe: oldRecipe, recipeSource: "committed" });
+  const sameStart = new Date();
+  await db.update(repoSettings).set({ onboarding_started_at: sameStart }).where(eq(repoSettings.repo, ACTIVE_MAIN));
+  committed[ACTIVE_MAIN] = "{";
+  let activeAgent: OnboardingDetail["run"];
+  await pauseAtTransaction("before", () => runner.repoPushed({ repo: ACTIVE_MAIN, files: [recipes.RECIPE_PATH] }), async () => {
+    assert.deepEqual(await runner.onboardRepo(ACTIVE_MAIN), { repo: ACTIVE_MAIN, agent: "thread-onb" });
+    activeAgent = (await detail(ACTIVE_MAIN)).run;
+    assert.equal(activeAgent?.kind, "agent");
+  });
+  const afterInvalid = await row(ACTIVE_MAIN);
+  assert.deepEqual([
+    afterInvalid.onboarding_started_at, afterInvalid.onboarding_state, afterInvalid.onboarding_detail?.run, afterInvalid.onboarding_detail?.failure,
+  ], [sameStart, "analyzing", activeAgent, undefined], "an invalid main read cannot clear a same-start agent run");
+  assert.deepEqual(await leases(), [[slotA, "onboarding", ACTIVE_MAIN]]);
+  await completeAgent(ACTIVE_MAIN, { failed: "no recipe" });
+  const afterAgentFailure = await row(ACTIVE_MAIN);
+  assert.deepEqual([
+    afterAgentFailure.onboarding_state, afterAgentFailure.onboarding_detail?.run, afterAgentFailure.onboarding_detail?.failure?.reason,
+    afterAgentFailure.onboarding_detail?.reviewerProbePolicy, await leases(),
+  ], ["failed", undefined, "The onboarding agent could not write a recipe: no recipe", { phase: "pending", manual: false }, []], "the agent can record its own failure even with a prior recipe on the row");
+
   // A run that never gets recorded hands its lease back: here the sandbox cannot be created.
   const FLAKY = `${NS}/flaky`;
   await insert(FLAKY, "analyzing");
