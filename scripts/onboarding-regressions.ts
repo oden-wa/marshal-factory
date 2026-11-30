@@ -470,7 +470,7 @@ try {
   await writeRepository(db, { ...manual, repo: MANUAL_LEGACY, expectedRequiredReviewers: ["retired-bot"], requiredReviewers: [] }, OWNER, new Date());
   await runner.advanceOnboarding({ only: [MANUAL_LEGACY] });
   await checkProbe(MANUAL_LEGACY, []);
-  assert.deepEqual((await row(MANUAL_LEGACY)).onboarding_detail, { summary: "keep me" }, "manual save cancels the legacy probe without replacing the rest of the detail");
+  assert.deepEqual((await row(MANUAL_LEGACY)).onboarding_detail, { summary: "keep me", reviewerProbePolicy: { phase: "completed", manual: true } }, "manual save cancels the legacy probe without replacing the rest of the detail");
 
   const CONFLICT = `${NS}/probe-first`;
   await watch(CONFLICT, ["kody"], ["bugbot"]);

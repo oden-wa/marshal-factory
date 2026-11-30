@@ -655,7 +655,7 @@ export async function advanceOnboarding({ only }: { only?: readonly string[] } =
     .from(repoSettings)
     .where(
       and(
-        sql`${repoSettings.onboarding_detail} ?| array['run', 'reviewerProbe', 'bugbotProbe'] or ${repoSettings.onboarding_state} in ('building', 'rebuilding', 'ready')`,
+        sql`(${repoSettings.onboarding_detail} ?| array['run', 'reviewerProbe', 'bugbotProbe'] or ${repoSettings.onboarding_state} in ('building', 'rebuilding', 'ready'))`,
         onlyRepos(only),
       ),
     );
