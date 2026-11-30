@@ -4,6 +4,7 @@ import { spawnSync } from "node:child_process";
 import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { eq, inArray, like, sql } from "drizzle-orm";
 import type { OnboardingDetail } from "../lib/onboarding";
 import type { Reviewer } from "../lib/reviewers";
@@ -807,6 +808,88 @@ try {
     await runner.advanceOnboarding({ only: [repo] });
     assert.deepEqual((await row(repo)).required_reviewers, ["bugbot", "kody"], `a new onboarding detects Kody after main supplied the previous recipe (${completion})`);
   }
+
+  const probeKeys = ["reviewerProbe", "bugbotProbe"] as const;
+  const resetProbe: Record<string, { retainedKeys: string[]; requiredReviewers: string[] }> = {};
+  for (const key of probeKeys) {
+    const repo = `${NS}/retry-with-${key.toLowerCase()}`;
+    const pr = `https://github.com/${repo}/pull/5`;
+    const probe = { pr, since: new Date(0).toISOString() };
+    const storedProbe = key === "reviewerProbe" ? { ...probe, pending: ["bugbot", "kody"] } : probe;
+    await db.insert(repoSettings).values({
+      repo,
+      onboarding_state: "needs_input",
+      onboarding_started_at: probeStartedAt,
+      onboarding_detail: sql`${JSON.stringify({ recipe: agentRecipe, recipeSource: "agent", [key]: storedProbe })}::jsonb`,
+      updated_at: probeStartedAt,
+      updated_by: "test",
+    });
+    let requested: RepoRow | undefined;
+    runner.onboardingRuntime.reviewersRan = async (checking) => {
+      if (checking !== pr) return readReviewers(checking);
+      await actions.writeRepoRequest(db, "onboard_repo", repo, new Date());
+      requested = await row(repo);
+      return [];
+    };
+    try {
+      await runner.advanceOnboarding({ only: [repo] });
+    } finally {
+      runner.onboardingRuntime.reviewersRan = readReviewers;
+    }
+    assert.ok(requested, `the Retry landed during the ${key} lookup`);
+    const stored = requested.onboarding_detail ?? {};
+    committed[repo] = JSON.stringify(agentRecipe);
+    const accepted = await runner.onboardRepo(repo);
+    assert.equal("recipe" in accepted && accepted.recipe, "committed");
+    resetProbe[key] = {
+      retainedKeys: probeKeys.filter((storedKey) => Object.hasOwn(stored, storedKey)),
+      requiredReviewers: (await row(repo)).required_reviewers,
+    };
+  }
+
+  const legacyManualRepo = `${NS}/legacy-probe-with-delayed-agent`;
+  const legacyManualPr = await writeLegacyProbe(legacyManualRepo);
+  await db.update(repoSettings).set({
+    onboarding_started_at: probeStartedAt,
+    onboarding_detail: sql`${repoSettings.onboarding_detail} || ${JSON.stringify({ recipe: agentRecipe, recipeSource: "agent", recipePr: legacyManualPr })}::jsonb`,
+  }).where(eq(repoSettings.repo, legacyManualRepo));
+  await pauseAtTransaction("before", () => runner.onboardRepo(legacyManualRepo), async () => {
+    await writeRepository(db, { ...manual, repo: legacyManualRepo, expectedRequiredReviewers: ["retired-bot"], requiredReviewers: [] }, OWNER, new Date());
+  });
+  const delayedPr = `https://github.com/${legacyManualRepo}/pull/7`;
+  await completeAgent(legacyManualRepo, { prUrl: delayedPr });
+  assert.equal((await detail(legacyManualRepo)).recipePr, delayedPr, "the agent still records the recipe for the same onboarding");
+  await runner.advanceOnboarding({ only: [legacyManualRepo] });
+  const legacyManual = { afterDelayedAgent: (await row(legacyManualRepo)).required_reviewers, afterRetry: await reviewersAfterRetry(legacyManualRepo) };
+
+  const only = `${NS}/only-included`;
+  const outside = {
+    reviewerProbe: `${NS}/only-excluded-reviewer-probe`,
+    bugbotProbe: `${NS}/only-excluded-bugbot-probe`,
+    run: `${NS}/only-excluded-run`,
+    state: `${NS}/only-excluded-building`,
+  };
+  await watch(only, ["bugbot", "kody"], []);
+  await watch(outside.reviewerProbe, ["bugbot", "kody"], []);
+  reviewerRuns.set(await writeLegacyProbe(outside.bugbotProbe), ["bugbot"]);
+  await insert(outside.run, "analyzing", { run: { kind: "agent", machine: "other-runner", startedAt: new Date(0).toISOString() } });
+  await insert(outside.state, "building", { recipe });
+  const excluded = Object.values(outside);
+  const beforeOnly = await Promise.all(excluded.map(row));
+  await runner.advanceOnboarding({ only: [only] });
+  await checkProbe(only, ["bugbot", "kody"]);
+  const afterOnly = await Promise.all(excluded.map(row));
+  const changedOutsideOnly = excluded.filter((_, index) => !isDeepStrictEqual(beforeOnly[index], afterOnly[index])).map((repo) => repo.slice(NS.length + 1));
+  await db.delete(repoSettings).where(inArray(repoSettings.repo, [only, ...excluded]));
+
+  assert.deepEqual({ resetProbe, legacyManual, changedOutsideOnly }, {
+    resetProbe: {
+      reviewerProbe: { retainedKeys: [], requiredReviewers: ["bugbot"] },
+      bugbotProbe: { retainedKeys: [], requiredReviewers: ["bugbot"] },
+    },
+    legacyManual: { afterDelayedAgent: [], afterRetry: ["bugbot", "kody"] },
+    changedOutsideOnly: [],
+  }, "Retry cancels stale lookups, manual save survives a delayed agent, and only limits changes to the named repo");
 
   // A run that never gets recorded hands its lease back: here the sandbox cannot be created.
   const FLAKY = `${NS}/flaky`;
