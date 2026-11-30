@@ -43,7 +43,6 @@ function reviewersBlock({ review }: MergeDecision) {
 
 const KIND_LABELS = { "false-positive": "誤検知", "over-engineering": "過剰な指摘" } as const;
 
-/** Inline code that shows the text as written, whatever backticks or line breaks it holds. */
 function codeSpan(text: string) {
   const shown = text.replaceAll("\r", "\\r").replaceAll("\n", "\\n");
   const longest = Math.max(0, ...(shown.match(/`+/g) ?? []).map((run) => run.length));
