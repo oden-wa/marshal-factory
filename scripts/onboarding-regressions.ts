@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { eq, inArray, like, sql } from "drizzle-orm";
 import type { OnboardingDetail } from "../lib/onboarding";
+import type { Reviewer } from "../lib/reviewers";
 import { fake, fakeModal, sandboxes, type FakeSandbox } from "./fake-modal";
 
 const { db } = await import("../db/client");
@@ -19,6 +20,7 @@ const recipes = await import("../lib/recipe");
 const { recipeHash } = await import("../lib/recipe-hash");
 const onboarding = await import("../lib/onboarding");
 const actions = await import("../lib/repo-onboarding");
+const { saveRepository, writeRepository } = await import("../lib/repositories");
 const { pinnedVersions, REPO_DIR, GITHUB_TOKEN_PATH } = await import("../lib/sandbox");
 const { githubPushIntent } = await import("../lib/webhooks");
 const { config } = await import("../runner/ops");
@@ -176,8 +178,8 @@ Object.assign(sandboxRuntime, {
 });
 const committed: Record<string, string | null> = {};
 runner.onboardingRuntime.committedRecipe = async (repo) => committed[repo] ?? null;
-const bugbotOn = new Set<string>();
-runner.onboardingRuntime.bugbotRan = async (prUrl) => bugbotOn.has(prUrl);
+const reviewerRuns = new Map<string, Reviewer[]>();
+runner.onboardingRuntime.reviewersRan = async (prUrl) => reviewerRuns.get(prUrl) ?? [];
 let threadState: "running" | "stopped" = "running";
 threads.read = async () => ({ state: threadState, status: null, lastMessage: "I wrote the recipe." });
 fake.answer = (sandbox, argv) => {
@@ -380,39 +382,348 @@ try {
   assert.deepEqual(await leases(), [], "and its slot's lease is released");
   threadState = "running";
 
-  // Bugbot: the recipe PR is watched until Bugbot shows up on it or the grace period passes.
-  assert.equal(d.bugbotProbe?.pr, `https://github.com/${AGENT}/pull/7`, "the recipe PR is watched for Bugbot");
+  const agentProbe = d.reviewerProbe;
+  assert.ok(agentProbe);
+  assert.deepEqual([agentProbe.pr, agentProbe.pending], [`https://github.com/${AGENT}/pull/7`, ["bugbot", "kody"]], "the recipe PR is watched for both reviewers");
   assert.deepEqual(agentRow.required_reviewers, ["bugbot"], "until then Bugbot is required, as for any repo");
-  await runner.advanceOnboarding({ only: await ours() });
-  assert.ok((await detail(AGENT)).bugbotProbe, "inside the grace period nothing is decided");
   const realNow = runner.onboardingRuntime.now;
-  runner.onboardingRuntime.now = () => new Date(Date.now() + 6 * 60_000);
-  await runner.advanceOnboarding({ only: await ours() });
+  const deadline = Date.parse(agentProbe.since) + config.factory.noCiGraceMinutes * 60_000;
+  runner.onboardingRuntime.now = () => new Date(deadline - 1);
+  await runner.advanceOnboarding({ only: [AGENT] });
+  assert.deepEqual([(await row(AGENT)).required_reviewers, (await detail(AGENT)).reviewerProbe], [["bugbot"], agentProbe], "one millisecond before the deadline neither absence is final");
+  runner.onboardingRuntime.now = () => new Date(deadline);
+  await runner.advanceOnboarding({ only: [AGENT] });
   runner.onboardingRuntime.now = realNow;
-  assert.deepEqual([(await row(AGENT)).required_reviewers, (await detail(AGENT)).bugbotProbe], [[], undefined], "no Bugbot run on the recipe PR within the grace period: Bugbot isn't required");
+  assert.deepEqual([(await row(AGENT)).required_reviewers, (await detail(AGENT)).reviewerProbe], [[], undefined], "no Bugbot run on the recipe PR by the deadline: Bugbot isn't required");
   assert.deepEqual([(await detail(AGENT)).recipePr, (await row(AGENT)).onboarding_state], [`https://github.com/${AGENT}/pull/7`, "needs_input"], "and the rest of onboarding is left as it was");
+
+  const probeStartedAt = new Date();
+  const watch = async (repo: string, checkRuns: Reviewer[], required_reviewers: string[], since = probeStartedAt) => {
+    const pr = `https://github.com/${repo}/pull/4`;
+    await insert(repo, "needs_input", { reviewerProbe: { pr, since: since.toISOString(), pending: ["bugbot", "kody"] } });
+    await db.update(repoSettings).set({ required_reviewers }).where(eq(repoSettings.repo, repo));
+    reviewerRuns.set(pr, checkRuns);
+    return pr;
+  };
+  const checkProbe = async (repo: string, required: string[], pending?: Reviewer[]) => {
+    const settings = await row(repo);
+    assert.deepEqual(settings.required_reviewers, required, repo);
+    assert.deepEqual(settings.onboarding_detail?.reviewerProbe?.pending, pending, repo);
+    assert.equal(Object.hasOwn(settings.onboarding_detail ?? {}, "reviewerProbe"), pending !== undefined, repo);
+  };
   const BUGBOT = `${NS}/bugbot`;
-  const bugbotPr = `https://github.com/${BUGBOT}/pull/3`;
-  await insert(BUGBOT, "needs_input", { bugbotProbe: { pr: bugbotPr, since: new Date().toISOString() } });
-  await db.update(repoSettings).set({ required_reviewers: [] }).where(eq(repoSettings.repo, BUGBOT));
-  bugbotOn.add(bugbotPr);
-  await runner.advanceOnboarding({ only: await ours() });
-  assert.deepEqual([(await row(BUGBOT)).required_reviewers, (await detail(BUGBOT)).bugbotProbe], [["bugbot"], undefined], "a Bugbot run on the recipe PR makes Bugbot required at once");
-  // The probe adds or removes only bugbot: a reviewer it does not know stays, in place.
-  const KEPT_ON = `${NS}/kept-on`;
-  const keptOnPr = `https://github.com/${KEPT_ON}/pull/4`;
-  await insert(KEPT_ON, "needs_input", { bugbotProbe: { pr: keptOnPr, since: new Date().toISOString() } });
-  await db.update(repoSettings).set({ required_reviewers: ["retired-bot"] }).where(eq(repoSettings.repo, KEPT_ON));
-  bugbotOn.add(keptOnPr);
-  await runner.advanceOnboarding({ only: await ours() });
-  assert.deepEqual((await row(KEPT_ON)).required_reviewers, ["retired-bot", "bugbot"], "Bugbot found: bugbot joins the list and the other reviewer stays");
-  const KEPT_OFF = `${NS}/kept-off`;
-  await insert(KEPT_OFF, "needs_input", { bugbotProbe: { pr: `https://github.com/${KEPT_OFF}/pull/5`, since: new Date(0).toISOString() } });
-  await db.update(repoSettings).set({ required_reviewers: ["retired-bot", "bugbot"] }).where(eq(repoSettings.repo, KEPT_OFF));
-  await runner.advanceOnboarding({ only: await ours() });
-  assert.deepEqual((await row(KEPT_OFF)).required_reviewers, ["retired-bot"], "Bugbot absent: only bugbot leaves the list");
-  assert.equal(onboarding.bugbotVerdict(false, new Date(0).toISOString(), 5 * 60_000 - 1, 5 * 60_000), undefined);
-  assert.equal(onboarding.bugbotVerdict(false, new Date(0).toISOString(), 5 * 60_000, 5 * 60_000), false);
+  const KODY = `${NS}/kody`;
+  const BOTH = `${NS}/both`;
+  const KEPT = `${NS}/kept`;
+  const bugbotPr = await watch(BUGBOT, ["bugbot"], ["retired-bot"]);
+  const kodyPr = await watch(KODY, ["kody"], []);
+  await watch(BOTH, ["bugbot", "kody"], []);
+  await watch(KEPT, [], ["retired-bot", "bugbot", "kody"], new Date(0));
+  const probes = [BUGBOT, KODY, BOTH, KEPT];
+  runner.onboardingRuntime.now = () => probeStartedAt;
+  await runner.advanceOnboarding({ only: probes });
+  await checkProbe(BUGBOT, ["retired-bot", "bugbot"], ["kody"]);
+  await checkProbe(KODY, ["kody"], ["bugbot"]);
+  await checkProbe(BOTH, ["bugbot", "kody"]);
+  await checkProbe(KEPT, ["retired-bot", "kody"]);
+  assert.ok(events.some(({ event, detail }) => event === "onboarding:reviewers" && detail.repo === BOTH), "the reviewer decision is logged");
+  reviewerRuns.set(bugbotPr, ["kody"]);
+  reviewerRuns.set(kodyPr, []);
+  runner.onboardingRuntime.now = () => new Date(probeStartedAt.getTime() + config.factory.noCiGraceMinutes * 60_000);
+  await runner.advanceOnboarding({ only: [BUGBOT, KODY] });
+  runner.onboardingRuntime.now = () => probeStartedAt;
+  await checkProbe(BUGBOT, ["retired-bot", "bugbot", "kody"]);
+  await checkProbe(KODY, ["kody"]);
+
+  const writeLegacyProbe = async (repo: string) => {
+    const pr = `https://github.com/${repo}/pull/5`;
+    await insert(repo, "needs_input");
+    await db.update(repoSettings).set({
+      onboarding_detail: sql`${JSON.stringify({ bugbotProbe: { pr, since: probeStartedAt.toISOString() }, summary: "keep me" })}::jsonb`,
+      required_reviewers: ["retired-bot"],
+    }).where(eq(repoSettings.repo, repo));
+    return pr;
+  };
+  const LEGACY = `${NS}/legacy`;
+  reviewerRuns.set(await writeLegacyProbe(LEGACY), ["bugbot", "kody"]);
+  await runner.advanceOnboarding({ only: [LEGACY] });
+  await checkProbe(LEGACY, ["retired-bot", "bugbot"]);
+  assert.deepEqual((await row(LEGACY)).onboarding_detail, { summary: "keep me" }, "the completed legacy probe clears its stored key only");
+
+  const MANUAL = `${NS}/manual`;
+  const manualPr = await watch(MANUAL, ["bugbot", "kody"], ["bugbot"]);
+  const readReviewers = runner.onboardingRuntime.reviewersRan;
+  const manual = { repo: MANUAL, displayName: "manual", enabled: true, provider: null, execution: null, autonomy: "trial" as const, expectedRequiredReviewers: ["bugbot"], requiredReviewers: ["bugbot" as const] };
+  runner.onboardingRuntime.reviewersRan = async (pr) => {
+    assert.equal(pr, manualPr);
+    await writeRepository(db, manual, OWNER, new Date());
+    return readReviewers(pr);
+  };
+  await runner.advanceOnboarding({ only: [MANUAL] });
+  runner.onboardingRuntime.reviewersRan = readReviewers;
+  await checkProbe(MANUAL, ["bugbot"]);
+  assert.equal((await row(MANUAL)).updated_by, OWNER, "a successful, unchanged reviewer selection still cancels detection in flight");
+
+  const MANUAL_LEGACY = `${NS}/manual-legacy`;
+  reviewerRuns.set(await writeLegacyProbe(MANUAL_LEGACY), ["bugbot", "kody"]);
+  await writeRepository(db, { ...manual, repo: MANUAL_LEGACY, expectedRequiredReviewers: ["retired-bot"], requiredReviewers: [] }, OWNER, new Date());
+  await runner.advanceOnboarding({ only: [MANUAL_LEGACY] });
+  await checkProbe(MANUAL_LEGACY, []);
+  assert.deepEqual((await row(MANUAL_LEGACY)).onboarding_detail, { summary: "keep me" }, "manual save cancels the legacy probe without replacing the rest of the detail");
+
+  const CONFLICT = `${NS}/probe-first`;
+  await watch(CONFLICT, ["kody"], ["bugbot"]);
+  await runner.advanceOnboarding({ only: [CONFLICT] });
+  const saved = await saveRepository({
+    user: async () => owner,
+    registry: async () => [await row(CONFLICT)],
+    harnesses: async () => null,
+    save: (choice, by) => writeRepository(db, choice, by, new Date()),
+  }, { ...manual, repo: CONFLICT });
+  assert.deepEqual({ ok: saved.ok, status: saved.ok ? null : saved.status }, { ok: false, status: 409 }, "a probe that adds a reviewer first makes the form stale");
+  await checkProbe(CONFLICT, ["bugbot", "kody"], ["bugbot"]);
+  runner.onboardingRuntime.now = realNow;
+
+  const MANUAL_EARLY = `${NS}/manual-before-registration`;
+  const earlyPr = `https://github.com/${MANUAL_EARLY}/pull/7`;
+  await insert(MANUAL_EARLY, "analyzing");
+  assert.deepEqual(await runner.onboardRepo(MANUAL_EARLY), { repo: MANUAL_EARLY, agent: "thread-onb" });
+  sandboxOf((await detail(MANUAL_EARLY)).run?.sandboxId).files.set(runner.ONBOARDING_RESULT, JSON.stringify({ recipe: agentRecipe, prUrl: earlyPr }));
+  reviewerRuns.set(earlyPr, ["bugbot", "kody"]);
+  assert.equal((await row(MANUAL_EARLY)).onboarding_state, "analyzing");
+  assert.equal((await detail(MANUAL_EARLY)).recipePr, undefined, "the runner has not recorded the recipe PR yet");
+  assert.deepEqual(await saveRepository({
+    user: async () => owner,
+    registry: async () => [await row(MANUAL_EARLY)],
+    harnesses: async () => null,
+    save: (choice, by) => writeRepository(db, choice, by, new Date()),
+  }, { ...manual, repo: MANUAL_EARLY }), { ok: true }, "the owner can explicitly keep Kody off before the runner records the PR");
+  threadState = "stopped";
+  await runner.advanceOnboarding({ only: [MANUAL_EARLY] });
+  threadState = "running";
+  assert.deepEqual([(await detail(MANUAL_EARLY)).recipePr, (await row(MANUAL_EARLY)).onboarding_state], [earlyPr, "needs_input"], "the runner records the recipe and its PR normally");
+  await runner.advanceOnboarding({ only: [MANUAL_EARLY] });
+  assert.deepEqual((await row(MANUAL_EARLY)).required_reviewers, ["bugbot"], "a detected Kody check cannot override the owner's earlier save");
+
+  const completeAgent = async (repo: string, result: { prUrl: string } | { failed: string }) => {
+    const payload = "prUrl" in result ? { recipe: agentRecipe, ...result } : result;
+    sandboxOf((await detail(repo)).run?.sandboxId).files.set(runner.ONBOARDING_RESULT, JSON.stringify(payload));
+    if ("prUrl" in result) reviewerRuns.set(result.prUrl, ["bugbot", "kody"]);
+    threadState = "stopped";
+    try {
+      await runner.advanceOnboarding({ only: [repo] });
+    } finally {
+      threadState = "running";
+    }
+  };
+  const pauseAtTransaction = async (
+    order: "before" | "after",
+    run: () => Promise<unknown>,
+    whilePaused: () => Promise<void>,
+  ) => {
+    const transaction = db.transaction;
+    const paused = Promise.withResolvers<void>();
+    const resume = Promise.withResolvers<void>();
+    db.transaction = async (apply, config) => {
+      db.transaction = transaction;
+      if (order === "before") {
+        paused.resolve();
+        await resume.promise;
+      }
+      const result = await db.transaction(apply, config);
+      if (order === "after") {
+        paused.resolve();
+        await resume.promise;
+      }
+      return result;
+    };
+    const running = run();
+    try {
+      await Promise.race([
+        paused.promise,
+        running.then(() => { throw new Error("onboarding ended before reaching the transaction"); }),
+      ]);
+      await whilePaused();
+    } finally {
+      db.transaction = transaction;
+      resume.resolve();
+      await running;
+    }
+  };
+  const racedReviewers: Record<string, string[]> = {};
+  for (const order of ["before", "after"] as const) {
+    for (const save of ["before-main", "after-main"]) {
+      const repo = `${NS}/manual-${order}-transaction-${save}`;
+      const prUrl = `https://github.com/${repo}/pull/7`;
+      await insert(repo, "analyzing");
+      if (save === "before-main") await writeRepository(db, { ...manual, repo }, OWNER, new Date());
+      if (order === "after") await runner.onboardRepo(repo);
+
+      await pauseAtTransaction(
+        order,
+        order === "after" ? () => completeAgent(repo, { prUrl }) : () => runner.onboardRepo(repo),
+        async () => {
+          assert.deepEqual([(await row(repo)).onboarding_state, (await detail(repo)).run], ["analyzing", undefined]);
+          committed[repo] = JSON.stringify(agentRecipe);
+          await runner.repoPushed({ repo, files: [".factory/setup.json"] });
+          assert.deepEqual([(await row(repo)).onboarding_state, (await detail(repo)).recipeSource], ["needs_input", "committed"]);
+          if (save === "after-main") await writeRepository(db, { ...manual, repo }, OWNER, new Date());
+        },
+      );
+      if (order === "before") await completeAgent(repo, { prUrl });
+      assert.equal((await detail(repo)).recipePr, prUrl, "the delayed agent result reached recipe registration");
+      await runner.advanceOnboarding({ only: [repo] });
+      racedReviewers[`${order}/${save}`] = (await row(repo)).required_reviewers;
+    }
+  }
+
+  const STALE_PUSH = `${NS}/stale-recipe-push`;
+  const oldRecipe = { ...agentRecipe, setup: ["old-setup"] };
+  const newRecipe = { ...agentRecipe, setup: ["new-setup"] };
+  await insert(STALE_PUSH, "needs_input", { recipe: oldRecipe, recipeSource: "committed" });
+  const capturedOld = Promise.withResolvers<void>();
+  const releaseOld = Promise.withResolvers<void>();
+  const readCommitted = runner.onboardingRuntime.committedRecipe;
+  runner.onboardingRuntime.committedRecipe = async (repo) => {
+    runner.onboardingRuntime.committedRecipe = readCommitted;
+    assert.equal(repo, STALE_PUSH);
+    capturedOld.resolve();
+    await releaseOld.promise;
+    return JSON.stringify(oldRecipe);
+  };
+  const oldPush = runner.repoPushed({ repo: STALE_PUSH, files: [".factory/setup.json"], after: "old" });
+  try {
+    await Promise.race([
+      capturedOld.promise,
+      oldPush.then(() => { throw new Error("push ended before reading the committed recipe"); }),
+    ]);
+    committed[STALE_PUSH] = JSON.stringify(newRecipe);
+    await runner.repoPushed({ repo: STALE_PUSH, files: [".factory/setup.json"], after: "new" });
+    assert.deepEqual((await detail(STALE_PUSH)).recipe?.setup, newRecipe.setup, "the newer push applied its recipe");
+  } finally {
+    runner.onboardingRuntime.committedRecipe = readCommitted;
+    releaseOld.resolve();
+    await oldPush;
+  }
+
+  assert.deepEqual({ racedReviewers, recipeAfterOldPush: (await detail(STALE_PUSH)).recipe?.setup }, {
+    racedReviewers: {
+      "before/before-main": ["bugbot"],
+      "before/after-main": ["bugbot"],
+      "after/before-main": ["bugbot"],
+      "after/after-main": ["bugbot"],
+    },
+    recipeAfterOldPush: newRecipe.setup,
+  }, "main can win before claim or after endRun without losing a manual save, and a delayed same-recipe push cannot roll back main");
+
+  const RETRY_MANUAL = `${NS}/retry-with-manual-reviewers`;
+  await insert(RETRY_MANUAL, "needs_input", { recipe: agentRecipe, recipeSource: "committed" });
+  await actions.writeRepoRequest(db, "onboard_repo", RETRY_MANUAL, new Date());
+  await runner.requestRebuild(RETRY_MANUAL, "the owner asked for a rebuild");
+  assert.equal((await row(RETRY_MANUAL)).onboarding_state, "needs_input", "rebuilding a prior recipe does not complete the new onboarding");
+  await writeRepository(db, { ...manual, repo: RETRY_MANUAL }, OWNER, new Date());
+  await runner.onboardRepo(RETRY_MANUAL);
+  await completeAgent(RETRY_MANUAL, { failed: "no recipe" });
+  assert.equal((await row(RETRY_MANUAL)).onboarding_state, "failed");
+  await actions.writeRepoRequest(db, "onboard_repo", RETRY_MANUAL, new Date());
+  await runner.onboardRepo(RETRY_MANUAL);
+  const retryPr = `https://github.com/${RETRY_MANUAL}/pull/8`;
+  await completeAgent(RETRY_MANUAL, { prUrl: retryPr });
+  assert.equal((await detail(RETRY_MANUAL)).recipePr, retryPr);
+  await runner.advanceOnboarding({ only: [RETRY_MANUAL] });
+  await checkProbe(RETRY_MANUAL, ["bugbot"]);
+
+  committed[RETRY_MANUAL] = "{";
+  await runner.repoPushed({ repo: RETRY_MANUAL, files: [".factory/setup.json"] });
+  assert.equal((await row(RETRY_MANUAL)).onboarding_state, "failed", "a later failure does not erase a recorded success");
+  delete committed[RETRY_MANUAL];
+  await actions.writeRepoRequest(db, "onboard_repo", RETRY_MANUAL, new Date());
+  await runner.onboardRepo(RETRY_MANUAL);
+  const afterSuccessPr = `https://github.com/${RETRY_MANUAL}/pull/9`;
+  await completeAgent(RETRY_MANUAL, { prUrl: afterSuccessPr });
+  assert.equal((await detail(RETRY_MANUAL)).recipePr, afterSuccessPr);
+  await runner.advanceOnboarding({ only: [RETRY_MANUAL] });
+  await checkProbe(RETRY_MANUAL, ["bugbot", "kody"]);
+
+  const MANUAL_REGISTERED = `${NS}/manual-after-registration`;
+  const registeredPr = `https://github.com/${MANUAL_REGISTERED}/pull/7`;
+  const latePr = `https://github.com/${MANUAL_REGISTERED}/pull/8`;
+  await insert(MANUAL_REGISTERED, "analyzing");
+  await pauseAtTransaction("before", () => runner.onboardRepo(MANUAL_REGISTERED), async () => {
+    await runner.onboardRepo(MANUAL_REGISTERED);
+    await completeAgent(MANUAL_REGISTERED, { prUrl: registeredPr });
+    assert.equal((await detail(MANUAL_REGISTERED)).reviewerProbe?.pr, registeredPr);
+    await writeRepository(db, { ...manual, repo: MANUAL_REGISTERED }, OWNER, new Date());
+  });
+  await completeAgent(MANUAL_REGISTERED, { prUrl: latePr });
+  assert.equal((await detail(MANUAL_REGISTERED)).recipePr, latePr);
+  await runner.advanceOnboarding({ only: [MANUAL_REGISTERED] });
+  await checkProbe(MANUAL_REGISTERED, ["bugbot"]);
+
+  for (const order of ["before", "after"] as const) {
+    const repo = `${NS}/manual-next-onboarding-${order}`;
+    const oldPr = `https://github.com/${repo}/pull/7`;
+    const newPr = `https://github.com/${repo}/pull/8`;
+    await insert(repo, "analyzing");
+    await writeRepository(db, { ...manual, repo }, OWNER, new Date());
+    if (order === "after") await runner.onboardRepo(repo);
+    await pauseAtTransaction(
+      order,
+      order === "after" ? () => completeAgent(repo, { prUrl: oldPr }) : () => runner.onboardRepo(repo),
+      async () => {
+        committed[repo] = JSON.stringify(agentRecipe);
+        await runner.repoPushed({ repo, files: [".factory/setup.json"] });
+        assert.equal((await row(repo)).onboarding_state, "needs_input");
+        await actions.writeRepoRequest(db, "onboard_repo", repo, new Date());
+        delete committed[repo];
+      },
+    );
+    assert.deepEqual([(await row(repo)).onboarding_state, (await detail(repo)).run], ["analyzing", undefined], "the old request cannot claim the new run or apply its result");
+    assert.equal((await detail(repo)).recipePr, undefined);
+    await checkProbe(repo, ["bugbot"]);
+    await runner.onboardRepo(repo);
+    await completeAgent(repo, { prUrl: newPr });
+    assert.equal((await detail(repo)).recipePr, newPr);
+    await runner.advanceOnboarding({ only: [repo] });
+    await checkProbe(repo, ["bugbot", "kody"]);
+  }
+
+  for (const completion of ["restored", "new"]) {
+    const repo = `${NS}/manual-before-main-recipe-${completion}`;
+    await insert(repo, "analyzing");
+    if (completion === "restored") {
+      committed[repo] = JSON.stringify(agentRecipe);
+      await runner.onboardRepo(repo);
+      assert.equal((await detail(repo)).recipeSource, "committed");
+      delete committed[repo];
+      await actions.writeRepoRequest(db, "onboard_repo", repo, new Date());
+    }
+    await runner.onboardRepo(repo);
+    await writeRepository(db, { ...manual, repo }, OWNER, new Date());
+    sandboxOf((await detail(repo)).run?.sandboxId).files.set(runner.ONBOARDING_RESULT, JSON.stringify({ failed: "no recipe" }));
+    threadState = "stopped";
+    await runner.advanceOnboarding({ only: [repo] });
+    assert.equal((await row(repo)).onboarding_state, "failed");
+
+    committed[repo] = JSON.stringify(agentRecipe);
+    await runner.repoPushed({ repo, files: [".factory/setup.json"] });
+    const mainRecipeRow = await row(repo);
+    assert.deepEqual([mainRecipeRow.onboarding_state, onboarding.parseDetail(mainRecipeRow.onboarding_detail).recipeSource], ["needs_input", "committed"]);
+
+    delete committed[repo];
+    threadState = "running";
+    await actions.writeRepoRequest(db, "onboard_repo", repo, new Date());
+    await runner.onboardRepo(repo);
+    const nextPr = `https://github.com/${repo}/pull/8`;
+    sandboxOf((await detail(repo)).run?.sandboxId).files.set(runner.ONBOARDING_RESULT, JSON.stringify({ recipe: agentRecipe, prUrl: nextPr }));
+    reviewerRuns.set(nextPr, ["bugbot", "kody"]);
+    threadState = "stopped";
+    await runner.advanceOnboarding({ only: [repo] });
+    threadState = "running";
+    assert.equal((await detail(repo)).recipePr, nextPr);
+    await runner.advanceOnboarding({ only: [repo] });
+    assert.deepEqual((await row(repo)).required_reviewers, ["bugbot", "kody"], `a new onboarding detects Kody after main supplied the previous recipe (${completion})`);
+  }
 
   // A run that never gets recorded hands its lease back: here the sandbox cannot be created.
   const FLAKY = `${NS}/flaky`;

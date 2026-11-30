@@ -7,7 +7,7 @@ import { intents, repoSettings, type IntentKind } from "@/db/schema";
 import { isOwner, type SessionUser } from "@/lib/auth/owner";
 import type { Installable } from "@/lib/github/installation";
 import { scrubbed } from "@/lib/modal-secrets";
-import { afterRecipe, modalSecretName, parseDetail, type OnboardingState } from "@/lib/onboarding";
+import { afterRecipe, modalSecretName, parseDetail, type OnboardingDetail, type OnboardingState } from "@/lib/onboarding";
 import { REPO_NAME, repoName } from "@/lib/repo-name";
 import { REPOSITORY_GROUP, type Registry } from "@/lib/repositories";
 import { missingEnv } from "@/lib/recipe";
@@ -94,6 +94,7 @@ export async function addRepository(deps: AddRepositoryDeps, input: unknown): Pr
 }
 
 const intentRow = (kind: IntentKind, repo: string, at: Date) => ({ id: `panel:${kind}:${repo}:${randomUUID()}`, kind, detail: repo, created_at: at });
+const pendingReviewerDetail = { reviewerProbePolicy: { phase: "pending", manual: false } } satisfies OnboardingDetail;
 
 export async function writeNewRepository(database: Db, repo: string, by: string, at: Date, setup: RepoSetup = "cloud") {
   const local = setup === "local";
@@ -105,7 +106,7 @@ export async function writeNewRepository(database: Db, repo: string, by: string,
       is_default: false,
       execution: local ? "local" : null,
       onboarding_state: local ? null : "analyzing",
-      onboarding_detail: local ? { localCheckout: { state: "preparing", requestedAt, updatedAt: requestedAt } } : {},
+      onboarding_detail: local ? { localCheckout: { state: "preparing", requestedAt, updatedAt: requestedAt } } : pendingReviewerDetail,
       onboarding_started_at: local ? null : at,
       onboarding_at: local ? null : at,
       updated_at: at,
@@ -243,7 +244,11 @@ export async function writeRepoRequest(database: Db, kind: "onboard_repo" | "reb
         .update(repoSettings)
         .set({
           onboarding_state: "analyzing",
-          onboarding_detail: sql`coalesce(${repoSettings.onboarding_detail}, '{}'::jsonb) - 'failure' - 'run'`,
+          onboarding_detail: sql`(coalesce(${repoSettings.onboarding_detail}, '{}'::jsonb) - 'failure' - 'run')
+            || case when ${repoSettings.onboarding_detail}->'reviewerProbePolicy'->>'phase' = 'pending'
+                then '{}'::jsonb
+                else ${JSON.stringify(pendingReviewerDetail)}::jsonb
+              end`,
           onboarding_started_at: at,
           onboarding_at: at,
         })

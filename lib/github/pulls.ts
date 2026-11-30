@@ -516,12 +516,12 @@ export function pullsClient({ api, tokens }: { api: string; tokens: TokenSource 
       return checkStateOf(report.runs, report.status, report.complete, { pushedAt: pushed, now, graceMs, required }, kodyHistory);
     },
 
-    /** Whether Bugbot has a check run on the PR's head, in any state. */
-    async bugbotRan(url: string): Promise<boolean> {
+    async reviewersRan(url: string): Promise<Reviewer[]> {
       const { repo, number } = parsePullUrl(url);
       const { json } = await request(repo, "GET", `/repos/${repo}/pulls/${number}`);
       const head = pullSchema.parse(json).head.sha;
-      return (await commitReport(repo, head)).runs.some(isBugbot);
+      const { runs } = await commitReport(repo, head);
+      return REVIEWERS.filter((reviewer) => runs.some(RUNS[reviewer].is));
     },
 
     /**
