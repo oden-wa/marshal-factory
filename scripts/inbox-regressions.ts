@@ -217,7 +217,7 @@ const server = await serve(0, async (request) => {
   }
   if ((m = /\/commits\/([^/]+)\/(check-runs|status)$/.exec(path))) {
     const p = [...pulls.values()].find((x) => x.head === m![1]);
-    const kody = p?.kody ? [{ name: "Kody Code Review", status: "completed", conclusion: p.kody, app: { slug: "kody-ai" } }] : [];
+    const kody = p?.kody ? [{ name: "Kody Code Review", status: "completed", conclusion: p.kody, started_at: "2027-01-01T00:00:00Z", app: { slug: "kody-ai" } }] : [];
     const runs = p?.checks === "none" ? kody : [{ name: "ci", status: "completed", conclusion: p?.checks ?? "success" }, { name: "Cursor Bugbot", status: "completed", conclusion: "neutral" }, ...kody];
     if (m[2] === "check-runs") return Response.json({ total_count: runs.length, check_runs: runs });
     return Response.json({ state: "success", total_count: 0, statuses: [] });

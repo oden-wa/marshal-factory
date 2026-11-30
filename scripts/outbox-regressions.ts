@@ -1,7 +1,7 @@
 import "./test-guard";
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
-import { existsSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -201,6 +201,30 @@ try {
   const runsOf = await db.select().from(runs).where(eq(runs.job_key, CODEX));
   assert.equal(harnessLine(boardCards([job], runsOf)[0]!.harness!), "Codex · cost unknown", "the card shows stages, and no cost before the runner reads its usage");
   await first.close();
+
+  const TIMED = await insert("TIMED", {});
+  const gitBin = join(dir, "git-bin");
+  const gitFinished = join(dir, "git-finished.txt");
+  const realGit = execFileSync("which", ["git"], { encoding: "utf8" }).trim();
+  mkdirSync(gitBin);
+  writeFileSync(join(gitBin, "git"), `#!/usr/bin/env bun
+const args = process.argv.slice(2);
+if (args[0] === "rev-parse" && args[1] === "HEAD") {
+  await Bun.sleep(50);
+  await Bun.write(${JSON.stringify(gitFinished)}, String(Date.now()));
+  await Bun.sleep(50);
+}
+const child = Bun.spawnSync([${JSON.stringify(realGit)}, ...args], { stdout: "inherit", stderr: "inherit" });
+process.exit(child.exitCode);
+`, { mode: 0o755 });
+  const timed = await mcp({ ...codexEnv, FACTORY_JOB_KEY: TIMED, PATH: `${gitBin}:${process.env.PATH}` }, codexRepo);
+  try {
+    assert.equal(await timed.report({ stage: "implementing", summary: "Timing a slow HEAD read." }), "Recorded stage implementing.");
+    const recorded = (await db.select().from(events).where(eq(events.job_key, TIMED))).find((e) => e.kind === "stage")!;
+    assert.ok(recorded.at.getTime() < Number(readFileSync(gitFinished, "utf8")), "a slow HEAD lookup doesn't move the report's timestamp forward");
+  } finally {
+    await timed.close();
+  }
 
   // A restarted server opens the same run once and goes on.
   const second = await mcp(codexEnv);

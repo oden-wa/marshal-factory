@@ -65,6 +65,7 @@ const checkRunSchema = z.object({
   name: z.string(),
   status: z.string(),
   conclusion: z.string().nullable(),
+  started_at: z.iso.datetime().nullable().optional(),
   app: z.object({ slug: z.string() }).nullable().optional(),
 });
 type CheckRun = z.infer<typeof checkRunSchema>;
@@ -87,15 +88,19 @@ const isKody = (run: CheckRun) => run.name === KODY_CHECK && run.app?.slug === "
 
 /**
  * Only Kody's success is a whole review: neutral (completed with warnings) is a partial one, and
- * skipped is a head it did not review. A head it skipped and then reviewed on request has both runs.
+ * skipped is a head it did not review. Only the latest started run decides; tied runs must all pass.
  */
 function kodyRunOf(runs: readonly CheckRun[]): ReviewRun {
   if (runs.length === 0) return { state: "pending", why: "Kody has no run on the head" };
-  if (runs.some((run) => run.status !== "completed")) return { state: "pending", why: "Kody is still reviewing the head" };
-  const failed = runs.find((run) => !PASSING.has(run.conclusion ?? ""));
+  const dated = runs.map((run) => ({ run, startedAt: run.started_at ? Date.parse(run.started_at) : NaN }));
+  if (dated.some(({ startedAt }) => !Number.isFinite(startedAt))) return { state: "pending", why: "Kody run order is unknown" };
+  const newest = Math.max(...dated.map(({ startedAt }) => startedAt));
+  const latest = dated.filter(({ startedAt }) => startedAt === newest).map(({ run }) => run);
+  if (latest.some((run) => run.status !== "completed")) return { state: "pending", why: "Kody is still reviewing the head" };
+  const failed = latest.find((run) => !PASSING.has(run.conclusion ?? ""));
   if (failed) return { state: "failed", why: failed.conclusion ?? "no conclusion" };
-  if (runs.every((run) => run.conclusion === "skipped")) return { state: "skipped", why: "Kody skipped the head" };
-  if (runs.some((run) => run.conclusion === "neutral")) return { state: "pending", why: "Kody completed with warnings, a partial review" };
+  if (latest.some((run) => run.conclusion === "neutral")) return { state: "pending", why: "Kody completed with warnings, a partial review" };
+  if (latest.some((run) => run.conclusion === "skipped")) return { state: "skipped", why: "Kody skipped the head" };
   return { state: "reviewed" };
 }
 
@@ -139,7 +144,9 @@ export function checkStateOf(
   };
   const unreported = states.length === 0 && noCi !== undefined && noCi.required.every(passed) && noCi.now - noCi.pushedAt >= noCi.graceMs;
   const checks: CheckState = states.includes("failure") ? "failure" : unreported ? "none" : states.length === 0 || states.includes("pending") ? "pending" : "success";
-  return { checks, reviewRuns: reviewRunsOf(runs) };
+  const reviewRuns = reviewRunsOf(runs);
+  if (!complete) reviewRuns.kody = { state: "pending", why: "The check listing is incomplete" };
+  return { checks, reviewRuns };
 }
 
 const onlyReviewBotsReported = (report: { runs: readonly CheckRun[]; status: { total_count: number }; complete: boolean }) =>

@@ -198,7 +198,7 @@ function useReview(job: JobRow, wanted: boolean) {
   useEffect(() => {
     if (!wanted) return;
     const controller = new AbortController();
-    fetch(`/api/jobs/${encodeURIComponent(job.key)}/review`, { signal: controller.signal })
+    fetch(`/api/jobs/${encodeURIComponent(job.key)}/review?version=2`, { signal: controller.signal })
       .then(async (res) => {
         const body = (await res.json().catch(() => ({}))) as { review?: ReviewSummary | null; error?: string };
         setLoaded(res.ok ? { kind: "ready", review: body.review ?? null } : { kind: "failed", message: body.error ?? `The panel answered ${res.status}.` });

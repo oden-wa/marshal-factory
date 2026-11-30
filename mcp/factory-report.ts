@@ -45,8 +45,9 @@ async function post(report: StageReport) {
   if (!mcpPosts(process.env)) return `Recorded stage ${report.stage}.`;
   const identity = mcpIdentity(process.env, process.cwd());
   if (!identity) return `Stage ${report.stage} is valid, but this session is on no factory branch, so nothing was reported.`;
+  const at = Date.now();
   const headSha = await run("git", ["rev-parse", "HEAD"], { cwd: process.cwd(), timeout: FLUSH_BUDGET_MS }).then(({ stdout }) => stdout.trim(), () => undefined);
-  const flushed = await reportEvents(eventsFor(identity, report, Date.now(), !started, headSha), FLUSH_BUDGET_MS);
+  const flushed = await reportEvents(eventsFor(identity, report, at, !started, headSha), FLUSH_BUDGET_MS);
   if (!flushed) return `Stage ${report.stage} is valid, but this machine has no factory ingest config, so nothing was reported.`;
   started = true;
   return flushed.error ? `Recorded stage ${report.stage}; ingest did not answer, so it is queued and will be delivered later.` : `Recorded stage ${report.stage}.`;

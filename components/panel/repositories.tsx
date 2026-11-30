@@ -181,8 +181,8 @@ function Row({ entry, open, cursor, onFocus }: { entry: Entry; open: boolean; cu
 
 const REVIEWER_HELP: Record<Reviewer, string> = {
   bugbot:
-    "A pull request waits for Bugbot's review and doesn't merge on its own while a finding above low is open. Turn it off for a repo without Bugbot, so the factory neither waits for its review nor reads its findings.",
-  kody: "A pull request waits for Kody's review and doesn't merge on its own while a finding above low is open. A finding counts as resolved only once Kody resolves it. When Kody skipped a pull request whose base is now the default branch, the factory asks it to review, once per commit.",
+    "A pull request waits for Bugbot's review. Open findings above low block automatic merging unless the factory accepts the agent's dismissal. High findings cannot be dismissed by the agent and count as resolved only once Bugbot resolves them. Turn it off for a repo without Bugbot, so the factory neither waits for its review nor reads its findings.",
+  kody: "A pull request waits for Kody's review. Open findings above low block automatic merging unless the factory accepts the agent's dismissal. Some findings require the owner’s decision. A finding counts as resolved only once Kody resolves it. When Kody skipped a pull request whose base is now the default branch, the factory asks it to review, once per commit.",
 };
 
 function Detail({ entry, harnesses, panelTakesSecrets }: { entry: Entry; harnesses: readonly Harness[]; panelTakesSecrets: boolean }) {
