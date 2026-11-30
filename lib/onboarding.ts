@@ -98,6 +98,7 @@ const onboardingDetailSchema = z.object({
   failure: z.object({ reason: z.string(), log: z.string().optional(), at: z.string() }).optional(),
   image: repoImageSchema.optional(),
   run: runSchema.optional(),
+  recheckMain: z.literal(true).optional(),
   /** Why another build is wanted once the current one finishes. */
   rebuild: z.object({ reason: z.string(), at: z.string() }).optional(),
 });

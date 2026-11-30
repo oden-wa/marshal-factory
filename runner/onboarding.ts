@@ -99,8 +99,9 @@ function isRepoPull(pr: string, repo: string) {
 type Change = { state?: OnboardingState | null; detail: OnboardingDetail };
 type OnboardingRequest = Pick<RepoSettingsRow, "repo" | "onboarding_started_at">;
 type MainRecipeRead = {
+  kind: "push" | "recheck";
   request: OnboardingRequest;
-  observedFailure: OnboardingDetail["failure"];
+  observed: Pick<OnboardingDetail, "failure" | "recipe" | "recipeSource">;
   replacement: Recipe | undefined;
 };
 type StartedRun = OnboardingRun & { sandboxId: string };
@@ -198,7 +199,7 @@ async function onboardingSandbox(repo: string, kind: OnboardingRun["kind"], imag
 /** Records the run on the row unless another one is there; false means the sandbox must go. */
 async function claimRun(repo: string, run: OnboardingRun, request?: OnboardingRequest) {
   const claimed = await update(repo, (_row, detail) => {
-    if (detail.run) return null;
+    if (detail.run || (run.kind === "build" && detail.recheckMain)) return null;
     // A build takes on the wanted rebuild, so one wanted while it runs is a new one.
     const taken = run.kind === "build" && detail.rebuild ? { ...run, reason: detail.rebuild.reason } : run;
     return { ...(run.kind === "agent" && { state: "analyzing" }), detail: { ...detail, run: taken, failure: undefined, ...(run.kind === "build" && { rebuild: undefined }) } };
@@ -531,11 +532,19 @@ export function requestRebuild(repo: string, reason: string) {
   return scheduleRebuild(repo, reason);
 }
 
+const deferMainRecheck = (detail: OnboardingDetail): Change => ({ detail: { ...detail, recheckMain: true } });
+const canRecheckMain = (row: RepoSettingsRow, detail: OnboardingDetail) =>
+  detail.recheckMain && !detail.run && row.onboarding_state !== "analyzing";
+
 async function scheduleRebuild(repo: string, reason: string, main?: MainRecipeRead) {
   const updated = await update(repo, (row, current) => {
     const agentRunning = current.run?.kind === "agent";
-    if (main && agentRunning) return null;
-    if (main && !isDeepStrictEqual(current.failure, main.observedFailure)) throw new Error("onboarding failure changed while reading main; retry the push");
+    if (main?.kind === "recheck" && (
+      !canRecheckMain(row, current) || current.recipeSource !== main.observed.recipeSource ||
+      !isDeepStrictEqual(current.recipe, main.observed.recipe)
+    )) return null;
+    if (main && agentRunning) return deferMainRecheck(current);
+    if (main && !isDeepStrictEqual(current.failure, main.observed.failure)) throw new Error("onboarding failure changed while reading main; retry the push");
     const detail: OnboardingDetail = main?.replacement ? { ...current, recipe: main.replacement, recipeSource: "committed" } : current;
     if (!detail.recipe) return null;
     const { state, missingSecrets } = afterRecipe(detail.recipe, detail);
@@ -547,23 +556,31 @@ async function scheduleRebuild(repo: string, reason: string, main?: MainRecipeRe
         missingSecrets,
         rebuild: { reason, at: onboardingRuntime.now().toISOString() },
         ...(main && { reviewerProbePolicy: reviewerPolicyAfterRecipe(detail) }),
+        ...(main?.kind === "recheck" && { recheckMain: undefined }),
       },
     };
   }, main?.request);
   if (!updated) return { repo, skipped: main ? "the main recipe no longer applies" : "no recipe" };
+  if (main?.kind === "recheck") return { repo, state: updated.onboarding_state };
+  if (main && updated.onboarding_detail.run?.kind === "agent") return { repo, deferred: "main will be checked after the onboarding agent ends" };
   return { repo, state: updated.onboarding_state, builds: await startBuilds() };
 }
 
 /**
  * A push to a registered repo's default branch. One touching the recipe takes main's recipe; one
- * touching its warmKey rebuilds. A repo whose agent is still writing its recipe is left alone.
+ * touching its warmKey rebuilds.
  */
 export async function repoPushed(push: RepoPushDetail) {
   const [row] = await db.select().from(repoSettings).where(sql`lower(${repoSettings.repo}) = lower(${push.repo})`);
   if (!row?.onboarding_state) return { repo: push.repo, skipped: "not onboarded" };
   const detail = parseDetail(row.onboarding_detail);
-  if (detail.run?.kind === "agent") return { repo: row.repo, skipped: "the onboarding agent is still running" };
   const recipeChanged = push.truncated || push.files.includes(RECIPE_PATH);
+  if (detail.run?.kind === "agent") {
+    if (!recipeChanged) return { repo: row.repo, skipped: "the onboarding agent is still running" };
+    const queued = await update(row.repo, (_row, current) => deferMainRecheck(current), row);
+    return queued ? { repo: row.repo, deferred: "main will be checked after the onboarding agent ends" }
+      : { repo: row.repo, skipped: "a newer onboarding was requested" };
+  }
   if (!recipeChanged && !(detail.recipe && warmKeyTouched(detail.recipe, push.files))) return { repo: row.repo, skipped: "nothing the warm image depends on changed" };
   const reason = push.truncated ? "a push to main changed more than the factory can list" : recipeChanged ? "the recipe changed on main" : "dependencies changed on main";
   if (recipeChanged) {
@@ -572,8 +589,9 @@ export async function repoPushed(push: RepoPushDetail) {
     if (parsed?.ok) {
       const changed = !detail.recipe || recipeHash(parsed.recipe) !== recipeHash(detail.recipe) || detail.recipeSource !== "committed";
       return scheduleRebuild(row.repo, changed ? "the recipe changed on main" : reason, {
+        kind: "push",
         request: row,
-        observedFailure: detail.failure,
+        observed: detail,
         replacement: changed ? parsed.recipe : undefined,
       });
     }
@@ -581,6 +599,18 @@ export async function repoPushed(push: RepoPushDetail) {
   }
   if (!detail.recipe) return { repo: row.repo, skipped: "no recipe yet" };
   return requestRebuild(row.repo, reason);
+}
+
+async function recheckMainRecipe(row: RepoSettingsRow, detail: OnboardingDetail) {
+  const text = await onboardingRuntime.committedRecipe(row.repo);
+  const parsed = text === null ? null : parseRecipe(text);
+  if (parsed?.ok) {
+    return scheduleRebuild(row.repo, "the recipe changed on main", {
+      kind: "recheck", request: row, observed: detail, replacement: parsed.recipe,
+    });
+  }
+  await update(row.repo, (current, latest) =>
+    canRecheckMain(current, latest) ? { detail: { ...latest, recheckMain: undefined } } : null, row);
 }
 
 /**
@@ -595,7 +625,7 @@ export async function startBuilds({ only }: { only?: readonly string[] } = {}) {
   if ("problem" in base) return undefined;
   const ready = (r: RepoSettingsRow) => {
     const d = parseDetail(r.onboarding_detail);
-    return r.enabled && d.recipe && !d.run && (d.missingSecrets ?? []).length === 0;
+    return r.enabled && d.recipe && !d.run && !d.recheckMain && (d.missingSecrets ?? []).length === 0;
   };
   let next = rows.find((r) => ready(r) && (r.onboarding_state === "building" || r.onboarding_state === "rebuilding"));
   if (!next) {
@@ -635,9 +665,10 @@ async function probeReviewers(rows: readonly RepoSettingsRow[]) {
     const probe = parseDetail(row.onboarding_detail).reviewerProbe;
     if (!probe) continue;
     try {
+      const requestedAt = onboardingRuntime.now().getTime();
       const report = isRepoPull(probe.pr, row.repo) ? await onboardingRuntime.reviewersRan(probe.pr) : undefined;
       const ran = report?.ran ?? [];
-      const absentIsFinal = report?.complete === true && onboardingRuntime.now().getTime() - Date.parse(probe.since) >= graceMs;
+      const absentIsFinal = report?.complete === true && requestedAt - Date.parse(probe.since) >= graceMs;
       const settled = (reviewer: Reviewer) => absentIsFinal || ran.includes(reviewer);
       if (report && !probe.pending.some(settled)) continue;
       const set = await db.transaction(async (tx) => {
@@ -688,13 +719,23 @@ export async function advanceOnboarding({ only }: { only?: readonly string[] } =
     .from(repoSettings)
     .where(
       and(
-        sql`(${repoSettings.onboarding_detail} ?| array['run', 'reviewerProbe', 'bugbotProbe'] or ${repoSettings.onboarding_state} in ('building', 'rebuilding', 'ready'))`,
+        sql`(${repoSettings.onboarding_detail} ?| array['run', 'reviewerProbe', 'bugbotProbe', 'recheckMain'] or ${repoSettings.onboarding_state} in ('building', 'rebuilding', 'ready'))`,
         onlyRepos(only),
       ),
     );
   const results: unknown[] = await probeReviewers(rows);
   for (const row of rows) {
-    const run = parseDetail(row.onboarding_detail).run;
+    const detail = parseDetail(row.onboarding_detail);
+    if (canRecheckMain(row, detail)) {
+      try {
+        const outcome = await recheckMainRecipe(row, detail);
+        if (outcome) results.push(outcome);
+      } catch (error) {
+        results.push({ repo: row.repo, error: message(error) });
+      }
+      continue;
+    }
+    const { run } = detail;
     if (run && !hasSandbox(run)) {
       // This runner's own run waits for its intent's retry; another runner's is given up on.
       const mine = run.machine === machine.id;
