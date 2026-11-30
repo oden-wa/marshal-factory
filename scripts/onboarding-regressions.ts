@@ -942,11 +942,13 @@ try {
   await actions.writeRepoRequest(db, "onboard_repo", STALE_VALID_MAIN, new Date());
   await writeRepository(db, { ...manual, repo: STALE_VALID_MAIN, requiredReviewers: [] }, OWNER, new Date());
   committed[STALE_VALID_MAIN] = JSON.stringify(newRecipe);
-  await pauseAtTransaction("before", () => runner.repoPushed({ repo: STALE_VALID_MAIN, files: [recipes.RECIPE_PATH], after: "old-valid" }), async () => {
+  const staleValidPush = { repo: STALE_VALID_MAIN, files: [recipes.RECIPE_PATH], after: "old-valid" };
+  await assert.rejects(pauseAtTransaction("before", () => runner.repoPushed(staleValidPush), async () => {
     committed[STALE_VALID_MAIN] = "{";
     await runner.repoPushed({ repo: STALE_VALID_MAIN, files: [recipes.RECIPE_PATH], after: "new-invalid" });
     assert.equal((await row(STALE_VALID_MAIN)).onboarding_state, "failed", "the newer invalid recipe committed its failure first");
-  });
+  }), /changed while reading main/);
+  await runner.repoPushed(staleValidPush);
   const afterStaleValid = await row(STALE_VALID_MAIN);
   const reviewersAfterStaleValid = await reviewersAfterRetry(STALE_VALID_MAIN);
 

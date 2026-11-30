@@ -7,7 +7,7 @@ import { db } from "../db/client";
 import { repoSettings, type RepoSettingsRow } from "../db/schema";
 import type { RepoName } from "../lib/github/app";
 import { fileOnDefaultBranch } from "../lib/github/installation";
-import { github } from "../lib/github/pulls";
+import { github, parsePullUrl } from "../lib/github/pulls";
 import { HostGoneError, type JobHost } from "../lib/host";
 import { createSandbox, deleteSnapshot, modal, modalHost, rememberSandbox, terminateSandbox } from "../lib/modal-host";
 import {
@@ -88,6 +88,14 @@ const resultSchema = z.union([
   z.object({ failed: z.string() }),
 ]);
 
+function isRepoPull(pr: string, repo: string) {
+  try {
+    return parsePullUrl(pr).repo.toLowerCase() === repo.toLowerCase();
+  } catch {
+    return false;
+  }
+}
+
 type Change = { state?: OnboardingState | null; detail: OnboardingDetail };
 type OnboardingRequest = Pick<RepoSettingsRow, "repo" | "onboarding_started_at">;
 type MainRecipeRead = {
@@ -120,24 +128,31 @@ async function update(repo: string, change: (row: RepoSettingsRow, detail: Onboa
   });
 }
 
-const failure = (reason: string, logText?: string) => ({ reason, ...(logText && { log: logText }), at: onboardingRuntime.now().toISOString() });
 const reviewerPolicyAfterRecipe = (detail: OnboardingDetail): NonNullable<OnboardingDetail["reviewerProbePolicy"]> =>
   ({ phase: "completed", manual: detail.reviewerProbePolicy?.manual ?? false });
 
-async function fail(repo: string, reason: string, logText?: string, request?: OnboardingRequest) {
-  const failed = await update(repo, ({ onboarding_state: state }, detail) => {
-    const recipeAccepted = state === "needs_input" || state === "building" || state === "rebuilding" || state === "ready";
-    return {
-      state: "failed",
-      detail: {
-        ...detail,
-        run: undefined,
-        failure: failure(reason, logText),
-        ...(!detail.reviewerProbePolicy && detail.recipe && recipeAccepted && { reviewerProbePolicy: reviewerPolicyAfterRecipe(detail) }),
-      },
-    };
+function failedChange(state: OnboardingState | null, detail: OnboardingDetail, reason: string, logText?: string): Change {
+  const recipeAccepted = state === "needs_input" || state === "building" || state === "rebuilding" || state === "ready";
+  return {
+    state: "failed",
+    detail: {
+      ...detail,
+      run: undefined,
+      failure: { reason, ...(logText && { log: logText }), at: onboardingRuntime.now().toISOString() },
+      reviewerProbePolicy: detail.reviewerProbePolicy ?? (
+        state === "analyzing" ? { phase: "pending", manual: false } :
+          detail.recipe && recipeAccepted ? reviewerPolicyAfterRecipe(detail) : undefined
+      ),
+    },
+  };
+}
+
+async function fail(repo: string, reason: string, logText?: string, request?: OnboardingRequest & { fromMain?: true }) {
+  const failed = await update(repo, (row, detail) => {
+    if (request?.fromMain && detail.run?.kind === "agent") return null;
+    return failedChange(row.onboarding_state, detail, reason, logText);
   }, request);
-  if (!failed && request) return { repo, skipped: "a newer onboarding was requested" };
+  if (!failed && request) return { repo, skipped: request.fromMain ? "the main recipe no longer applies" : "a newer onboarding was requested" };
   log("onboarding:failed", { repo, reason });
   return { repo, failed: reason };
 }
@@ -221,8 +236,11 @@ const sameLeasing = (a: OnboardingRun | undefined, b: OnboardingRun) =>
  */
 const leftBehind = (repo: string, run: OnboardingRun, machine: string) => !hasSandbox(run) && run.machine === machine && !starting.has(repo);
 
-const clearLeasing = (repo: string, run: OnboardingRun, state?: OnboardingState, reason?: string) =>
-  update(repo, (_r, d) => (sameLeasing(d.run, run) ? { ...(state && { state }), detail: { ...d, run: undefined, ...(reason && { failure: failure(reason) }) } } : null));
+const clearLeasing = (repo: string, run: OnboardingRun, reason?: string) =>
+  update(repo, (row, detail) => {
+    if (!sameLeasing(detail.run, run)) return null;
+    return reason ? failedChange(row.onboarding_state, detail, reason) : { detail: { ...detail, run: undefined } };
+  });
 
 /** The recipe is known: record it with what came along, then secrets, then the image. */
 async function applyRecipe(request: OnboardingRequest, recipe: Recipe, extra: Pick<OnboardingDetail, "recipeSource" | "recipePr" | "reviewerProbe" | "checks" | "summary">) {
@@ -372,10 +390,12 @@ async function advanceAgent(row: RepoSettingsRow, run: StartedRun) {
   const result = resultSchema.safeParse(json);
   if (!result.success) return failAgent(`The onboarding agent's result has no valid recipe: ${result.error.issues[0]?.path.join(".")} ${result.error.issues[0]?.message}`, said);
   if ("failed" in result.data) return failAgent(`The onboarding agent could not write a recipe: ${redact(result.data.failed, envNames, 5)}`, said);
-  const { recipe, prUrl, checks, summary } = result.data;
+  const { recipe, prUrl: reportedPr, checks, summary } = result.data;
+  const prUrl = reportedPr && isRepoPull(reportedPr, row.repo) ? reportedPr : undefined;
   const state = await applyRecipe(row, recipe, {
     recipeSource: "agent",
-    ...(prUrl && { recipePr: prUrl, reviewerProbe: { pr: prUrl, since: onboardingRuntime.now().toISOString(), pending: [...REVIEWERS] } }),
+    recipePr: prUrl,
+    reviewerProbe: prUrl ? { pr: prUrl, since: onboardingRuntime.now().toISOString(), pending: [...REVIEWERS] } : undefined,
     checks,
     ...(summary && { summary: redact(summary, recipe.env?.map((e) => e.name) ?? [], 5) }),
   });
@@ -514,7 +534,8 @@ export function requestRebuild(repo: string, reason: string) {
 async function scheduleRebuild(repo: string, reason: string, main?: MainRecipeRead) {
   const updated = await update(repo, (row, current) => {
     const agentRunning = current.run?.kind === "agent";
-    if (main && (agentRunning || !isDeepStrictEqual(current.failure, main.observedFailure))) return null;
+    if (main && agentRunning) return null;
+    if (main && !isDeepStrictEqual(current.failure, main.observedFailure)) throw new Error("onboarding failure changed while reading main; retry the push");
     const detail: OnboardingDetail = main?.replacement ? { ...current, recipe: main.replacement, recipeSource: "committed" } : current;
     if (!detail.recipe) return null;
     const { state, missingSecrets } = afterRecipe(detail.recipe, detail);
@@ -556,7 +577,7 @@ export async function repoPushed(push: RepoPushDetail) {
         replacement: changed ? parsed.recipe : undefined,
       });
     }
-    if (parsed) return fail(row.repo, `main's ${RECIPE_PATH} is not a valid recipe: ${parsed.error}`, undefined, row);
+    if (parsed) return fail(row.repo, `main's ${RECIPE_PATH} is not a valid recipe: ${parsed.error}`, undefined, { ...row, fromMain: true });
   }
   if (!detail.recipe) return { repo: row.repo, skipped: "no recipe yet" };
   return requestRebuild(row.repo, reason);
@@ -614,16 +635,21 @@ async function probeReviewers(rows: readonly RepoSettingsRow[]) {
     const probe = parseDetail(row.onboarding_detail).reviewerProbe;
     if (!probe) continue;
     try {
-      const { ran, complete } = await onboardingRuntime.reviewersRan(probe.pr);
-      const absentIsFinal = complete && onboardingRuntime.now().getTime() - Date.parse(probe.since) >= graceMs;
+      const report = isRepoPull(probe.pr, row.repo) ? await onboardingRuntime.reviewersRan(probe.pr) : undefined;
+      const ran = report?.ran ?? [];
+      const absentIsFinal = report?.complete === true && onboardingRuntime.now().getTime() - Date.parse(probe.since) >= graceMs;
       const settled = (reviewer: Reviewer) => absentIsFinal || ran.includes(reviewer);
-      if (!probe.pending.some(settled)) continue;
+      if (report && !probe.pending.some(settled)) continue;
       const set = await db.transaction(async (tx) => {
         const [current] = await tx.select().from(repoSettings).where(eq(repoSettings.repo, row.repo)).for("update");
         if (!current) return undefined;
         const detail = parseDetail(current.onboarding_detail);
         const active = detail.reviewerProbe;
         if (active?.pr !== probe.pr || active.since !== probe.since) return undefined;
+        if (!report) {
+          await tx.update(repoSettings).set({ onboarding_detail: { ...detail, reviewerProbe: undefined } }).where(eq(repoSettings.repo, row.repo));
+          return undefined;
+        }
         const pending = active.pending.filter((reviewer) => !settled(reviewer));
         if (pending.length === active.pending.length) return undefined;
         let required = [...current.required_reviewers];
@@ -675,7 +701,7 @@ export async function advanceOnboarding({ only }: { only?: readonly string[] } =
       if (mine ? !leftBehind(row.repo, run, machine.id) : !overdue(run, LEASING_GIVE_UP_MS)) continue;
       const cleared = mine
         ? await clearLeasing(row.repo, run)
-        : await clearLeasing(row.repo, run, "failed", "The onboarding run stopped before its sandbox was created; retry it.");
+        : await clearLeasing(row.repo, run, "The onboarding run stopped before its sandbox was created; retry it.");
       if (cleared) {
         log("onboarding:leasing-abandoned", { repo: row.repo, slot: run.slot, machine: run.machine, retried: mine });
         results.push({ repo: row.repo, released: run.slot });
