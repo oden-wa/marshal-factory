@@ -407,7 +407,7 @@ function Detail({ entry, harnesses, panelTakesSecrets }: { entry: Entry; harness
             <AlertDialogTitle>Remove {unreadableNames}?</AlertDialogTitle>
             <AlertDialogDescription>
               This factory can&apos;t read {unreadableNames}, so saving removes {unreadable.length === 1 ? "it" : "them"} from the required reviewers.
-              {autonomy === "auto" && requiredReviewers.length === 0 && " With no reviewer left, pull requests merge on checks alone."}
+              {autonomy === "auto" && requiredReviewers.length === 0 && " No required review remains; the other automatic merge conditions still apply."}
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
