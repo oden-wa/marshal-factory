@@ -435,7 +435,7 @@ assert.equal(checkStateOf([], { state: "success", total_count: 2 }).checks, "suc
 assert.deepEqual(checkStateOf([run("Cursor Bugbot", "in_progress", null)], { state: "success", total_count: 1 }), { checks: "success", reviewRuns: NO_REVIEWS });
 for (const conclusion of ["failure", "cancelled", null]) {
   const runs = [run("ci", "completed", "success"), kody(conclusion === null ? "in_progress" : "completed", conclusion)];
-  assert.equal(checkStateOf(runs, none, true, undefined, undefined, ["Kody Code Review"]).checks, "pending", "ordinary CI cannot hide branch-required Kody");
+  assert.equal(checkStateOf(runs, none, true, undefined, undefined, ["Kody Code Review"]).checks, conclusion === null ? "pending" : "failure", "ordinary CI cannot hide branch-required Kody");
   assert.equal(checkStateOf(runs, none).checks, "success", "optional Kody remains separate from ordinary CI");
 }
 assert.equal(checkStateOf([run("ci", "completed", "success")], none, true, undefined, undefined, ["Kody Code Review"]).checks, "pending", "missing branch-required Kody still blocks when CI exists");
@@ -458,7 +458,7 @@ assert.equal(checkStateOf([kody("completed", "success")], none, true, unreported
 for (const older of ["failure", "skipped"]) {
   assert.equal(checkStateOf([kody("completed", older), kody("completed", "success", "2027-01-01T00:01:00Z")], none, true, unreported({ required: ["Kody Code Review"] })).checks, "none", "a successful retry also satisfies the branch's required Kody check");
 }
-assert.equal(checkStateOf([kody("completed", "failure"), kody("completed", "success")], none, true, unreported({ required: ["Kody Code Review"] })).checks, "pending", "a tied failure still blocks the required check");
+assert.equal(checkStateOf([kody("completed", "failure"), kody("completed", "success")], none, true, unreported({ required: ["Kody Code Review"] })).checks, "failure", "a tied failure is reported as failed");
 assert.equal(checkStateOf([{ ...kody("completed", "success"), started_at: null }], none, true, unreported({ required: ["Kody Code Review"] })).checks, "none", "one complete run needs no ordering");
 assert.equal(checkStateOf([{ ...kody("completed", "skipped"), started_at: null }], none).reviewRuns.kody.state, "skipped", "one skipped run needs no timestamp to request review");
 assert.equal(checkStateOf([{ ...kody("completed", "skipped"), started_at: null }], none, false).reviewRuns.kody.state, "pending", "one returned run is not the only run when the listing is incomplete");
@@ -675,6 +675,8 @@ const stub = await serve(0, async (request) => {
   if (commit) return Response.json({ committer: { date: new Date(commit[1] === "fresh" ? NOW - 60_000 : NOW - 3_600_000).toISOString() } });
   if (url.pathname === "/repos/o/r/branches/main") return Response.json({ message: "Resource not accessible by integration" }, { status: 403 });
   if (url.pathname === "/repos/o/r/rules/branches/main") return Response.json({ message: "Not Found" }, { status: 404 });
+  if (url.pathname === "/repos/o/r/branches/unprotected") return Response.json({ protection: { required_status_checks: null } });
+  if (url.pathname === "/repos/o/r/rules/branches/unprotected") return Response.json([]);
   if (url.pathname === "/repos/o/r/branches/kody-required") return Response.json({ protection: { required_status_checks: { contexts: ["Kody Code Review"] } } });
   if (url.pathname === "/repos/o/r/rules/branches/kody-required") return Response.json([]);
   if (url.pathname === "/repos/o/r/branches/guarded") return Response.json({ name: "guarded", protected: true, protection: { required_status_checks: { contexts: ["ci/test"], checks: [] } } });
@@ -715,13 +717,17 @@ try {
   assert.equal((await client.checkState("o/r", "h11")).checks, "pending", "runs GitHub listed but never returned are not green");
   assert.deepEqual(await client.commitChecks("o/r", "h12"), { checks: "failure", failed: ["ci/late"] }, "statuses page too");
   const opts = { graceMs: GRACE, now: NOW };
-  assert.equal((await client.checkState("o/r", "old", { ...opts, baseRef: "main" })).checks, "none", "an old head nothing reported on, with protection the App can't read: no CI");
-  assert.equal((await client.checkState("o/r", "fresh", { ...opts, baseRef: "main" })).checks, "pending", "a head pushed a minute ago waits for CI to start");
-  assert.equal((await client.checkState("o/r", "old", { ...opts, baseRef: "main", seenAt: NOW - 60_000 })).checks, "pending", "an old commit the factory saw only a minute ago waits too");
+  assert.equal((await client.checkState("o/r", "old", { ...opts, baseRef: "unprotected" })).checks, "none", "an old head with readable protection requiring no checks has no CI");
+  assert.equal((await client.checkState("o/r", "fresh", { ...opts, baseRef: "unprotected" })).checks, "pending", "a head pushed a minute ago waits for CI to start");
+  assert.equal((await client.checkState("o/r", "old", { ...opts, baseRef: "unprotected", seenAt: NOW - 60_000 })).checks, "pending", "an old commit the factory saw only a minute ago waits too");
   assert.equal((await client.checkState("o/r", "guarded", { ...opts, baseRef: "guarded" })).checks, "pending", "branch protection's required check keeps it pending");
   assert.equal((await client.checkState("o/r", "ruled", { ...opts, baseRef: "ruled" })).checks, "pending", "and so does a ruleset's");
   assert.equal((await client.checkState("o/r", "old", opts)).checks, "pending", "without the base branch it never says none");
-  assert.equal((await client.checkState("o/r", "h9", { ...opts, baseRef: "main" })).checks, "success", "a head with CI and no required Kody passes");
+  assert.equal((await client.checkState("o/r", "h9", { ...opts, baseRef: "unprotected" })).checks, "success", "a head with CI and no required Kody passes");
+  for (const sha of ["old", "h9", "kody-order"]) {
+    assert.equal((await client.checkState("o/r", sha, { ...opts, baseRef: "main" })).checks, "pending", "unread branch protection is unknown even when ordinary CI passes");
+  }
+  assert.equal((await client.checkState("o/r", "h10", { ...opts, baseRef: "main" })).checks, "failure", "unread protection does not hide observed CI failure");
   const reviewed = { bugbot: { state: "reviewed" }, kody: KODY_NONE } as const;
   assert.deepEqual(legacyFindings((await client.readReviews("https://github.com/o/r/pull/9", reviewed, ["bugbot"])).bugbot!), [{ severity: "high", resolved: false }]);
   await assert.rejects(client.readReviews("https://github.com/o/r/pull/10", reviewed, ["bugbot"]), /GitHub GraphQL: Something went wrong/, "a GraphQL error is an error, not zero findings");

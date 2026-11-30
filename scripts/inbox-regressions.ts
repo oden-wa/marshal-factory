@@ -182,6 +182,7 @@ type Pull = { repo: string; number: number; head: string; state: "open" | "close
 const pulls = new Map<string, Pull>();
 const writes: { method: string; path: string; body: Record<string, unknown> }[] = [];
 const keyOf = (repo: string, n: number) => `${repo}#${n}`;
+let protectionReadable = true;
 const server = await serve(0, async (request) => {
   const path = new URL(request.url).pathname;
   const body = request.method === "GET" ? {} : ((await request.json().catch(() => ({}))) as Record<string, unknown>);
@@ -222,10 +223,10 @@ const server = await serve(0, async (request) => {
     if (m[2] === "check-runs") return Response.json({ total_count: runs.length, check_runs: runs });
     return Response.json({ state: "success", total_count: 0, statuses: [] });
   }
-  // A repo without CI: its commits are old, and the App may read neither branch protection nor rulesets.
+  // A repo without CI: its commits are old, and its readable protection requires no checks.
   if (/^\/repos\/[^/]+\/[^/]+\/git\/commits\/[^/]+$/.test(path)) return Response.json({ committer: { date: "2026-01-01T00:00:00Z" } });
-  if (/^\/repos\/[^/]+\/[^/]+\/branches\/main$/.test(path)) return Response.json({ message: "Resource not accessible by integration" }, { status: 403 });
-  if (/^\/repos\/[^/]+\/[^/]+\/rules\/branches\/main$/.test(path)) return Response.json({ message: "Not Found" }, { status: 404 });
+  if (/^\/repos\/[^/]+\/[^/]+\/branches\/main$/.test(path)) return protectionReadable ? Response.json({ protection: { required_status_checks: null } }) : Response.json({ message: "Resource not accessible by integration" }, { status: 403 });
+  if (/^\/repos\/[^/]+\/[^/]+\/rules\/branches\/main$/.test(path)) return protectionReadable ? Response.json([]) : Response.json({ message: "Not Found" }, { status: 404 });
   if (path === "/graphql") {
     const finding = { id: "PRRT_1", isResolved: false, isOutdated: false, path: "src/a.ts", line: 3, resolvedBy: null, comments: { nodes: [{ editor: null, lastEditedAt: null, author: { __typename: "Bot", databaseId: 101, login: "cursor" }, body: "**High Severity** bug", url: "https://github.com/o/r/pull/1#discussion_r1" }] } };
     const n = (body.variables as { number?: number } | undefined)?.number ?? 0;
@@ -369,6 +370,12 @@ try {
 
   const NOCI = await job("NOCI", {}, { number: 41, checks: "none" });
   assert.deepEqual(await approveMerge((await row(NOCI)).id, { actor: OWNER, headSha: "h41", via: "run_detail" }), { merged: "merge-41" }, "a repo without CI merges on the owner's approval");
+
+  const UNKNOWN_PROTECTION = await job("UNKNOWNPROTECTION", {}, { number: 45 });
+  protectionReadable = false;
+  assert.deepEqual(await approveMerge((await row(UNKNOWN_PROTECTION)).id, { actor: OWNER, headSha: "h45", via: "inbox" }), { blocked: "最新のコミットでチェックがまだ実行中です。" }, "owner approval cannot override unknown branch requirements");
+  protectionReadable = true;
+  assert.deepEqual(await approveMerge((await row(UNKNOWN_PROTECTION)).id, { actor: OWNER, headSha: "h45", via: "inbox" }), { merged: "merge-45" }, "readable requirements allow approval again");
 
   const BEHIND = await job("BEHIND", {}, { number: 42, behind: 3 });
   assert.deepEqual(await approveMerge((await row(BEHIND)).id, { actor: OWNER, headSha: "h42", via: "inbox" }), { merged: "merge-42" }, "a branch behind its base does not block the owner; GitHub refuses when protection requires it up to date");

@@ -148,15 +148,15 @@ export function checkStateOf(
   if (!complete) states.push("pending");
   const kodyRuns = kodyHistory?.runs ?? runs.filter(isKody);
   const kodyComplete = complete && (kodyHistory?.complete ?? true);
+  const latestKody = latestKodyRuns(kodyRuns);
+  const kodyStates: CheckState[] = kodyComplete && latestKody.length > 0 ? latestKody.map(runState) : ["pending"];
+  const kodyCheck: CheckState = kodyStates.includes("failure") ? "failure" : kodyStates.includes("pending") ? "pending" : "success";
   const passed = (name: string) => {
     const named = runs.filter((run) => run.name === name);
-    if (name === KODY_CHECK) {
-      const latest = latestKodyRuns(kodyRuns);
-      return kodyComplete && latest.length > 0 && latest.every((run) => runState(run) === "success");
-    }
+    if (name === KODY_CHECK) return kodyCheck === "success";
     return named.length > 0 && named.every((run) => runState(run) === "success");
   };
-  if (states.length > 0 && requiredChecks.includes(KODY_CHECK) && !passed(KODY_CHECK)) states.push("pending");
+  if (requiredChecks.includes(KODY_CHECK) && kodyCheck !== "success") states.push(kodyCheck);
   const unreported = states.length === 0 && noCi !== undefined && noCi.required.every(passed) && noCi.now - noCi.pushedAt >= noCi.graceMs;
   const checks: CheckState = states.includes("failure") ? "failure" : unreported ? "none" : states.length === 0 || states.includes("pending") ? "pending" : "success";
   const reviewRuns = reviewRunsOf(runs);
@@ -361,14 +361,14 @@ export function pullsClient({ api, tokens }: { api: string; tokens: TokenSource 
     return { runs: runs.items, status: { ...combined, statuses: statuses.items }, complete: runs.complete && statuses.complete };
   }
 
-  /** The checks the base branch requires. Branch protection and rulesets the App can't read (403, 404) count as requiring none. */
+  /** The checks the base branch requires, or null when protection or rulesets cannot be read. */
   async function requiredStatusChecks(repo: RepoName, baseRef: string) {
     const branch = encodeURIComponent(baseRef);
     const [protection, rules] = await Promise.all([
       request(repo, "GET", `/repos/${repo}/branches/${branch}`, { allow: [403, 404] }),
       request(repo, "GET", `/repos/${repo}/rules/branches/${branch}`, { allow: [403, 404] }),
     ]);
-    return requiredChecksOf(protection.status === 200 ? protection.json : null, rules.status === 200 ? rules.json : null);
+    return protection.status === 200 && rules.status === 200 ? requiredChecksOf(protection.json, rules.json) : null;
   }
 
   /** When the commit was made, or when the factory first saw it if that is later, since a pushed commit can be older than its push. */
@@ -507,6 +507,10 @@ export function pullsClient({ api, tokens }: { api: string; tokens: TokenSource 
       // Without the base branch its required checks are unknown, so an empty report stays pending.
       if (!baseRef) return checkStateOf(report.runs, report.status, report.complete, undefined, kodyHistory);
       const required = await requiredStatusChecks(repo, baseRef);
+      if (required === null) {
+        const state = checkStateOf(report.runs, report.status, report.complete, undefined, kodyHistory);
+        return { ...state, checks: state.checks === "failure" ? "failure" as const : "pending" as const };
+      }
       if (!onlyReviewBotsReported(report)) return checkStateOf(report.runs, report.status, report.complete, undefined, kodyHistory, required);
       const pushed = await pushedAt(repo, sha, seenAt);
       return checkStateOf(report.runs, report.status, report.complete, { pushedAt: pushed, now, graceMs, required }, kodyHistory);
