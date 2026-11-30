@@ -151,6 +151,7 @@ for (const bad of [{ execution: "cloud" }, { autonomy: "always" }, { enabled: "y
 assert.equal(await refused({ requiredReviewers: "no" }), "400 Say which reviewers pull requests wait for.", "Require Bugbot review is a yes or no");
 assert.equal(await refused({ requiredReviewers: undefined }), "400 Say which reviewers pull requests wait for.", "and must be sent");
 assert.equal(await refused({ expectedRequiredReviewers: undefined }), "400 Reload this page before saving the repository.", "a pre-update tab must reload before saving");
+assert.equal(await refused({ requiredReviewers: undefined, expectedRequiredReviewers: undefined, requireBugbot: true }), "400 Reload this page before saving the repository.", "the actual old form gets a reload instruction before the new selection is validated");
 assert.equal(saved.length, 0);
 const kept = { ...deps(), registry: async () => registry.map((r) => (r.repo === B ? { ...r, provider: "gone" } : r)) };
 assert.equal((await repos.saveRepository(kept, { ...input, provider: "gone", displayName: "Shop renamed" })).ok, true, "a stored harness no machine reports any more does not block other edits");
@@ -273,6 +274,9 @@ try {
   assert.deepEqual(conflict, { ok: false, status: 409, message: "The required reviewers changed while this page was open. Reload the page and review the settings before saving." }, "an update after validation still cannot remove a newly required reviewer");
   const [unchanged] = await db.select().from(repoSettings).where(eq(repoSettings.repo, B));
   assert.deepEqual([unchanged!.display_name, unchanged!.required_reviewers], [null, ["bugbot", "future-reviewer"]], "a conflict changes neither the reviewer list nor other settings");
+  await repos.writeRepository(db, { ...staleChoice, displayName: "shop", expectedRequiredReviewers: ["future-reviewer", "bugbot", "bugbot"] }, OWNER, new Date());
+  assert.deepEqual(resolvePolicy(await readRepoSettings(db), B).requiredReviewers, [], "reviewer order and duplicates are not a concurrent change, and an acknowledged unreadable reviewer can be removed");
+  await db.update(repoSettings).set({ required_reviewers: ["bugbot", "future-reviewer"] }).where(eq(repoSettings.repo, B));
   const concurrent = await Promise.allSettled([
     repos.writeRepository(db, { ...staleChoice, expectedRequiredReviewers: ["bugbot", "future-reviewer"] }, OWNER, new Date()),
     repos.writeRepository(db, { ...staleChoice, expectedRequiredReviewers: ["bugbot", "future-reviewer"], requiredReviewers: ["bugbot"] }, OWNER, new Date()),

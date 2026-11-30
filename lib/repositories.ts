@@ -1,4 +1,4 @@
-import { and, asc, eq, sql } from "drizzle-orm";
+import { and, arrayContained, arrayContains, asc, eq, sql } from "drizzle-orm";
 import type { NodePgDatabase } from "drizzle-orm/node-postgres";
 import { z } from "zod";
 import type * as schema from "@/db/schema";
@@ -170,8 +170,8 @@ export const repositoryInputSchema = z.object({
   provider: z.string().trim().min(1).nullable(),
   execution: executionSchema.nullable(),
   autonomy: autonomySchema,
-  requiredReviewers: z.array(z.enum(REVIEWERS), { error: "Say which reviewers pull requests wait for." }),
   expectedRequiredReviewers: z.array(z.string(), { error: "Reload this page before saving the repository." }),
+  requiredReviewers: z.array(z.enum(REVIEWERS), { error: "Say which reviewers pull requests wait for." }),
 });
 export type RepositoryInput = z.input<typeof repositoryInputSchema>;
 export type RepositoryChoice = z.output<typeof repositoryInputSchema>;
@@ -194,7 +194,12 @@ export async function writeRepository(database: Db, choice: RepositoryChoice, by
       updated_at: at,
       updated_by: by,
     })
-    .where(and(eq(repoSettings.repo, choice.repo), eq(repoSettings.required_reviewers, choice.expectedRequiredReviewers)))
+    .where(and(
+      eq(repoSettings.repo, choice.repo),
+      choice.expectedRequiredReviewers.length === 0
+        ? eq(repoSettings.required_reviewers, [])
+        : and(arrayContains(repoSettings.required_reviewers, choice.expectedRequiredReviewers), arrayContained(repoSettings.required_reviewers, choice.expectedRequiredReviewers)),
+    ))
     .returning({ repo: repoSettings.repo });
   if (updated.length === 0) throw new RepositoryChangedError("The required reviewers changed while this page was open. Reload the page and review the settings before saving.");
 }
