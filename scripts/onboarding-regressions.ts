@@ -566,7 +566,9 @@ try {
         order,
         order === "after" ? () => completeAgent(repo, { prUrl }) : () => runner.onboardRepo(repo),
         async () => {
-          assert.deepEqual([(await row(repo)).onboarding_state, (await detail(repo)).run], ["analyzing", undefined]);
+          const atPush = await row(repo);
+          assert.deepEqual([atPush.onboarding_state, atPush.onboarding_detail?.run, atPush.onboarding_detail?.recipePr],
+            order === "after" ? ["needs_input", undefined, prUrl] : ["analyzing", undefined, undefined]);
           committed[repo] = JSON.stringify(agentRecipe);
           await runner.repoPushed({ repo, files: [".factory/setup.json"] });
           assert.deepEqual([(await row(repo)).onboarding_state, (await detail(repo)).recipeSource], ["needs_input", "committed"]);
@@ -617,7 +619,7 @@ try {
       "after/after-main": ["bugbot"],
     },
     recipeAfterOldPush: newRecipe.setup,
-  }, "main can win before claim or after endRun without losing a manual save, and a delayed same-recipe push cannot roll back main");
+  }, "main can win before claim or after agent completion without losing a manual save, and a delayed same-recipe push cannot roll back main");
 
   const RETRY_MANUAL = `${NS}/retry-with-manual-reviewers`;
   await insert(RETRY_MANUAL, "needs_input", { recipe: agentRecipe, recipeSource: "committed" });
@@ -764,8 +766,8 @@ try {
         delete committed[repo];
       },
     );
-    assert.deepEqual([(await row(repo)).onboarding_state, (await detail(repo)).run], ["analyzing", undefined], "the old request cannot claim the new run or apply its result");
-    assert.equal((await detail(repo)).recipePr, undefined);
+    assert.deepEqual([(await row(repo)).onboarding_state, (await detail(repo)).run], ["analyzing", undefined], "Retry starts a new onboarding without an old run");
+    assert.equal((await detail(repo)).recipePr, order === "after" ? oldPr : undefined, "Retry keeps the PR from an already recorded result");
     await checkProbe(repo, ["bugbot"]);
     await runner.onboardRepo(repo);
     await completeAgent(repo, { prUrl: newPr });
