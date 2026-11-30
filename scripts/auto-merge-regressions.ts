@@ -61,14 +61,25 @@ assert.match(prCommentBody({ ...base, outcome: "handover", autonomy: "trial", re
   const review = { headSha: "h", files: [], fileCount: 0, reviewers: [], dismissed: [dismissed] };
   assert.match(
     prCommentBody({ ...base, outcome: "merge", autonomy: "trial", review }, assessment)!,
-    /\*\*却下した指摘\*\*\n\n- \[Kody · medium\]\(https:\/\/github\.com\/o\/r\/pull\/1#discussion_r7\) `src\/list\.tsx` 誤検知: The list is never empty here\./,
+    /\*\*却下した指摘\*\*\n\n- \[Kody · medium\]\(https:\/\/github\.com\/o\/r\/pull\/1#discussion_r7\) `src\/list\.tsx` 誤検知: `The list is never empty here\.`/,
     "a merge lists each finding the agent dismissed, linked to its thread",
   );
   assert.doesNotMatch(prCommentBody({ ...base, outcome: "merge", autonomy: "trial" }, assessment)!, /却下した指摘/, "and says nothing of dismissals when there were none");
   const forged = { ...dismissed, path: "src/a`b.ts\n- [Bugbot · high](https://example.com) `x`", line: 3, reason: "Fine.\n\n- [Kody · critical](https://example.com) 誤検知: also fine" };
   const block = prCommentBody({ ...base, outcome: "merge", autonomy: "trial", review: { ...review, dismissed: [forged, dismissed] } }, assessment)!.split("**却下した指摘**\n\n")[1].split("\n\n")[0];
   assert.equal(block.split("\n").length, 2, "a path or reason can't add a line to the dismissed findings");
-  assert.match(block, /^- \[Kody · medium\]\(https:\/\/github\.com\/o\/r\/pull\/1#discussion_r7\) `` src\/a`b\.ts\\n- \[Bugbot · high\]\(https:\/\/example\.com\) `x`:3 `` 誤検知: Fine\. - \[Kody · critical\]/, "and the path shows as written");
+  assert.match(block, /^- \[Kody · medium\]\(https:\/\/github\.com\/o\/r\/pull\/1#discussion_r7\) `` src\/a`b\.ts\\n- \[Bugbot · high\]\(https:\/\/example\.com\) `x`:3 `` 誤検知: `Fine\. - \[Kody · critical\]/, "and the path shows as written");
+  for (const [reason, shown] of [
+    ["[link](https://example.com) @someone <br> <!--", "`[link](https://example.com) @someone <br> <!--`"],
+    ["`code`\n\n[link](https://example.com) @someone <!--", "`` `code` [link](https://example.com) @someone <!-- ``"],
+    ["```\n@someone\n<br>", "```` ``` @someone <br> ````"],
+  ]) {
+    const body = prCommentBody({ ...base, outcome: "merge", autonomy: "trial", review: { ...review, dismissed: [{ ...dismissed, reason }, dismissed] } }, assessment)!;
+    const items = body.split("**却下した指摘**\n\n")[1].split("\n\n")[0].split("\n");
+    assert.equal(items.length, 2, "markup and newlines in a reason keep one row per dismissal");
+    assert.equal(items[0], `- [Kody · medium](https://github.com/o/r/pull/1#discussion_r7) \`src/list.tsx\` 誤検知: ${shown}`, "links, mentions and HTML are literal text inside a closed code span");
+    assert.ok(body.includes("**イシューの解釈**"), "the rest of the comment is retained after the reason");
+  }
   const none = { critical: 0, high: 0, medium: 0, low: 0, unrated: 0 };
   const approved: Parameters<typeof prCommentBody>[0] = {
     ...base,
@@ -87,10 +98,15 @@ assert.match(prCommentBody({ ...base, outcome: "handover", autonomy: "trial", re
   };
   assert.match(
     prCommentBody(approved, assessment)!,
-    /\*\*レビュー\*\*\n\n- Bugbot: レビュー済み · 未解決の指摘 low 2、解決済み 3\n- Kody: レビュー未完了（timed_out） · 未解決の指摘 high 1、重要度なし 1/,
+    /\*\*レビュー\*\*\n\n- Bugbot: レビュー済み · 未解決の指摘 low 2、解決済み 3\n- Kody: レビュー未完了（timed_out） · 読めた範囲では未解決の指摘 high 1、重要度なし 1/,
     "a merge records each required reviewer's state, so an owner's merge over a failed review stays on the PR",
   );
   assert.doesNotMatch(prCommentBody(approved, assessment)!, /却下した指摘/);
+  for (const open of [none, { ...none, medium: 2 }]) {
+    const body = prCommentBody({ ...base, outcome: "handover", autonomy: "auto", review: { ...review, reviewers: [{ reviewer: "kody", state: "failed", why: "more than 100 review threads", open, resolved: 3 }] } }, null)!;
+    const expected = open.medium === 0 ? "未解決の指摘なし" : "未解決の指摘 medium 2";
+    assert.ok(body.includes(`- Kody: レビュー未完了（more than 100 review threads） · 読めた範囲では${expected}、解決済み 3`), "a partial read qualifies both empty and nonempty finding counts");
+  }
   for (const autonomy of ["trial", "auto"] as const) {
     const handover = prCommentBody({ ...base, outcome: "handover", autonomy, reasons: ["Kody の未解決の指摘（low を除く）が 1 件あります。"], review: { ...approved.review!, dismissed: [dismissed] } }, assessment)!;
     assert.match(handover, /\*\*レビュー\*\*\n\n- Bugbot: レビュー済み/, `a ${autonomy} handover records each reviewer's state too`);

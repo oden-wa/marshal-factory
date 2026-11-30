@@ -36,7 +36,7 @@ function reviewersBlock({ review }: MergeDecision) {
     const counts = SEVERITY_ORDER.filter((s) => open[s] > 0).map((s) => `${s === "unrated" ? "重要度なし" : s} ${open[s]}`);
     const findings = counts.length > 0 ? `未解決の指摘 ${counts.join("、")}` : "未解決の指摘なし";
     const closed = resolved > 0 ? `、解決済み ${resolved}` : "";
-    return `${REVIEWER_LABELS[reviewer]}: ${STATE_LABELS[state]}${why ? `（${why}）` : ""} · ${findings}${closed}`;
+    return `${REVIEWER_LABELS[reviewer]}: ${STATE_LABELS[state]}${why ? `（${why}）` : ""} · ${state === "failed" ? "読めた範囲では" : ""}${findings}${closed}`;
   });
   return `**レビュー**\n\n${bullets(items)}`;
 }
@@ -57,7 +57,7 @@ function dismissedBlock({ review }: MergeDecision) {
   if (!review?.dismissed.length) return "";
   const items = review.dismissed.map(({ reviewer, url, severity, kind, reason, path, line }) => {
     const where = line === null ? path : `${path}:${line}`;
-    return `[${REVIEWER_LABELS[reviewer]} · ${severity ?? "重要度なし"}](${url}) ${codeSpan(where)} ${KIND_LABELS[kind]}: ${oneLine(reason)}`;
+    return `[${REVIEWER_LABELS[reviewer]} · ${severity ?? "重要度なし"}](${url}) ${codeSpan(where)} ${KIND_LABELS[kind]}: ${codeSpan(oneLine(reason))}`;
   });
   return `**却下した指摘**\n\n${bullets(items)}`;
 }

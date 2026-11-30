@@ -339,6 +339,24 @@ assert.deepEqual(
   handsOver({ ...withKody, pr: medium, assessment: { ...dismissing(...bugbotOnly, dismiss("kody", KODY_0)), headSha: "a1b2c3d4e5" } }, /^エージェントの却下は a1b2c3d の時点のもの/, "one for a required reviewer still needs the current commit");
   handsOver({ ...withKody, pr: medium, assessment: dismissing(...bugbotOnly, dismiss("kody", findingUrl(999))) }, /^エージェントが却下した 2 件目の指摘が Kody の指摘に見つかりません。$/, "a refusal counts the agent's own list");
 }
+{
+  for (const headSha of ["a1b2c3d4e5", undefined]) {
+    for (const finding of [{ severity: "medium", open: false }, { severity: "low", open: true }] satisfies Partial<ReviewFinding>[]) {
+      const pr = bothPr([finding], [{ severity: finding.severity, resolved: !finding.open }]);
+      const ignored = { ...dismissing(dismiss("kody", KODY_0), dismiss("bugbot", BUGBOT_0)), headSha };
+      assert.deepEqual(decideMerge(input({ ...BOTH, pr, assessment: ignored })), { outcome: "merge", reasons: [] }, "closed and low findings need neither a current nor a recorded dismissal commit");
+      assert.deepEqual(reviewSummary(pr, BOTH.policy, ignored).dismissed, [], "findings that no longer block aren't recorded as dismissed");
+      const mixed = bothPr([finding, { severity: "medium" }]);
+      const withBlocker = { ...dismissing(dismiss("kody", KODY_0), dismiss("kody", findingUrl(101))), headSha };
+      handsOver({ ...BOTH, pr: mixed, assessment: withBlocker }, /エージェントの却下/, "one blocking finding still requires a current dismissal commit");
+      assert.deepEqual(reviewSummary(mixed, BOTH.policy, withBlocker).dismissed, [], "the stale blocking dismissal is not accepted");
+    }
+  }
+  const resolved = bothPr([{ open: false }]);
+  const missing = dismissing(dismiss("kody", KODY_0), dismiss("kody", findingUrl(999)));
+  handsOver({ ...BOTH, pr: resolved, assessment: missing }, /^エージェントが却下した 2 件目の指摘が Kody の指摘に見つかりません。$/, "skipping a resolved finding preserves the missing finding's original position");
+  handsOver({ ...BOTH, pr: resolved, assessment: { ...missing, headSha: "a1b2c3d4e5" } }, /^エージェントの却下は a1b2c3d の時点のもの/, "an unknown finding still needs the current commit");
+}
 assert.deepEqual(
   (({ outcome, review }) => ({ outcome, review }))(
     mergeDecisionSchema.parse({

@@ -136,8 +136,10 @@ assert.deepEqual(
   assert.deepEqual(line("pending"), { text: "Kody hasn't finished its review.", tone: "text-muted-foreground" }, "nothing open: waiting only");
   assert.deepEqual(line("pending", stale), { text: "Kody hasn't finished its review · 2 unresolved blocking findings.", tone: "text-destructive" }, "a pending reviewer still shows what blocks the merge");
   assert.deepEqual(line("skipped", { ...none, medium: 1 }), { text: "Kody skipped this commit · 1 unresolved blocking finding.", tone: "text-destructive" });
-  assert.deepEqual(line("failed", stale, "the run failed"), { text: "Kody didn't complete its review (the run failed) · 2 unresolved blocking findings.", tone: "text-destructive" });
-  assert.deepEqual(line("failed", { ...none, low: 2 }), { text: "Kody didn't complete its review.", tone: "text-warning" }, "low findings never block");
+  assert.deepEqual(line("failed", stale, "the run failed"), { text: "Kody didn't complete its review (the run failed) · 2 unresolved blocking findings in the threads read.", tone: "text-destructive" });
+  assert.deepEqual(line("failed", { ...none, low: 2 }), { text: "Kody didn't complete its review · no unresolved blocking findings in the threads read.", tone: "text-warning" }, "low findings never block");
+  assert.deepEqual(line("failed", none, "more than 100 review threads"), { text: "Kody didn't complete its review (more than 100 review threads) · no unresolved blocking findings in the threads read.", tone: "text-warning" }, "zero findings in a partial read doesn't claim the entire PR is clear");
+  assert.deepEqual(line("failed", { ...none, medium: 1 }, "more than 100 review threads"), { text: "Kody didn't complete its review (more than 100 review threads) · 1 unresolved blocking finding in the threads read.", tone: "text-destructive" }, "the blocker count is limited to threads read");
   assert.deepEqual(line("reviewed", stale), { text: "Kody: 1 high, 3 low, 1 unrated unresolved", tone: "text-destructive" });
 }
 

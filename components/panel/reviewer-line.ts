@@ -14,8 +14,10 @@ export function reviewerLine({ reviewer, state, why, open, resolved }: ReviewerL
       return { text: `${label} hasn't finished its review${blockers}.`, tone };
     case "skipped":
       return { text: `${label} skipped this commit${blockers}.`, tone };
-    case "failed":
-      return { text: `${label} didn't complete its review${why ? ` (${why})` : ""}${blockers}.`, tone: blocking > 0 ? "text-destructive" : "text-warning" };
+    case "failed": {
+      const findings = blocking > 0 ? `${blockers} in the threads read` : " · no unresolved blocking findings in the threads read";
+      return { text: `${label} didn't complete its review${why ? ` (${why})` : ""}${findings}.`, tone: blocking > 0 ? "text-destructive" : "text-warning" };
+    }
     case "reviewed": {
       const counts = [
         open.critical && `${open.critical} critical`,

@@ -189,7 +189,12 @@ export type AcceptedDismissal = Omit<Dismissal, "finding"> & { finding: ReviewFi
  * them all. Dismissals made at another commit, or at one the reporter never recorded, void them all too.
  */
 export function dismissalsOf(policy: RepoPolicy, assessment: MergeAssessment | null, pr: Pick<PrFacts, "headSha" | "reviews">): { accepted: AcceptedDismissal[]; refused: string[] } {
-  const dismissals = assessment?.recommendation === "merge" ? [...(assessment.dismissals ?? []).entries()].filter(([, d]) => policy.requiredReviewers.includes(d.reviewer)) : [];
+  const dismissals = assessment?.recommendation === "merge"
+    ? [...(assessment.dismissals ?? []).entries()]
+        .filter(([, d]) => policy.requiredReviewers.includes(d.reviewer))
+        .map(([i, dismissal]) => ({ i, dismissal, finding: pr.reviews[dismissal.reviewer]?.findings.find((f) => f.url === dismissal.finding) }))
+        .filter(({ dismissal, finding }) => !finding || blocks(dismissal.reviewer, finding))
+    : [];
   if (!assessment || dismissals.length === 0) return { accepted: [], refused: [] };
   if (assessment.headSha !== pr.headSha) {
     const why = assessment.headSha
@@ -197,17 +202,15 @@ export function dismissalsOf(policy: RepoPolicy, assessment: MergeAssessment | n
       : `エージェントの却下がどのコミットに対するものか記録がありません（プルリクエストの最新は ${shortSha(pr.headSha)}）。`;
     return { accepted: [], refused: [why] };
   }
-  const { reviews } = pr;
   const accepted: AcceptedDismissal[] = [];
   const refused: string[] = [];
-  for (const [i, dismissal] of dismissals) {
+  for (const { i, dismissal, finding } of dismissals) {
     const label = REVIEWER_LABELS[dismissal.reviewer];
-    const finding = reviews[dismissal.reviewer]?.findings.find((f) => f.url === dismissal.finding);
     if (!finding) {
       refused.push(`エージェントが却下した ${i + 1} 件目の指摘が ${label} の指摘に見つかりません。`);
       continue;
     }
-    if (!blocks(dismissal.reviewer, finding) || accepted.some((a) => a.finding.id === finding.id)) continue;
+    if (accepted.some((a) => a.finding.id === finding.id)) continue;
     if (undismissable(dismissal.reviewer, finding)) {
       const category = finding.category ?? (dismissal.reviewer === "kody" ? "分類なし" : null);
       const what = [category, finding.severity ?? "重要度なし"].filter(Boolean).join("、");
