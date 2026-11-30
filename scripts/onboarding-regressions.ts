@@ -182,7 +182,7 @@ Object.assign(sandboxRuntime, {
 const committed: Record<string, string | null> = {};
 runner.onboardingRuntime.committedRecipe = async (repo) => committed[repo] ?? null;
 const reviewerRuns = new Map<string, Reviewer[]>();
-runner.onboardingRuntime.reviewersRan = async (prUrl) => reviewerRuns.get(prUrl) ?? [];
+runner.onboardingRuntime.reviewersRan = async (prUrl) => ({ ran: reviewerRuns.get(prUrl) ?? [], complete: true });
 let threadState: "running" | "stopped" = "running";
 threads.read = async () => ({ state: threadState, status: null, lastMessage: "I wrote the recipe." });
 fake.answer = (sandbox, argv) => {
@@ -831,7 +831,7 @@ try {
       if (checking !== pr) return readReviewers(checking);
       await actions.writeRepoRequest(db, "onboard_repo", repo, new Date());
       requested = await row(repo);
-      return [];
+      return { ran: [], complete: true };
     };
     try {
       await runner.advanceOnboarding({ only: [repo] });

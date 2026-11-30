@@ -26,7 +26,7 @@ try {
     api: `http://localhost:${stub.port}`,
     tokens: { get: async () => "stub-token", evict: () => undefined },
   });
-  const detect = () => client.reviewersRan("https://github.com/o/r/pull/7");
+  const detect = async () => (await client.reviewersRan("https://github.com/o/r/pull/7")).ran;
   assert.deepEqual(await detect(), [], "a head with no check runs has no detected reviewer");
   runs = [{ ...kody, app: { slug: "other-app" } }, { ...kody, name: "Kody Report" }, { ...kody, app: null }];
   assert.deepEqual(await detect(), [], "Kody must have both the exact check name and the right app identity");

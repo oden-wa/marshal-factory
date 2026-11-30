@@ -516,12 +516,13 @@ export function pullsClient({ api, tokens }: { api: string; tokens: TokenSource 
       return checkStateOf(report.runs, report.status, report.complete, { pushedAt: pushed, now, graceMs, required }, kodyHistory);
     },
 
-    async reviewersRan(url: string): Promise<Reviewer[]> {
+    async reviewersRan(url: string) {
       const { repo, number } = parsePullUrl(url);
       const { json } = await request(repo, "GET", `/repos/${repo}/pulls/${number}`);
       const head = pullSchema.parse(json).head.sha;
-      const { runs } = await commitReport(repo, head);
-      return REVIEWERS.filter((reviewer) => runs.some(RUNS[reviewer].is));
+      const { runs, complete } = await commitReport(repo, head);
+      const ran = REVIEWERS.filter((reviewer) => runs.some(RUNS[reviewer].is));
+      return { ran, complete };
     },
 
     /**

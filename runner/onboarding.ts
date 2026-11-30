@@ -1,5 +1,6 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { and, asc, eq, inArray, sql } from "drizzle-orm";
 import { z } from "zod";
 import { db } from "../db/client";
@@ -89,6 +90,11 @@ const resultSchema = z.union([
 
 type Change = { state?: OnboardingState | null; detail: OnboardingDetail };
 type OnboardingRequest = Pick<RepoSettingsRow, "repo" | "onboarding_started_at">;
+type MainRecipeRead = {
+  request: OnboardingRequest;
+  observedFailure: OnboardingDetail["failure"];
+  replacement: Recipe | undefined;
+};
 type StartedRun = OnboardingRun & { sandboxId: string };
 const hasSandbox = (run: OnboardingRun): run is StartedRun => run.sandboxId !== undefined;
 const sameOnboarding = (row: RepoSettingsRow, request: OnboardingRequest) =>
@@ -505,13 +511,13 @@ export function requestRebuild(repo: string, reason: string) {
   return scheduleRebuild(repo, reason);
 }
 
-async function scheduleRebuild(repo: string, reason: string, main?: { request: OnboardingRequest; replacement: Recipe | undefined }) {
+async function scheduleRebuild(repo: string, reason: string, main?: MainRecipeRead) {
   const updated = await update(repo, (row, current) => {
+    const agentRunning = current.run?.kind === "agent";
+    if (main && (agentRunning || !isDeepStrictEqual(current.failure, main.observedFailure))) return null;
     const detail: OnboardingDetail = main?.replacement ? { ...current, recipe: main.replacement, recipeSource: "committed" } : current;
     if (!detail.recipe) return null;
     const { state, missingSecrets } = afterRecipe(detail.recipe, detail);
-    const agentRunning = detail.run?.kind === "agent";
-    const acceptsMain = main !== undefined && !agentRunning && sameOnboarding(row, main.request);
     // A build in flight finishes first; the wanted rebuild then starts from the row's recipe.
     return {
       state: agentRunning ? row.onboarding_state : state,
@@ -519,11 +525,11 @@ async function scheduleRebuild(repo: string, reason: string, main?: { request: O
         ...detail,
         missingSecrets,
         rebuild: { reason, at: onboardingRuntime.now().toISOString() },
-        ...(acceptsMain && { reviewerProbePolicy: reviewerPolicyAfterRecipe(detail) }),
+        ...(main && { reviewerProbePolicy: reviewerPolicyAfterRecipe(detail) }),
       },
     };
-  });
-  if (!updated) return { repo, skipped: "no recipe" };
+  }, main?.request);
+  if (!updated) return { repo, skipped: main ? "the main recipe no longer applies" : "no recipe" };
   return { repo, state: updated.onboarding_state, builds: await startBuilds() };
 }
 
@@ -546,10 +552,11 @@ export async function repoPushed(push: RepoPushDetail) {
       const changed = !detail.recipe || recipeHash(parsed.recipe) !== recipeHash(detail.recipe) || detail.recipeSource !== "committed";
       return scheduleRebuild(row.repo, changed ? "the recipe changed on main" : reason, {
         request: row,
+        observedFailure: detail.failure,
         replacement: changed ? parsed.recipe : undefined,
       });
     }
-    if (parsed) return fail(row.repo, `main's ${RECIPE_PATH} is not a valid recipe: ${parsed.error}`);
+    if (parsed) return fail(row.repo, `main's ${RECIPE_PATH} is not a valid recipe: ${parsed.error}`, undefined, row);
   }
   if (!detail.recipe) return { repo: row.repo, skipped: "no recipe yet" };
   return requestRebuild(row.repo, reason);
@@ -607,9 +614,9 @@ async function probeReviewers(rows: readonly RepoSettingsRow[]) {
     const probe = parseDetail(row.onboarding_detail).reviewerProbe;
     if (!probe) continue;
     try {
-      const ran = await onboardingRuntime.reviewersRan(probe.pr);
-      const expired = onboardingRuntime.now().getTime() - Date.parse(probe.since) >= graceMs;
-      const settled = (reviewer: Reviewer) => expired || ran.includes(reviewer);
+      const { ran, complete } = await onboardingRuntime.reviewersRan(probe.pr);
+      const absentIsFinal = complete && onboardingRuntime.now().getTime() - Date.parse(probe.since) >= graceMs;
+      const settled = (reviewer: Reviewer) => absentIsFinal || ran.includes(reviewer);
       if (!probe.pending.some(settled)) continue;
       const set = await db.transaction(async (tx) => {
         const [current] = await tx.select().from(repoSettings).where(eq(repoSettings.repo, row.repo)).for("update");
@@ -623,7 +630,7 @@ async function probeReviewers(rows: readonly RepoSettingsRow[]) {
         for (const reviewer of active.pending) {
           if (ran.includes(reviewer)) {
             if (!required.includes(reviewer)) required.push(reviewer);
-          } else if (reviewer === "bugbot" && expired) {
+          } else if (reviewer === "bugbot" && absentIsFinal) {
             required = required.filter((name) => name !== reviewer);
           }
         }
