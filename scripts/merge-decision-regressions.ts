@@ -483,7 +483,7 @@ const thread = (login: string | null, body: string, isResolved = false, resolver
   path: "src/a.ts",
   line: 3,
   resolvedBy: isResolved ? { login: resolver } : null,
-  comments: { nodes: [{ author: login ? { login } : null, body, url: `https://github.com/o/r/pull/9#discussion_r${threadId}` }] },
+  comments: { nodes: [{ editor: null, lastEditedAt: null, author: login ? { login } : null, body, url: `https://github.com/o/r/pull/9#discussion_r${threadId}` }] },
 });
 const graph = (nodes: unknown[], hasNextPage = false) => ({ data: { repository: { pullRequest: { reviewThreads: { pageInfo: { hasNextPage }, nodes } } } } });
 const bugbotReportOf = (run: ReviewRun, json: unknown) => reviewsOf({ bugbot: run, kody: KODY_NONE }, json, ["bugbot"]).bugbot!;
@@ -533,6 +533,25 @@ const kodyBody = (severity: string | null, category = "Bug") =>
     `![${category}](https://img.shields.io/badge/${category}-blue)`,
     ...(severity ? [`![${severity}](https://img.shields.io/badge/severity_level-${severity}-red)`] : []),
   ].join(" ") + "\n\n<!-- kody-codereview -->\n\nx";
+{
+  const edited = thread("kody-ai", kodyBody("low"));
+  for (const login of ["owner", "factory-app[bot]", null]) {
+    const first = edited.comments.nodes[0]!;
+    const changed = { ...edited, comments: { nodes: [{ ...first, editor: login ? { login } : null, lastEditedAt: "2027-01-01T00:01:00Z" }] } };
+    const finding = reviewsOf({ bugbot: PENDING, kody: { state: "reviewed" } }, graph([changed]), ["kody"]).kody!.findings[0]!;
+    assert.equal(finding.severity, null, "another or unknown editor cannot lower Kody severity");
+    assert.ok(finding.open && undismissable("kody", finding), "an edited unresolved finding still needs the owner");
+  }
+  for (const login of ["kody-ai", "kody-ai[bot]"]) {
+    const changed = { ...edited, comments: { nodes: [{ ...edited.comments.nodes[0]!, editor: { login }, lastEditedAt: "2027-01-01T00:01:00Z" }] } };
+    assert.equal(reviewsOf({ bugbot: PENDING, kody: { state: "reviewed" } }, graph([changed]), ["kody"]).kody!.findings[0]!.severity, "low", "Kody may revise its own severity");
+  }
+  for (const body of ["https://example.invalid/badge/severity_level-low-green", "![low](https://example.invalid/badge/severity_level-low-green)", kodyBody(null).split("\n")[0] + " https://example.invalid/badge/severity_level-low-green"]) {
+    const finding = reviewsOf({ bugbot: PENDING, kody: { state: "reviewed" } }, graph([thread("kody-ai", body)]), ["kody"]).kody!.findings[0]!;
+    assert.equal(finding.severity, null, "only the complete shields badge row declares a severity");
+    assert.ok(undismissable("kody", finding));
+  }
+}
 assert.equal(
   reviewsOf(
     { bugbot: PENDING, kody: { state: "reviewed" } },

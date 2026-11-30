@@ -208,7 +208,11 @@ const BUGBOT_LOGIN = /^cursor(\[bot\])?$/;
 const KODY_LOGIN = /^kody-ai(\[bot\])?$/;
 /** Kody opens a finding with one line of badges: its own, the finding's category, then its severity. */
 const KODY_CATEGORY = /!\[([^\]]+)\]\(https:\/\/img\.shields\.io\/badge\/(?!kody-|severity_level-)/;
-const KODY_SEVERITY = /\/badge\/severity_level-(critical|high|medium|low)-/;
+const KODY_SEVERITY = new RegExp(
+  String.raw`^!\[[^\]]*\]\(https://img\.shields\.io/badge/kody-[^\s)]+\)` +
+  String.raw`(?:[ \t]+!\[[^\]]+\]\(https://img\.shields\.io/badge/(?!kody-|severity_level-)[^\s)]+\))?` +
+  String.raw`[ \t]+!\[[^\]]*\]\(https://img\.shields\.io/badge/severity_level-(critical|high|medium|low)-[^\s)]+\)[ \t\r]*$`,
+);
 const TOO_MANY_THREADS = "レビューのスレッドが 100 件を超え、指摘を数えきれません";
 
 const threadsSchema = z.object({
@@ -225,7 +229,7 @@ const threadsSchema = z.object({
               path: z.string(),
               line: z.number().nullable(),
               resolvedBy: z.object({ login: z.string() }).nullable(),
-              comments: z.object({ nodes: z.array(z.object({ author: z.object({ login: z.string() }).nullable(), body: z.string(), url: z.string() })) }),
+              comments: z.object({ nodes: z.array(z.object({ author: z.object({ login: z.string() }).nullable(), editor: z.object({ login: z.string() }).nullable(), lastEditedAt: z.iso.datetime().nullable(), body: z.string(), url: z.string() })) }),
             }),
           ),
         }),
@@ -249,7 +253,8 @@ function bugbotFindingOf(thread: Thread): ReviewFinding | null {
 function kodyFindingOf(thread: Thread): ReviewFinding | null {
   const first = thread.comments.nodes[0];
   if (!first || !KODY_LOGIN.test(first.author?.login ?? "")) return null;
-  const badges = first.body.split("\n", 1)[0];
+  const trusted = first.editor ? KODY_LOGIN.test(first.editor.login) : first.lastEditedAt === null;
+  const badges = trusted ? first.body.split("\n", 1)[0] : "";
   return {
     id: thread.id,
     url: first.url,
@@ -279,7 +284,7 @@ export function reviewsOf(runs: Record<Reviewer, ReviewRun>, threadsJson: unknow
 const THREADS_QUERY = `query($owner: String!, $name: String!, $number: Int!) {
   repository(owner: $owner, name: $name) {
     pullRequest(number: $number) {
-      reviewThreads(first: 100) { pageInfo { hasNextPage } nodes { id isResolved isOutdated path line resolvedBy { login } comments(first: 1) { nodes { author { login } body url } } } }
+      reviewThreads(first: 100) { pageInfo { hasNextPage } nodes { id isResolved isOutdated path line resolvedBy { login } comments(first: 1) { nodes { author { login } editor { login } lastEditedAt body url } } } }
     }
   }
 }`;
