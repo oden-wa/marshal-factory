@@ -1300,6 +1300,69 @@ try {
     ],
   }, "a push survives either agent outcome and a lookup crossing the deadline settles only the reviewers it saw");
 
+  const RESTORED_MAIN = `${NS}/push-restores-main-during-recheck`;
+  await insert(RESTORED_MAIN, "needs_input", { recipe: oldRecipe, recipeSource: "committed", recheckMain: true });
+  committed[RESTORED_MAIN] = JSON.stringify(newRecipe);
+  const capturedRecheck = Promise.withResolvers<void>();
+  const releaseRecheckRead = Promise.withResolvers<void>();
+  runner.onboardingRuntime.committedRecipe = async (repo) => {
+    assert.equal(repo, RESTORED_MAIN);
+    runner.onboardingRuntime.committedRecipe = readCommitted;
+    const text = await readCommitted(repo);
+    capturedRecheck.resolve();
+    await releaseRecheckRead.promise;
+    return text;
+  };
+  const rechecking = runner.advanceOnboarding({ only: [RESTORED_MAIN] });
+  let afterRestoringPush: RepoRow["onboarding_detail"];
+  try {
+    await Promise.race([capturedRecheck.promise, rechecking.then(() => assert.fail("the recheck did not read main"))]);
+    committed[RESTORED_MAIN] = JSON.stringify(oldRecipe);
+    await runner.repoPushed({ repo: RESTORED_MAIN, files: [recipes.RECIPE_PATH] });
+    afterRestoringPush = (await row(RESTORED_MAIN)).onboarding_detail;
+  } finally {
+    runner.onboardingRuntime.committedRecipe = readCommitted;
+    releaseRecheckRead.resolve();
+    await rechecking;
+  }
+  const afterDelayedRecheck = (await row(RESTORED_MAIN)).onboarding_detail;
+
+  const recoveryOutcomes = [];
+  for (const path of ["push", "recheck"]) {
+    const repo = `${NS}/main-${path}-clears-failure`;
+    await insert(repo, "failed", {
+      recipe: oldRecipe,
+      recipeSource: "committed",
+      failure: { reason: "The onboarding agent could not write a recipe: no recipe", at: sameStart.toISOString() },
+      ...(path === "recheck" && { recheckMain: true }),
+    });
+    committed[repo] = JSON.stringify(path === "push" ? oldRecipe : newRecipe);
+    if (path === "push") await runner.repoPushed({ repo, files: [recipes.RECIPE_PATH] });
+    else await runner.advanceOnboarding({ only: [repo] });
+    const recovered = await row(repo);
+    recoveryOutcomes.push({
+      path, state: recovered.onboarding_state, recipe: recovered.onboarding_detail?.recipe,
+      missingSecrets: recovered.onboarding_detail?.missingSecrets, run: recovered.onboarding_detail?.run,
+      failure: recovered.onboarding_detail?.failure,
+    });
+  }
+
+  assert.deepEqual({
+    restoredMain: [afterRestoringPush, afterDelayedRecheck].map((stored) => ({
+      recipe: stored?.recipe, source: stored?.recipeSource, recheckMain: stored?.recheckMain,
+    })),
+    recoveryOutcomes,
+  }, {
+    restoredMain: [
+      { recipe: oldRecipe, source: "committed", recheckMain: undefined },
+      { recipe: oldRecipe, source: "committed", recheckMain: undefined },
+    ],
+    recoveryOutcomes: [
+      { path: "push", state: "needs_input", recipe: oldRecipe, missingSecrets: ["API_KEY"], run: undefined, failure: undefined },
+      { path: "recheck", state: "needs_input", recipe: newRecipe, missingSecrets: ["API_KEY"], run: undefined, failure: undefined },
+    ],
+  }, "an accepted push invalidates a delayed recheck and valid main clears the failure while waiting for secrets");
+
   // A run that never gets recorded hands its lease back: here the sandbox cannot be created.
   const FLAKY = `${NS}/flaky`;
   await insert(FLAKY, "analyzing");
