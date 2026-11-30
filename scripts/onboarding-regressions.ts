@@ -1363,6 +1363,161 @@ try {
     ],
   }, "an accepted push invalidates a delayed recheck and valid main clears the failure while waiting for secrets");
 
+  const mainWhileRechecking = [];
+  for (const outcome of ["deleted-with-recipe", "deleted-without-recipe", "invalid"] as const) {
+    const repo = `${NS}/recheck-${outcome}`;
+    const cached = outcome === "deleted-without-recipe" ? undefined : oldRecipe;
+    await insert(repo, cached ? "needs_input" : "failed", { ...(cached && { recipe: cached, recipeSource: "agent" }), recheckMain: true });
+    committed[repo] = JSON.stringify(newRecipe);
+    const captured = Promise.withResolvers<void>();
+    const resume = Promise.withResolvers<void>();
+    runner.onboardingRuntime.committedRecipe = async (reading) => {
+      assert.equal(reading, repo);
+      runner.onboardingRuntime.committedRecipe = readCommitted;
+      const text = await readCommitted(reading);
+      captured.resolve();
+      await resume.promise;
+      return text;
+    };
+    const recheck = runner.advanceOnboarding({ only: [repo] });
+    let afterPush: RepoRow;
+    let skipped: string | undefined;
+    try {
+      await Promise.race([captured.promise, recheck.then(() => assert.fail("the recheck did not read main"))]);
+      committed[repo] = outcome === "invalid" ? "{" : null;
+      const result = await runner.repoPushed({ repo, files: [recipes.RECIPE_PATH] });
+      skipped = "skipped" in result ? result.skipped : undefined;
+      afterPush = await row(repo);
+    } finally {
+      runner.onboardingRuntime.committedRecipe = readCommitted;
+      resume.resolve();
+      await recheck;
+    }
+    mainWhileRechecking.push({
+      outcome, skipped, afterPush: afterPush.onboarding_detail?.recheckMain,
+      unchanged: isDeepStrictEqual(await row(repo), afterPush),
+      state: afterPush.onboarding_state, recipe: afterPush.onboarding_detail?.recipe,
+      source: afterPush.onboarding_detail?.recipeSource, rebuild: afterPush.onboarding_detail?.rebuild?.reason,
+      failure: afterPush.onboarding_detail?.failure?.reason,
+    });
+  }
+
+  const completionRaces = [];
+  for (const [order, outcome] of [["before", "recipe"], ["after", "recipe"], ["after", "failure"], ["after", "no-result"]] as const) {
+    const repo = `${NS}/agent-completion-${order}-${outcome}`;
+    const push = { repo, files: [recipes.RECIPE_PATH] };
+    await insert(repo, "needs_input", { recipe: oldRecipe, recipeSource: "committed" });
+    await actions.writeRepoRequest(db, "onboard_repo", repo, sameStart);
+    await writeRepository(db, { ...manual, repo, requiredReviewers: [] }, OWNER, sameStart);
+    assert.deepEqual(await runner.onboardRepo(repo), { repo, agent: "thread-onb" });
+    const run = (await detail(repo)).run;
+    const box = sandboxOf(run?.sandboxId);
+    const prUrl = `https://github.com/${repo}/pull/7`;
+    const checks = [{ name: "test", command: "bun test", ok: true }];
+    if (outcome === "recipe") box.files.set(runner.ONBOARDING_RESULT, JSON.stringify({ recipe: agentRecipe, prUrl, checks }));
+    if (outcome === "failure") box.files.set(runner.ONBOARDING_RESULT, JSON.stringify({ failed: "no recipe" }));
+    committed[repo] = JSON.stringify(oldRecipe);
+    await runner.repoPushed(push);
+
+    let earlyRelease: boolean | undefined;
+    threadState = "stopped";
+    try {
+      await pauseAtTransaction(order, () => runner.advanceOnboarding({ only: [repo] }), async () => {
+        assert.equal(box.terminated, true);
+        const atPush = await row(repo);
+        earlyRelease = atPush.onboarding_state === "analyzing" && atPush.onboarding_detail?.run === undefined;
+        if (order === "before") {
+          assert.deepEqual([atPush.onboarding_detail?.run, await leases()], [run, [[slotA, "onboarding", repo]]]);
+        }
+        committed[repo] = JSON.stringify(newRecipe);
+        await runner.repoPushed(push);
+      });
+    } finally {
+      threadState = "running";
+    }
+    await runner.advanceOnboarding({ only: [repo] });
+    const final = await row(repo);
+    completionRaces.push({
+      order, outcome, earlyRelease, state: final.onboarding_state, recipe: final.onboarding_detail?.recipe,
+      source: final.onboarding_detail?.recipeSource, run: final.onboarding_detail?.run, leases: await leases(),
+      pending: final.onboarding_detail?.recheckMain, failure: final.onboarding_detail?.failure?.reason,
+      prUrl: final.onboarding_detail?.recipePr, checks: final.onboarding_detail?.checks,
+      policy: final.onboarding_detail?.reviewerProbePolicy, reviewers: final.required_reviewers,
+    });
+  }
+
+  const RETRY_FINISHING = `${NS}/retry-during-agent-completion`;
+  await insert(RETRY_FINISHING, "analyzing");
+  await actions.writeRepoRequest(db, "onboard_repo", RETRY_FINISHING, sameStart);
+  assert.deepEqual(await runner.onboardRepo(RETRY_FINISHING), { repo: RETRY_FINISHING, agent: "thread-onb" });
+  await runner.repoPushed({ repo: RETRY_FINISHING, files: [recipes.RECIPE_PATH] });
+  let retriedRun: OnboardingDetail["run"];
+  await pauseAtTransaction("before", () => completeAgent(RETRY_FINISHING, { prUrl: `https://github.com/${RETRY_FINISHING}/pull/7` }), async () => {
+    await actions.writeRepoRequest(db, "onboard_repo", RETRY_FINISHING, nextStart);
+    assert.deepEqual(await runner.onboardRepo(RETRY_FINISHING), { repo: RETRY_FINISHING, agent: "thread-onb" });
+    retriedRun = (await detail(RETRY_FINISHING)).run;
+  });
+  const retried = await row(RETRY_FINISHING);
+  assert.deepEqual([
+    retried.onboarding_started_at, retried.onboarding_state, retried.onboarding_detail?.run, retried.onboarding_detail?.recipe,
+    retried.onboarding_detail?.recipePr, retried.onboarding_detail?.recheckMain, await leases(),
+  ], [nextStart, "analyzing", retriedRun, undefined, undefined, undefined, [[slotA, "onboarding", RETRY_FINISHING]]], "a delayed completion leaves a newer run and lease intact");
+  await completeAgent(RETRY_FINISHING, { failed: "no recipe" });
+
+  const RECHECK_BUILDS = `${NS}/stale-invalid-after-recheck-build`;
+  await insert(RECHECK_BUILDS, "failed", {
+    recipe: oldRecipe, recipeSource: "committed", recheckMain: true,
+    failure: { reason: "no recipe", at: sameStart.toISOString() },
+  });
+  committed[RECHECK_BUILDS] = "{";
+  const racedPush = { repo: RECHECK_BUILDS, files: [recipes.RECIPE_PATH] };
+  let newBuild: OnboardingDetail["run"];
+  const invalidWrite = await pauseAtTransaction("before", () => runner.repoPushed(racedPush), async () => {
+    committed[RECHECK_BUILDS] = JSON.stringify(valid);
+    await runner.advanceOnboarding({ only: [RECHECK_BUILDS] });
+    newBuild = (await detail(RECHECK_BUILDS)).run;
+    assert.equal(newBuild?.kind, "build", "the recheck started a build with the corrected recipe");
+  }).then(() => undefined, (error: unknown) => error);
+  const afterInvalidWrite = await row(RECHECK_BUILDS);
+  let retryReadsMain = 0;
+  runner.onboardingRuntime.committedRecipe = async (repo) => {
+    if (repo === RECHECK_BUILDS) retryReadsMain++;
+    return readCommitted(repo);
+  };
+  try {
+    await runner.repoPushed(racedPush);
+  } finally {
+    runner.onboardingRuntime.committedRecipe = readCommitted;
+  }
+  const afterRetry = await row(RECHECK_BUILDS);
+  await db.update(repoSettings).set({ enabled: false }).where(eq(repoSettings.repo, RECHECK_BUILDS));
+  await finishBuild(RECHECK_BUILDS, 0);
+  await runner.advanceOnboarding({ only: [RECHECK_BUILDS] });
+
+  assert.deepEqual({
+    mainWhileRechecking, completionRaces,
+    staleInvalid: {
+      retries: invalidWrite instanceof Error && /changed while reading main/.test(invalidWrite.message),
+      mainReads: retryReadsMain,
+      rows: [afterInvalidWrite, afterRetry].map((r) => [r.onboarding_state, r.onboarding_detail?.recipe, r.onboarding_detail?.run, r.onboarding_detail?.failure]),
+      image: (await detail(RECHECK_BUILDS)).image?.recipeHash,
+    },
+  }, {
+    mainWhileRechecking: [
+      { outcome: "deleted-with-recipe", skipped: undefined, afterPush: undefined, unchanged: true, state: "needs_input", recipe: oldRecipe, source: "agent", rebuild: "the recipe changed on main", failure: undefined },
+      { outcome: "deleted-without-recipe", skipped: "no recipe yet", afterPush: undefined, unchanged: true, state: "failed", recipe: undefined, source: undefined, rebuild: undefined, failure: undefined },
+      { outcome: "invalid", skipped: undefined, afterPush: undefined, unchanged: true, state: "failed", recipe: oldRecipe, source: "agent", rebuild: undefined, failure: `main's ${recipes.RECIPE_PATH} is not a valid recipe: ${recipes.RECIPE_PATH} is not valid JSON.` },
+    ],
+    completionRaces: [["before", "recipe"], ["after", "recipe"], ["after", "failure"], ["after", "no-result"]].map(([order, outcome]) => ({
+      order, outcome, earlyRelease: false, state: "needs_input", recipe: newRecipe, source: "committed", run: undefined,
+      leases: [], pending: undefined, failure: undefined,
+      prUrl: outcome === "recipe" ? `https://github.com/${NS}/agent-completion-${order}-${outcome}/pull/7` : undefined,
+      checks: outcome === "recipe" ? [{ name: "test", command: "bun test", ok: true }] : undefined,
+      policy: { phase: "completed", manual: true }, reviewers: [],
+    })),
+    staleInvalid: { retries: true, mainReads: 1, rows: [["building", valid, newBuild, undefined], ["building", valid, newBuild, undefined]], image: recipeHash(valid) },
+  }, "main results and agent completion leave the newest recipe and its build in place");
+
   // A run that never gets recorded hands its lease back: here the sandbox cannot be created.
   const FLAKY = `${NS}/flaky`;
   await insert(FLAKY, "analyzing");
