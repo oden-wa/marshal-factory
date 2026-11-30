@@ -27,6 +27,7 @@ const { writeRepoAutonomy } = await import("../lib/settings");
 const { allows, approveDetailSchema, changesMessage, feedbackDetailSchema, followUpHint, followUpIssue, inboxItems, inboxKind, isDismissed } = await import("../lib/inbox");
 const { OWNER_LANGUAGE } = await import("../lib/owner-language");
 const { approvalBlockers, reviewSummary } = await import("../lib/merge-decision");
+const { reviewerLine } = await import("../components/panel/reviewer-line");
 const { githubIntent } = await import("../lib/webhooks");
 const inbox = await import("../lib/inbox-actions");
 const { approveMerge } = await import("../runner/merge-decision");
@@ -128,6 +129,17 @@ assert.deepEqual(
   },
   "the summary keeps counts, not patches",
 );
+{
+  const none = { critical: 0, high: 0, medium: 0, low: 0, unrated: 0 };
+  const line = (state: "pending" | "skipped" | "failed" | "reviewed", open = none, why?: string) => reviewerLine({ reviewer: "kody", state, why, open, resolved: 0 });
+  const stale = { ...none, high: 1, unrated: 1, low: 3 };
+  assert.deepEqual(line("pending"), { text: "Kody hasn't finished its review.", tone: "text-muted-foreground" }, "nothing open: waiting only");
+  assert.deepEqual(line("pending", stale), { text: "Kody hasn't finished its review · 2 unresolved blocking findings.", tone: "text-destructive" }, "a pending reviewer still shows what blocks the merge");
+  assert.deepEqual(line("skipped", { ...none, medium: 1 }), { text: "Kody skipped this commit · 1 unresolved blocking finding.", tone: "text-destructive" });
+  assert.deepEqual(line("failed", stale, "the run failed"), { text: "Kody didn't complete its review (the run failed) · 2 unresolved blocking findings.", tone: "text-destructive" });
+  assert.deepEqual(line("failed", { ...none, low: 2 }), { text: "Kody didn't complete its review.", tone: "text-warning" }, "low findings never block");
+  assert.deepEqual(line("reviewed", stale), { text: "Kody: 1 high, 3 low, 1 unrated unresolved", tone: "text-destructive" });
+}
 
 // GitHub reviews: a person's request for changes or comments is forwarded, keyed by the review.
 const review = (over: Record<string, unknown> = {}, user: { login: string; type: string } | null = { login: "jan", type: "User" }) => ({

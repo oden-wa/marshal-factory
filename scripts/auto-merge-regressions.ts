@@ -65,6 +65,28 @@ assert.match(prCommentBody({ ...base, outcome: "handover", autonomy: "trial", re
     "a merge lists each finding the agent dismissed, linked to its thread",
   );
   assert.doesNotMatch(prCommentBody({ ...base, outcome: "merge", autonomy: "trial" }, assessment)!, /却下した指摘/, "and says nothing of dismissals when there were none");
+  const none = { critical: 0, high: 0, medium: 0, low: 0, unrated: 0 };
+  const approved: Parameters<typeof prCommentBody>[0] = {
+    ...base,
+    outcome: "merge",
+    autonomy: "auto",
+    approvedBy: "owner@example.com",
+    merged: { sha: "m", method: "squash", at: base.evaluatedAt, base: "main", title: "t", commits: 1 },
+    review: {
+      ...review,
+      reviewers: [
+        { reviewer: "bugbot", state: "reviewed", open: { ...none, low: 2 }, resolved: 3 },
+        { reviewer: "kody", state: "failed", why: "timed_out", open: { ...none, high: 1, unrated: 1 }, resolved: 0 },
+      ],
+      dismissed: [],
+    },
+  };
+  assert.match(
+    prCommentBody(approved, assessment)!,
+    /\*\*レビュー\*\*\n\n- Bugbot: レビュー済み · 未解決の指摘 low 2、解決済み 3\n- Kody: レビュー未完了（timed_out） · 未解決の指摘 high 1、重要度なし 1/,
+    "a merge records each required reviewer's state, so an owner's merge over a failed review stays on the PR",
+  );
+  assert.doesNotMatch(prCommentBody(approved, assessment)!, /却下した指摘/);
 }
 
 // --- fake GitHub

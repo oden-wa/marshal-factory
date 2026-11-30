@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import type { MergeAssessment } from "./assessment";
 import { shortSha } from "./evidence";
-import type { MergeDecision } from "./merge-decision";
+import type { MergeDecision, ReviewSummary } from "./merge-decision";
 import { REVIEWER_LABELS } from "./reviewers";
 
 // The comments a merge decision leaves on its PR and in its source. Each body follows from the
@@ -25,6 +25,20 @@ function assessmentBlock(assessment: MergeAssessment | null) {
     `**確信度**\n\n${confidenceLine(assessment)}`,
     assessment.notes ? `**補足**\n\n${assessment.notes}` : "",
   ];
+}
+
+const STATE_LABELS = { reviewed: "レビュー済み", pending: "レビュー待ち", skipped: "スキップ", failed: "レビュー未完了" } as const satisfies Record<ReviewSummary["reviewers"][number]["state"], string>;
+const SEVERITY_ORDER = ["critical", "high", "medium", "low", "unrated"] as const;
+
+function reviewersBlock({ review }: MergeDecision) {
+  if (!review?.reviewers.length) return "";
+  const items = review.reviewers.map(({ reviewer, state, why, open, resolved }) => {
+    const counts = SEVERITY_ORDER.filter((s) => open[s] > 0).map((s) => `${s === "unrated" ? "重要度なし" : s} ${open[s]}`);
+    const findings = counts.length > 0 ? `未解決の指摘 ${counts.join("、")}` : "未解決の指摘なし";
+    const closed = resolved > 0 ? `、解決済み ${resolved}` : "";
+    return `${REVIEWER_LABELS[reviewer]}: ${STATE_LABELS[state]}${why ? `（${why}）` : ""} · ${findings}${closed}`;
+  });
+  return `**レビュー**\n\n${bullets(items)}`;
 }
 
 const KIND_LABELS = { "false-positive": "誤検知", "over-engineering": "過剰な指摘" } as const;
@@ -66,13 +80,13 @@ function evidenceLine({ evidence }: MergeDecision) {
 /** The PR comment for the decision, or null when it has nothing to say there yet. */
 export function prCommentBody(decision: MergeDecision, assessment: MergeAssessment | null): string | null {
   const parts = (() => {
-    if (decision.merged) return ["✅ ファクトリーがマージしました", evidenceLine(decision), watchLine(decision), dismissedBlock(decision), ...assessmentBlock(assessment)];
+    if (decision.merged) return ["✅ ファクトリーがマージしました", evidenceLine(decision), watchLine(decision), reviewersBlock(decision), dismissedBlock(decision), ...assessmentBlock(assessment)];
     if (decision.autonomy === "off") return null;
     switch (decision.outcome) {
       case "pending":
         return null;
       case "merge":
-        return decision.autonomy === "trial" ? ["マージ可と判断（試行）", evidenceLine(decision), dismissedBlock(decision), ...assessmentBlock(assessment)] : null;
+        return decision.autonomy === "trial" ? ["マージ可と判断（試行）", evidenceLine(decision), reviewersBlock(decision), dismissedBlock(decision), ...assessmentBlock(assessment)] : null;
       case "handover":
         if (decision.autonomy === "trial") return [`引き継ぎと判断（試行）。理由:\n\n${bullets(decision.reasons)}`];
         return [

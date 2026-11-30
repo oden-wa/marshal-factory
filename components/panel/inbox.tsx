@@ -25,6 +25,7 @@ import { InboxActions } from "./inbox-actions";
 import { FullViewToggle, useEscapeToSidePanel, type FullView } from "./full-view";
 import { jobsHref } from "./job-view";
 import { Confidence } from "./merge-decision";
+import { reviewerLine } from "./reviewer-line";
 import { useRowKeys } from "./row-keys";
 import { ShortTime } from "./time";
 
@@ -206,37 +207,6 @@ function useReview(job: JobRow, wanted: boolean) {
     return () => controller.abort();
   }, [job.key, head, wanted]);
   return loaded;
-}
-
-type ReviewerLine = ReviewSummary["reviewers"][number];
-
-function reviewerLine({ reviewer, state, why, open, resolved }: ReviewerLine) {
-  const label = REVIEWER_LABELS[reviewer];
-  switch (state) {
-    case "pending":
-      return { text: `${label} hasn't finished its review.`, tone: "text-muted-foreground" };
-    case "skipped":
-      return { text: `${label} skipped this commit.`, tone: "text-muted-foreground" };
-    case "failed":
-      return { text: `${label} didn't complete its review${why ? ` (${why})` : ""}.`, tone: "text-warning" };
-    case "reviewed": {
-      const counts = [
-        open.critical && `${open.critical} critical`,
-        open.high && `${open.high} high`,
-        open.medium && `${open.medium} medium`,
-        open.low && `${open.low} low`,
-        open.unrated && `${open.unrated} unrated`,
-      ].filter(Boolean);
-      const closed = resolved ? ` · ${resolved} resolved` : "";
-      if (counts.length === 0) return { text: `${label}: no open findings${closed}`, tone: "text-success" };
-      const blocking = open.critical || open.high || open.medium || open.unrated;
-      return { text: `${label}: ${counts.join(", ")} unresolved${closed}`, tone: blocking ? "text-destructive" : "text-muted-foreground" };
-    }
-    default: {
-      const never: never = state;
-      throw new Error(`unknown review state ${String(never)}`);
-    }
-  }
 }
 
 const KIND_LABELS = { "false-positive": "False positive", "over-engineering": "Over-engineering" } as const;

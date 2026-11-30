@@ -27,7 +27,7 @@ const dismissalSchema = z.object({
   reviewer: z.enum(REVIEWERS).describe("The bot that posted the finding."),
   finding: z.url().describe("The URL of the finding's first review comment."),
   kind: z.enum(DISMISSAL_KINDS).describe("false-positive when the finding is wrong; over-engineering when it asks for more than the issue needs."),
-  reason: z.string().min(1).max(REASON_MAX).describe("Why, in one or two sentences the owner can check."),
+  reason: z.string().trim().min(1).max(REASON_MAX).describe("Why, in one or two sentences the owner can check."),
 });
 export type Dismissal = z.infer<typeof dismissalSchema>;
 

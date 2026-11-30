@@ -65,6 +65,7 @@ reject({ ...prReport, assessment: assessment({ assumptions: Array.from({ length:
   reject({ ...prReport, assessment: assessment({ dismissals: Array.from({ length: 11 }, () => dismissal) }) }, "more than ten dismissals");
   reject({ ...prReport, assessment: { ...assessment(), dismissals: [{ ...dismissal, finding: "PRRT_1" }] } }, "a dismissal naming a thread id");
   reject({ ...prReport, assessment: { ...assessment(), dismissals: [{ ...dismissal, reviewer: "sonar" }] } }, "a dismissal for a reviewer the factory can't read");
+  reject({ ...prReport, assessment: assessment({ dismissals: [{ ...dismissal, reason: "  " }] }) }, "a dismissal with a blank reason");
   assert.deepEqual(parseAssessment(assessment({ dismissals: [dismissal] }))?.dismissals, [dismissal], "the dismissals reach the decision");
 }
 // Agents started before the change report six checks; those still validate, with no "all six ok" rule.
