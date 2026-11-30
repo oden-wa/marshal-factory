@@ -275,17 +275,33 @@ assert.deepEqual(checkStateOf([run("Cursor Bugbot", "completed", "success")], no
 for (const conclusion of ["failure", "timed_out", "cancelled", "action_required", "stale", "skipped"]) {
   assert.deepEqual(checkStateOf([run("Cursor Bugbot", "completed", conclusion)], none).reviewRuns.bugbot, { state: "failed", why: conclusion }, `Bugbot ${conclusion} is no review`);
 }
-const kody = (status: string, conclusion: string | null) => ({ ...run("Kody Code Review", status, conclusion), app: { slug: "kody-ai" } });
+const kody = (status: string, conclusion: string | null, started_at = "2027-01-01T00:00:00Z") => ({ ...run("Kody Code Review", status, conclusion), started_at, app: { slug: "kody-ai" } });
 const kodyRun = (status: string, conclusion: string | null) => checkStateOf([run("ci", "completed", "success"), kody(status, conclusion)], none);
 assert.deepEqual(kodyRun("completed", "success"), { checks: "success", reviewRuns: { bugbot: PENDING, kody: { state: "reviewed" } } }, "Kody success: reviewed, and not a check");
 assert.deepEqual(kodyRun("in_progress", null).reviewRuns.kody, { state: "pending", why: "Kody is still reviewing the head" }, "findings land while it runs, so a running Kody is pending");
 assert.deepEqual(kodyRun("completed", "neutral").reviewRuns.kody, { state: "pending", why: "Kody completed with warnings, a partial review" }, "neutral is a partial review");
 assert.deepEqual(kodyRun("completed", "skipped").reviewRuns.kody, { state: "skipped", why: "Kody skipped the head" });
 assert.deepEqual(
-  checkStateOf([kody("completed", "skipped"), kody("completed", "success")], none).reviewRuns.kody,
+  checkStateOf([kody("completed", "skipped"), kody("completed", "success", "2027-01-01T00:01:00Z")], none).reviewRuns.kody,
   { state: "reviewed" },
   "a head Kody skipped and then reviewed on request is reviewed",
 );
+for (const conclusion of ["success", "skipped", "neutral", "failure", null]) {
+  const older = kody("completed", "success");
+  const newer = kody(conclusion === null ? "in_progress" : "completed", conclusion, "2027-01-01T00:01:00Z");
+  const expected = conclusion === "success" ? "reviewed" : conclusion === "skipped" ? "skipped" : conclusion === "failure" ? "failed" : "pending";
+  for (const runs of [[older, newer], [newer, older]]) {
+    assert.equal(checkStateOf(runs, none).reviewRuns.kody.state, expected, "the latest started Kody run decides regardless of response order");
+  }
+}
+assert.equal(checkStateOf([kody("completed", "failure"), kody("completed", "success", "2027-01-01T00:01:00Z")], none).reviewRuns.kody.state, "reviewed", "a successful retry replaces an old failed run");
+assert.equal(checkStateOf([kody("completed", "success"), kody("completed", "skipped")], none).reviewRuns.kody.state, "skipped", "a tie never lets success hide a skipped run");
+for (const started_at of [undefined, null]) {
+  assert.equal(checkStateOf([kody("completed", "success"), { ...kody("completed", "skipped"), started_at }], none).reviewRuns.kody.state, "pending", "unknown run order cannot pass a review");
+}
+for (const conclusion of ["skipped", "success"]) {
+  assert.equal(checkStateOf([kody("completed", conclusion)], none, false).reviewRuns.kody.state, "pending", "an unread page may contain a newer run, so neither pass nor request a review");
+}
 for (const conclusion of ["failure", "timed_out", "cancelled"]) {
   const state = kodyRun("completed", conclusion);
   assert.deepEqual([state.checks, state.reviewRuns.kody], ["success", { state: "failed", why: conclusion }], `Kody ${conclusion} is no review, and no failed check`);
@@ -432,6 +448,8 @@ const stub = await serve(0, async (request) => {
   const greens = Array.from({ length: 100 }, (_, i) => run(`ci-${i}`, "completed", "success"));
   if (url.pathname === "/repos/o/r/commits/h10/check-runs") return Response.json({ total_count: 101, check_runs: page === 1 ? greens : [run("e2e", "completed", "failure")] });
   if (url.pathname === "/repos/o/r/commits/h11/check-runs") return Response.json({ total_count: 101, check_runs: page === 1 ? greens : [] });
+  if (url.pathname === "/repos/o/r/commits/kody-order/check-runs") return Response.json({ total_count: 2, check_runs: [kody("completed", "success"), kody("completed", "skipped", "2027-01-01T00:01:00Z")] });
+  if (url.pathname === "/repos/o/r/commits/kody-order/status") return Response.json({ state: "success", total_count: 0, statuses: [] });
   if (url.pathname === "/repos/o/r/commits/h12/check-runs") return Response.json({ total_count: 0, check_runs: [] });
   // Heads nothing reported on: an old commit, a fresh one, and old ones whose base requires checks.
   const bare = /^\/repos\/o\/r\/commits\/(old|fresh|guarded|ruled)\/(check-runs|status)$/.exec(url.pathname);
@@ -463,6 +481,7 @@ try {
   assert.equal(files.length, 103, "files page until a short page");
   assert.deepEqual(files[0], { path: "f0.ts", additions: 1, deletions: 2 });
   assert.deepEqual(await client.checkState("o/r", "h9"), { checks: "success", reviewRuns: NO_REVIEWS });
+  assert.equal((await client.checkState("o/r", "kody-order")).reviewRuns.kody.state, "skipped", "run timestamps survive the API parser and supersede an earlier success");
   assert.equal((await client.checkState("o/r", "h10")).checks, "failure", "a failed run past the first page counts");
   assert.equal((await client.checkState("o/r", "h11")).checks, "pending", "runs GitHub listed but never returned are not green");
   assert.deepEqual(await client.commitChecks("o/r", "h12"), { checks: "failure", failed: ["ci/late"] }, "statuses page too");
