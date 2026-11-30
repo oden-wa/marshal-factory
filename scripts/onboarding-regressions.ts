@@ -694,6 +694,40 @@ try {
   }
   assert.deepEqual(reviewerOutcomes, expectedReviewers, "retry detects reviewers only after the previous onboarding accepted a recipe");
 
+  const failedAt = new Date();
+  const failedWithRecipe = {
+    recipe: agentRecipe,
+    recipeSource: "committed",
+    failure: { reason: "The setup recipe on main is invalid.", at: failedAt.toISOString() },
+  } satisfies OnboardingDetail;
+  const failedRetryCases = {
+    "legacy-failed-after-success": failedWithRecipe,
+    "legacy-failed-before-success": { failure: { reason: "no recipe", at: failedAt.toISOString() } },
+    "failed-with-explicit-pending": { ...failedWithRecipe, reviewerProbePolicy: { phase: "pending", manual: false } },
+  } satisfies Record<string, OnboardingDetail>;
+  const failedRetryReviewers: Record<string, string[]> = {};
+  for (const [scenario, failedDetail] of Object.entries(failedRetryCases)) {
+    const repo = `${NS}/${scenario}`;
+    await db.insert(repoSettings).values({
+      repo,
+      required_reviewers: ["bugbot"],
+      onboarding_state: "failed",
+      onboarding_detail: failedDetail,
+      onboarding_started_at: new Date(failedAt.getTime() - 60_000),
+      onboarding_at: failedAt,
+      updated_at: failedAt,
+      updated_by: "test",
+    });
+    await writeRepository(db, { ...manual, repo, requiredReviewers: [] }, OWNER, new Date());
+    assert.deepEqual((await row(repo)).required_reviewers, [], scenario);
+    failedRetryReviewers[scenario] = await reviewersAfterRetry(repo);
+  }
+  assert.deepEqual(failedRetryReviewers, {
+    "legacy-failed-after-success": ["bugbot", "kody"],
+    "legacy-failed-before-success": ["bugbot", "kody"],
+    "failed-with-explicit-pending": [],
+  }, "retry detects reviewers for already failed legacy rows without overriding a recorded pending attempt");
+
   const MANUAL_REGISTERED = `${NS}/manual-after-registration`;
   const registeredPr = `https://github.com/${MANUAL_REGISTERED}/pull/7`;
   const latePr = `https://github.com/${MANUAL_REGISTERED}/pull/8`;
