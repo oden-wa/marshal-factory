@@ -115,9 +115,22 @@ async function update(repo: string, change: (row: RepoSettingsRow, detail: Onboa
 }
 
 const failure = (reason: string, logText?: string) => ({ reason, ...(logText && { log: logText }), at: onboardingRuntime.now().toISOString() });
+const reviewerPolicyAfterRecipe = (detail: OnboardingDetail): NonNullable<OnboardingDetail["reviewerProbePolicy"]> =>
+  ({ phase: "completed", manual: detail.reviewerProbePolicy?.manual ?? false });
 
 async function fail(repo: string, reason: string, logText?: string, request?: OnboardingRequest) {
-  const failed = await update(repo, (_row, detail) => ({ state: "failed", detail: { ...detail, run: undefined, failure: failure(reason, logText) } }), request);
+  const failed = await update(repo, ({ onboarding_state: state }, detail) => {
+    const recipeAccepted = state === "needs_input" || state === "building" || state === "rebuilding" || state === "ready";
+    return {
+      state: "failed",
+      detail: {
+        ...detail,
+        run: undefined,
+        failure: failure(reason, logText),
+        ...(!detail.reviewerProbePolicy && detail.recipe && recipeAccepted && { reviewerProbePolicy: reviewerPolicyAfterRecipe(detail) }),
+      },
+    };
+  }, request);
   if (!failed && request) return { repo, skipped: "a newer onboarding was requested" };
   log("onboarding:failed", { repo, reason });
   return { repo, failed: reason };
@@ -204,9 +217,6 @@ const leftBehind = (repo: string, run: OnboardingRun, machine: string) => !hasSa
 
 const clearLeasing = (repo: string, run: OnboardingRun, state?: OnboardingState, reason?: string) =>
   update(repo, (_r, d) => (sameLeasing(d.run, run) ? { ...(state && { state }), detail: { ...d, run: undefined, ...(reason && { failure: failure(reason) }) } } : null));
-
-const reviewerPolicyAfterRecipe = (detail: OnboardingDetail): NonNullable<OnboardingDetail["reviewerProbePolicy"]> =>
-  ({ phase: "completed", manual: detail.reviewerProbePolicy?.manual ?? false });
 
 /** The recipe is known: record it with what came along, then secrets, then the image. */
 async function applyRecipe(request: OnboardingRequest, recipe: Recipe, extra: Pick<OnboardingDetail, "recipeSource" | "recipePr" | "reviewerProbe" | "checks" | "summary">) {
@@ -491,12 +501,27 @@ async function advanceBuild(row: RepoSettingsRow, run: StartedRun) {
 }
 
 /** A rebuild of the repo's image from the recipe on its row, wanted by the owner or by a change. */
-export async function requestRebuild(repo: string, reason: string) {
-  const updated = await update(repo, (row, detail) => {
+export function requestRebuild(repo: string, reason: string) {
+  return scheduleRebuild(repo, reason);
+}
+
+async function scheduleRebuild(repo: string, reason: string, main?: { request: OnboardingRequest; replacement: Recipe | undefined }) {
+  const updated = await update(repo, (row, current) => {
+    const detail: OnboardingDetail = main?.replacement ? { ...current, recipe: main.replacement, recipeSource: "committed" } : current;
     if (!detail.recipe) return null;
     const { state, missingSecrets } = afterRecipe(detail.recipe, detail);
+    const agentRunning = detail.run?.kind === "agent";
+    const acceptsMain = main !== undefined && !agentRunning && sameOnboarding(row, main.request);
     // A build in flight finishes first; the wanted rebuild then starts from the row's recipe.
-    return { state: detail.run?.kind === "agent" ? row.onboarding_state : state, detail: { ...detail, missingSecrets, rebuild: { reason, at: onboardingRuntime.now().toISOString() } } };
+    return {
+      state: agentRunning ? row.onboarding_state : state,
+      detail: {
+        ...detail,
+        missingSecrets,
+        rebuild: { reason, at: onboardingRuntime.now().toISOString() },
+        ...(acceptsMain && { reviewerProbePolicy: reviewerPolicyAfterRecipe(detail) }),
+      },
+    };
   });
   if (!updated) return { repo, skipped: "no recipe" };
   return { repo, state: updated.onboarding_state, builds: await startBuilds() };
@@ -513,27 +538,21 @@ export async function repoPushed(push: RepoPushDetail) {
   if (detail.run?.kind === "agent") return { repo: row.repo, skipped: "the onboarding agent is still running" };
   const recipeChanged = push.truncated || push.files.includes(RECIPE_PATH);
   if (!recipeChanged && !(detail.recipe && warmKeyTouched(detail.recipe, push.files))) return { repo: row.repo, skipped: "nothing the warm image depends on changed" };
+  const reason = push.truncated ? "a push to main changed more than the factory can list" : recipeChanged ? "the recipe changed on main" : "dependencies changed on main";
   if (recipeChanged) {
     const text = await onboardingRuntime.committedRecipe(row.repo);
     const parsed = text === null ? null : parseRecipe(text);
     if (parsed?.ok) {
       const changed = !detail.recipe || recipeHash(parsed.recipe) !== recipeHash(detail.recipe) || detail.recipeSource !== "committed";
-      await update(row.repo, (current, d) => {
-        const completed = sameOnboarding(current, row) && d.reviewerProbePolicy?.phase !== "completed";
-        if (!changed && !completed) return null;
-        return { detail: {
-          ...d,
-          ...(changed && { recipe: parsed.recipe, recipeSource: "committed" }),
-          ...(completed && { reviewerProbePolicy: reviewerPolicyAfterRecipe(d) }),
-        } };
+      return scheduleRebuild(row.repo, changed ? "the recipe changed on main" : reason, {
+        request: row,
+        replacement: changed ? parsed.recipe : undefined,
       });
-      if (changed) return requestRebuild(row.repo, "the recipe changed on main");
-    } else if (parsed) {
-      return fail(row.repo, `main's ${RECIPE_PATH} is not a valid recipe: ${parsed.error}`);
     }
+    if (parsed) return fail(row.repo, `main's ${RECIPE_PATH} is not a valid recipe: ${parsed.error}`);
   }
   if (!detail.recipe) return { repo: row.repo, skipped: "no recipe yet" };
-  return requestRebuild(row.repo, push.truncated ? "a push to main changed more than the factory can list" : recipeChanged ? "the recipe changed on main" : "dependencies changed on main");
+  return requestRebuild(row.repo, reason);
 }
 
 /**

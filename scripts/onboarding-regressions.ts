@@ -645,6 +645,55 @@ try {
   await runner.advanceOnboarding({ only: [RETRY_MANUAL] });
   await checkProbe(RETRY_MANUAL, ["bugbot", "kody"]);
 
+  const reviewersAfterRetry = async (repo: string) => {
+    const prUrl = `https://github.com/${repo}/pull/8`;
+    delete committed[repo];
+    await actions.writeRepoRequest(db, "onboard_repo", repo, new Date());
+    assert.deepEqual(await runner.onboardRepo(repo), { repo, agent: "thread-onb" });
+    await completeAgent(repo, { prUrl });
+    assert.equal((await detail(repo)).recipePr, prUrl);
+    await runner.advanceOnboarding({ only: [repo] });
+    return (await row(repo)).required_reviewers;
+  };
+
+  const reviewerOutcomes: Record<string, string[]> = {};
+  const expectedReviewers: Record<string, string[]> = {};
+  for (const order of ["before", "after"] as const) {
+    const scenario = `agent-claim-${order}-main-transaction`;
+    const repo = `${NS}/${scenario}`;
+    await insert(repo, "needs_input", { recipe: agentRecipe, recipeSource: "committed" });
+    await actions.writeRepoRequest(db, "onboard_repo", repo, new Date());
+    await writeRepository(db, { ...manual, repo }, OWNER, new Date());
+    committed[repo] = JSON.stringify(agentRecipe);
+    await pauseAtTransaction(order, () => runner.repoPushed({ repo, files: [recipes.RECIPE_PATH] }), async () => {
+      const state = (await row(repo)).onboarding_state;
+      expectedReviewers[scenario] = state === "needs_input" ? ["bugbot", "kody"] : ["bugbot"];
+      committed[repo] = "{";
+      assert.deepEqual(await runner.onboardRepo(repo), { repo, agent: "thread-onb" });
+    });
+    assert.equal((await row(repo)).onboarding_state, "analyzing");
+    await completeAgent(repo, { failed: "no recipe" });
+    assert.equal((await row(repo)).onboarding_state, "failed");
+    reviewerOutcomes[scenario] = await reviewersAfterRetry(repo);
+  }
+
+  for (const scenario of ["legacy-success", "explicit-pending"]) {
+    const repo = `${NS}/${scenario}-before-invalid-push`;
+    await insert(repo, "needs_input", { recipe: agentRecipe, recipeSource: "committed" });
+    if (scenario === "explicit-pending") {
+      await actions.writeRepoRequest(db, "onboard_repo", repo, new Date());
+      await runner.requestRebuild(repo, "the owner asked for a rebuild");
+    }
+    assert.equal((await row(repo)).onboarding_state, "needs_input");
+    committed[repo] = "{";
+    await runner.repoPushed({ repo, files: [recipes.RECIPE_PATH] });
+    assert.equal((await row(repo)).onboarding_state, "failed");
+    await writeRepository(db, { ...manual, repo }, OWNER, new Date());
+    reviewerOutcomes[scenario] = await reviewersAfterRetry(repo);
+    expectedReviewers[scenario] = scenario === "legacy-success" ? ["bugbot", "kody"] : ["bugbot"];
+  }
+  assert.deepEqual(reviewerOutcomes, expectedReviewers, "retry detects reviewers only after the previous onboarding accepted a recipe");
+
   const MANUAL_REGISTERED = `${NS}/manual-after-registration`;
   const registeredPr = `https://github.com/${MANUAL_REGISTERED}/pull/7`;
   const latePr = `https://github.com/${MANUAL_REGISTERED}/pull/8`;
