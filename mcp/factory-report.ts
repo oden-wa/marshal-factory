@@ -1,5 +1,7 @@
+import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { join } from "node:path";
+import { promisify } from "node:util";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { stageReportSchema, stageReportShape, type FactoryEvent, type StageReport } from "../lib/events";
@@ -16,10 +18,11 @@ const FLUSH_BUDGET_MS = 3000;
 const VERIFY_COMMAND = `bun ${join(import.meta.dirname, "..", "hooks/verify.ts")}`;
 const VERIFY_HINT = `Prove the pushed commit with \`${VERIFY_COMMAND}\` (factory-verify) in the worktree; the factory merges only a head whose checks passed there.`;
 const VERIFY_STAGES = new Set<StageReport["stage"]>(["verifying", "pr"]);
+const run = promisify(execFile);
 const server = new McpServer({ name: REPORT_SERVER, version: "0.1.0" });
 let started = false;
 
-function eventsFor(identity: McpIdentity, report: StageReport, at: number, opening: boolean): FactoryEvent[] {
+function eventsFor(identity: McpIdentity, report: StageReport, at: number, opening: boolean, headSha: string | undefined): FactoryEvent[] {
   const { jobKey, branch, sessionId, repo } = identity;
   const stage: FactoryEvent = {
     eventId: createHash("sha256").update(`mcp\n${sessionId}\n${at}\n${JSON.stringify(report)}`).digest("hex"),
@@ -29,6 +32,7 @@ function eventsFor(identity: McpIdentity, report: StageReport, at: number, openi
     ...report,
     jobKey,
     branch,
+    headSha,
   };
   // The images go first, so the panel never shows an assessment whose screenshots haven't arrived.
   const images = screenshotEvents(report.assessment?.screenshots ?? [], { jobKey, stageEventId: stage.eventId, sessionId, at });
@@ -41,7 +45,9 @@ async function post(report: StageReport) {
   if (!mcpPosts(process.env)) return `Recorded stage ${report.stage}.`;
   const identity = mcpIdentity(process.env, process.cwd());
   if (!identity) return `Stage ${report.stage} is valid, but this session is on no factory branch, so nothing was reported.`;
-  const flushed = await reportEvents(eventsFor(identity, report, Date.now(), !started), FLUSH_BUDGET_MS);
+  const at = Date.now();
+  const headSha = await run("git", ["rev-parse", "HEAD"], { cwd: process.cwd(), timeout: FLUSH_BUDGET_MS }).then(({ stdout }) => stdout.trim(), () => undefined);
+  const flushed = await reportEvents(eventsFor(identity, report, at, !started, headSha), FLUSH_BUDGET_MS);
   if (!flushed) return `Stage ${report.stage} is valid, but this machine has no factory ingest config, so nothing was reported.`;
   started = true;
   return flushed.error ? `Recorded stage ${report.stage}; ingest did not answer, so it is queued and will be delivered later.` : `Recorded stage ${report.stage}.`;

@@ -110,6 +110,8 @@ export const eventSchema = z.discriminatedUnion("kind", [
     issueKey: z.undefined({ error: "issueKey was renamed to jobKey" }).optional(),
     /** The branch the reporting thread was on; absent on events the runner posts itself. */
     branch: z.string().optional(),
+    /** The commit the reporting thread had checked out, read by the reporter and never by the agent. */
+    headSha: z.string().optional(),
     /** Set by the runner when a human answered a waiting question and the run resumes. */
     answer: z.string().max(4000).optional(),
   }),

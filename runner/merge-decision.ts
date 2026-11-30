@@ -24,6 +24,7 @@ import {
   type RunnerVerification,
   type RunnerVerificationRecord,
 } from "../lib/merge-decision";
+import type { Reviewer } from "../lib/reviewers";
 import { readRepoSettings, resolvePolicy } from "../lib/settings";
 import { parseJob, parseJobs, sourceFor } from "../lib/sources";
 import type { Job, JobId } from "../lib/sources/types";
@@ -47,17 +48,26 @@ import { runnerVerification, startVerification } from "./verify";
 export const RECHECK_MS = 15 * 60_000;
 
 /** `seenAt` is when the factory first saw this head, so a repo without CI is told from CI that hasn't started. */
-async function prFacts(prUrl: string, repo: RepoName, headSha: string, baseRef: string, mergeable: PrFacts["mergeable"], seenAt?: number): Promise<PrFacts> {
-  const [files, state, findings] = await Promise.all([
+async function prFacts(prUrl: string, repo: RepoName, headSha: string, baseRef: string, mergeable: PrFacts["mergeable"], reviewers: readonly Reviewer[], seenAt?: number): Promise<PrFacts> {
+  const [files, state] = await Promise.all([
     github.pullFiles(prUrl),
     github.checkState(repo, headSha, { baseRef, seenAt, graceMs: config.factory.noCiGraceMinutes * 60_000 }),
-    github.bugbotFindings(prUrl),
   ]);
-  return { headSha, mergeable, files, checks: state.checks, bugbot: { review: state.bugbot, findings } };
+  // After the runs, not beside them: Kody posts findings while its run is still going, so threads read first could miss what the run then finished with.
+  const reviews = await github.readReviews(prUrl, state.reviewRuns, reviewers);
+  return { headSha, mergeable, files, checks: state.checks, reviews };
 }
 
 type Evaluated =
-  | { decision: Decision; headSha: string | null; headSeenAt: number | null; review?: ReviewSummary; evidence?: HeadEvidence; runner?: RunnerVerification }
+  | {
+      decision: Decision;
+      headSha: string | null;
+      headSeenAt: number | null;
+      review?: ReviewSummary;
+      evidence?: HeadEvidence;
+      runner?: RunnerVerification;
+      startKody?: boolean;
+    }
   | "unchanged";
 
 /** The checks, with their commands, a repo's recorded recipe requires; null when the factory knows no recipe for it. */
@@ -103,12 +113,13 @@ async function evaluate(job: Job, policy: RepoPolicy, previous: MergeDecision | 
 
   const headSeenAt = sameHead && previous.headSeenAt ? Date.parse(previous.headSeenAt) : now;
   const [pr, labels] = await Promise.all([
-    prFacts(job.pr_url!, job.repo as RepoName, detail.headSha, detail.baseRef, detail.mergeable, headSeenAt),
+    prFacts(job.pr_url!, job.repo as RepoName, detail.headSha, detail.baseRef, detail.mergeable, policy.requiredReviewers, headSeenAt),
     sourceFor(job.source).labels(job),
   ]);
+  const assessment = parseAssessment(job.merge_assessment);
   const decision = decideMerge({
     policy,
-    assessment: parseAssessment(job.merge_assessment),
+    assessment,
     labels,
     pr,
     headSeenAt,
@@ -118,7 +129,8 @@ async function evaluate(job: Job, policy: RepoPolicy, previous: MergeDecision | 
     browser: job.execution === "modal",
     trustEdits: await changedTrust(job, detail, pr, required),
   });
-  return { decision, headSha: detail.headSha, headSeenAt, review: reviewSummary(pr), evidence, runner };
+  const startKody = policy.requiredReviewers.includes("kody") && pr.reviews.kody?.state === "skipped" && detail.baseRef === detail.defaultBranch;
+  return { decision, headSha: detail.headSha, headSeenAt, review: reviewSummary(pr, policy, assessment), evidence, runner, startKody };
 }
 
 /** The runner's verification record for this head: failed once it couldn't, running once it started. */
@@ -184,6 +196,12 @@ export async function decideMerges({ now = Date.now(), only }: { now?: number; o
         }
       }
       await syncComments(job, current);
+      if (result.startKody && result.headSha) {
+        const latest = await github.pullDetail(job.pr_url!);
+        if (latest.state === "open" && latest.headSha === result.headSha && latest.baseRef === latest.defaultBranch) {
+          await github.startKodyReview(job.pr_url!, result.headSha);
+        }
+      }
     } catch (error) {
       errors.push({ key: job.key, error: error instanceof Error ? error.message : String(error) });
     }
@@ -221,10 +239,10 @@ export async function approveMerge(id: JobId, { actor, headSha, via }: ApproveDe
     return stop("head_moved", headSha, { refused: `The pull request moved to ${detail.headSha.slice(0, 7)} since you reviewed ${headSha.slice(0, 7)}. Review the new commit first.` });
   }
   const seenAt = previous?.headSha === detail.headSha && previous.headSeenAt ? Date.parse(previous.headSeenAt) : undefined;
-  const pr = await prFacts(job.pr_url, job.repo as RepoName, detail.headSha, detail.baseRef, detail.mergeable, seenAt);
+  const policy = resolvePolicy(await readRepoSettings(db), job.repo);
+  const pr = await prFacts(job.pr_url, job.repo as RepoName, detail.headSha, detail.baseRef, detail.mergeable, policy.requiredReviewers, seenAt);
   const blockers = approvalBlockers(pr);
   if (blockers.length > 0) return stop("not_mergeable", detail.headSha, { blocked: blockers.join(" ") });
-  const policy = resolvePolicy(await readRepoSettings(db), job.repo);
   const iso = new Date(now).toISOString();
   const approved: MergeDecision = {
     ...previous,
@@ -235,7 +253,7 @@ export async function approveMerge(id: JobId, { actor, headSha, via }: ApproveDe
     headSha: detail.headSha,
     headSeenAt: previous?.headSha === detail.headSha ? previous.headSeenAt : iso,
     stageEventId: job.stage_event_id,
-    review: reviewSummary(pr),
+    review: reviewSummary(pr, policy, parseAssessment(job.merge_assessment)),
     approvedBy: actor,
     blocked: undefined,
     merging: undefined,

@@ -40,7 +40,7 @@ assert.equal(mergeMethodOf({ allow_squash_merge: false, allow_merge_commit: true
 assert.equal(mergeMethodOf({ allow_squash_merge: false, allow_merge_commit: false, allow_rebase_merge: true }), "rebase");
 const checkRun = (name: string, conclusion: string) => ({ name, status: "completed", conclusion });
 assert.deepEqual(
-  failedChecksOf([checkRun("build", "failure"), checkRun("Cursor Bugbot", "failure"), checkRun("lint", "success")], {
+  failedChecksOf([checkRun("build", "failure"), checkRun("Cursor Bugbot", "failure"), { ...checkRun("Kody Code Review", "failure"), app: { slug: "kody-ai" } }, checkRun("lint", "success")], {
     state: "failure",
     total_count: 2,
     statuses: [
@@ -49,13 +49,75 @@ assert.deepEqual(
     ],
   }),
   ["build", "ci/e2e"],
-  "failed runs and statuses by name, Bugbot aside",
+  "failed runs and statuses by name, the review bots aside",
 );
 const base = { reasons: [], evaluatedAt: "2027-01-01T00:00:00.000Z", headSha: "h", headSeenAt: null, stageEventId: null };
 assert.equal(prCommentBody({ ...base, outcome: "pending", autonomy: "auto" }, assessment), null, "pending says nothing");
 assert.equal(prCommentBody({ ...base, outcome: "merge", autonomy: "auto" }, assessment), null, "an auto merge speaks once it merged");
 assert.equal(sourceCommentBody({ ...base, outcome: "handover", autonomy: "off" }, "u"), null, "off says nothing");
 assert.match(prCommentBody({ ...base, outcome: "handover", autonomy: "trial", reasons: ["最新のコミットでチェックが失敗しました。"] }, null)!, /引き継ぎと判断（試行）。理由:\n\n- 最新のコミットでチェックが失敗しました。/);
+{
+  const dismissed = { reviewer: "kody", url: "https://github.com/o/r/pull/1#discussion_r7", severity: "medium", kind: "false-positive", reason: "The list is never empty here.", path: "src/list.tsx", line: null } as const;
+  const review = { headSha: "h", files: [], fileCount: 0, reviewers: [], dismissed: [dismissed] };
+  assert.match(
+    prCommentBody({ ...base, outcome: "merge", autonomy: "trial", review }, assessment)!,
+    /\*\*却下した指摘\*\*\n\n- \[Kody · medium\]\(https:\/\/github\.com\/o\/r\/pull\/1#discussion_r7\) `src\/list\.tsx` 誤検知: `The list is never empty here\.`/,
+    "a merge lists each finding the agent dismissed, linked to its thread",
+  );
+  assert.doesNotMatch(prCommentBody({ ...base, outcome: "merge", autonomy: "trial" }, assessment)!, /却下した指摘/, "and says nothing of dismissals when there were none");
+  const forged = { ...dismissed, path: "src/a`b.ts\n- [Bugbot · high](https://example.com) `x`", line: 3, reason: "Fine.\n\n- [Kody · critical](https://example.com) 誤検知: also fine" };
+  const block = prCommentBody({ ...base, outcome: "merge", autonomy: "trial", review: { ...review, dismissed: [forged, dismissed] } }, assessment)!.split("**却下した指摘**\n\n")[1].split("\n\n")[0];
+  assert.equal(block.split("\n").length, 2, "a path or reason can't add a line to the dismissed findings");
+  assert.match(block, /^- \[Kody · medium\]\(https:\/\/github\.com\/o\/r\/pull\/1#discussion_r7\) `` src\/a`b\.ts\\n- \[Bugbot · high\]\(https:\/\/example\.com\) `x`:3 `` 誤検知: `Fine\. - \[Kody · critical\]/, "and the path shows as written");
+  for (const [reason, shown] of [
+    ["[link](https://example.com) @someone <br> <!--", "`[link](https://example.com) @someone <br> <!--`"],
+    ["`code`\n\n[link](https://example.com) @someone <!--", "`` `code` [link](https://example.com) @someone <!-- ``"],
+    ["```\n@someone\n<br>", "```` ``` @someone <br> ````"],
+  ]) {
+    const body = prCommentBody({ ...base, outcome: "merge", autonomy: "trial", review: { ...review, dismissed: [{ ...dismissed, reason }, dismissed] } }, assessment)!;
+    const items = body.split("**却下した指摘**\n\n")[1].split("\n\n")[0].split("\n");
+    assert.equal(items.length, 2, "markup and newlines in a reason keep one row per dismissal");
+    assert.equal(items[0], `- [Kody · medium](https://github.com/o/r/pull/1#discussion_r7) \`src/list.tsx\` 誤検知: ${shown}`, "links, mentions and HTML are literal text inside a closed code span");
+    assert.ok(body.includes("**イシューの解釈**"), "the rest of the comment is retained after the reason");
+  }
+  const none = { critical: 0, high: 0, medium: 0, low: 0, unrated: 0 };
+  const approved: Parameters<typeof prCommentBody>[0] = {
+    ...base,
+    outcome: "merge",
+    autonomy: "auto",
+    approvedBy: "owner@example.com",
+    merged: { sha: "m", method: "squash", at: base.evaluatedAt, base: "main", title: "t", commits: 1 },
+    review: {
+      ...review,
+      reviewers: [
+        { reviewer: "bugbot", state: "reviewed", open: { ...none, low: 2 }, resolved: 3 },
+        { reviewer: "kody", state: "failed", why: "timed_out", open: { ...none, high: 1, unrated: 1 }, resolved: 0 },
+      ],
+      dismissed: [],
+    },
+  };
+  assert.match(
+    prCommentBody(approved, assessment)!,
+    /\*\*レビュー\*\*\n\n- Bugbot: レビュー済み · 未解決の指摘 low 2、解決済み 3\n- Kody: レビュー未完了（timed_out） · 読めた範囲では未解決の指摘 high 1、重要度なし 1/,
+    "a merge records each required reviewer's state, so an owner's merge over a failed review stays on the PR",
+  );
+  assert.doesNotMatch(prCommentBody(approved, assessment)!, /却下した指摘/);
+  for (const open of [none, { ...none, medium: 2 }]) {
+    const body = prCommentBody({ ...base, outcome: "handover", autonomy: "auto", review: { ...review, reviewers: [{ reviewer: "kody", state: "failed", why: "more than 100 review threads", open, resolved: 3 }] } }, null)!;
+    const expected = open.medium === 0 ? "未解決の指摘なし" : "未解決の指摘 medium 2";
+    assert.ok(body.includes(`- Kody: レビュー未完了（more than 100 review threads） · 読めた範囲では${expected}、解決済み 3`), "a partial read qualifies both empty and nonempty finding counts");
+  }
+  for (const autonomy of ["trial", "auto"] as const) {
+    const handover = prCommentBody({ ...base, outcome: "handover", autonomy, reasons: ["Kody の未解決の指摘（low を除く）が 1 件あります。"], review: { ...approved.review!, dismissed: [dismissed] } }, assessment)!;
+    assert.match(handover, /\*\*レビュー\*\*\n\n- Bugbot: レビュー済み/, `a ${autonomy} handover records each reviewer's state too`);
+    assert.match(handover, /\*\*却下した指摘\*\*\n\n- \[Kody · medium\]/, `and the findings the agent dismissed (${autonomy})`);
+  }
+  assert.doesNotMatch(
+    prCommentBody({ ...base, outcome: "handover", autonomy: "auto", reasons: ["Kody の指摘（Bug、critical）はオーナーしか却下できません: u"], review: approved.review }, assessment)!,
+    /却下した指摘/,
+    "a refused dismissal voids them all, so a refusal handover lists none",
+  );
+}
 
 // --- fake GitHub
 type Pull = {
@@ -75,7 +137,7 @@ const pulls = new Map<string, Pull>();
 const pullKey = (repo: string, n: number) => `${repo}#${n}`;
 const repoFlags = new Map<string, Record<string, unknown>>();
 const checksOf = new Map<string, { runs: { name: string; status: string; conclusion: string | null }[]; statuses: { context: string; state: string }[] }>();
-const comments = new Map<string, { id: number; body: string }[]>();
+const comments = new Map<string, { id: number; node_id: string; body: string; user: { type: string } }[]>();
 const writes: { method: string; path: string; body: Record<string, unknown> }[] = [];
 let nextComment = 1;
 let nextPull = 900;
@@ -90,7 +152,7 @@ const pullJson = (p: Pull, sha: string) => ({
   merged_at: p.merged ? "2027-01-01T00:00:00Z" : null,
   closed_at: p.merged ? "2027-01-01T00:00:00Z" : null,
   head: { sha },
-  base: { ref: p.base },
+  base: { ref: p.base, repo: { default_branch: "main" } },
   mergeable: true,
   title: p.title,
   commits: 1,
@@ -104,6 +166,8 @@ const server = await serve(0, async (request) => {
   const path = url.pathname;
   const body = request.method === "GET" ? {} : ((await request.json().catch(() => ({}))) as Record<string, unknown>);
   if (request.method !== "GET") writes.push({ method: request.method, path, body });
+  if (/^\/repos\/[^/]+\/[^/]+\/branches\//.test(path)) return Response.json({ protection: { required_status_checks: null } });
+  if (/^\/repos\/[^/]+\/[^/]+\/rules\/branches\//.test(path)) return Response.json([]);
   let m: RegExpExecArray | null;
   if ((m = /^\/repos\/([^/]+\/[^/]+)$/.exec(path))) return Response.json(repoFlags.get(m[1]!) ?? {});
   if ((m = /^\/repos\/([^/]+\/[^/]+)\/pulls$/.exec(path))) {
@@ -134,7 +198,11 @@ const server = await serve(0, async (request) => {
     const state = checks.statuses.some((s) => s.state !== "success") ? "failure" : "success";
     return Response.json({ state, total_count: checks.statuses.length, statuses: checks.statuses });
   }
-  if (path === "/graphql") return Response.json({ data: { repository: { pullRequest: { reviewThreads: { nodes: [] } } } } });
+  if (path === "/graphql" && typeof body.query === "string" && body.query.includes("viewerDidAuthor")) {
+    const ids = (body.variables as { ids: string[] }).ids;
+    return Response.json({ data: { nodes: ids.map((id) => ({ id, viewerDidAuthor: true })) } });
+  }
+  if (path === "/graphql") return Response.json({ data: { repository: { pullRequest: { reviewThreads: { pageInfo: { hasNextPage: false }, nodes: [] } } } } });
   if ((m = /^\/repos\/([^/]+\/[^/]+)\/issues\/(\d+)\/events$/.exec(path))) {
     const p = pulls.get(pullKey(m[1]!, Number(m[2])));
     return Response.json(p?.merged ? [{ event: "labeled", commit_id: null }, { event: "merged", commit_id: p.merged }] : []);
@@ -142,7 +210,7 @@ const server = await serve(0, async (request) => {
   if ((m = /^\/repos\/([^/]+\/[^/]+)\/issues\/(\d+)\/comments$/.exec(path))) {
     const list = comments.get(pullKey(m[1]!, Number(m[2]))) ?? [];
     if (request.method === "GET") return Response.json(list);
-    list.push({ id: nextComment++, body: String(body.body) });
+    list.push({ node_id: `comment-${nextComment}`, id: nextComment++, body: String(body.body), user: { type: "Bot" } });
     comments.set(pullKey(m[1]!, Number(m[2])), list);
     return Response.json({}, { status: 201 });
   }

@@ -7,6 +7,7 @@ import { isOwner, type SessionUser } from "@/lib/auth/owner";
 import { DEFAULT_EXECUTION, executionSchema, type Execution } from "@/lib/execution";
 import type { Harness } from "@/lib/harness";
 import { autonomySchema, DEFAULT_POLICY, type Autonomy, type RepoPolicy } from "@/lib/merge-decision";
+import { isReviewer } from "@/lib/reviewers";
 
 // The panel's factory settings: which T3 provider instance and model new threads start on, and
 // where. The runner reads them on every launch pass and falls back to its config when none are saved.
@@ -59,7 +60,7 @@ export type SettingsDeps = {
   save: (choice: Required<SettingsChoice>, by: string) => Promise<void>;
 };
 
-export type SettingsOutcome = { ok: true } | { ok: false; status: 400 | 403 | 502; message: string };
+export type SettingsOutcome = { ok: true } | { ok: false; status: 400 | 403 | 409 | 502; message: string };
 
 export const readRepoSettings = (database: Db): Promise<RepoSettingsRow[]> => database.select().from(repoSettings);
 
@@ -69,7 +70,8 @@ export function resolvePolicy(rows: readonly RepoSettingsRow[], repo: string): R
   if (!row) return DEFAULT_POLICY;
   return {
     autonomy: autonomySchema.catch("off").parse(row.autonomy),
-    requireBugbot: row.require_bugbot,
+    requiredReviewers: row.required_reviewers.filter(isReviewer),
+    unknownReviewers: row.required_reviewers.filter((name) => !isReviewer(name)),
   };
 }
 

@@ -189,9 +189,10 @@ async function toEvent(
         const report = stageReportSchema.safeParse(input.tool_input);
         // The MCP tool refused a report whose screenshots it couldn't read, so it reports nothing either.
         if (!report.success || unreadable(report.data.assessment?.screenshots ?? []).length > 0) return undefined;
-        const git = await gitContext(str(input.cwd) ?? process.env.FACTORY_HOOK_CWD ?? process.cwd());
+        const cwd = str(input.cwd) ?? process.env.FACTORY_HOOK_CWD ?? process.cwd();
+        const [git, headSha] = await Promise.all([gitContext(cwd), sh("git", ["-C", cwd, "rev-parse", "HEAD"]).catch(() => undefined)]);
         const jobKey = parseBranch(git.branch)?.key;
-        const stage: FactoryEvent = { ...base, kind: "stage", ...report.data, jobKey, branch: git.branch };
+        const stage: FactoryEvent = { ...base, kind: "stage", ...report.data, jobKey, branch: git.branch, headSha };
         const refs = report.data.assessment?.screenshots ?? [];
         // The images go first, so the panel never shows an assessment whose screenshots haven't arrived.
         return jobKey && refs.length > 0 ? [...screenshotEvents(refs, { jobKey, stageEventId: base.eventId, sessionId: base.sessionId, at: base.at }), stage] : stage;

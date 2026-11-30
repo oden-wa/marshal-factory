@@ -288,6 +288,13 @@
       "when": 1795582270598,
       "tag": "0040_prepare_repo_checkout",
       "breakpoints": true
+    },
+    {
+      "idx": 41,
+      "version": "7",
+      "when": 1795600000000,
+      "tag": "0041_required_reviewers",
+      "breakpoints": true
     }
   ]
 }

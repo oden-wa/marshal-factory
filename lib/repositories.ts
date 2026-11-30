@@ -1,4 +1,4 @@
-import { asc, eq, sql } from "drizzle-orm";
+import { and, arrayContained, arrayContains, asc, eq, sql } from "drizzle-orm";
 import type { NodePgDatabase } from "drizzle-orm/node-postgres";
 import { z } from "zod";
 import type * as schema from "@/db/schema";
@@ -8,6 +8,7 @@ import { executionSchema, type Execution } from "@/lib/execution";
 import type { Harness } from "@/lib/harness";
 import { autonomySchema } from "@/lib/merge-decision";
 import { displayName, REPO_NAME, repoName } from "@/lib/repo-name";
+import { REVIEWERS } from "@/lib/reviewers";
 import type { EffectiveHarness, SettingsOutcome } from "@/lib/settings";
 import { OVERRIDE_GROUPS, type SourceOverrides } from "@/lib/ticket-overrides";
 
@@ -169,13 +170,16 @@ export const repositoryInputSchema = z.object({
   provider: z.string().trim().min(1).nullable(),
   execution: executionSchema.nullable(),
   autonomy: autonomySchema,
-  requireBugbot: z.boolean({ error: "Say whether pull requests wait for Bugbot." }),
+  expectedRequiredReviewers: z.array(z.string(), { error: "Reload this page before saving the repository." }),
+  requiredReviewers: z.array(z.enum(REVIEWERS), { error: "Say which reviewers pull requests wait for." }),
 });
 export type RepositoryInput = z.input<typeof repositoryInputSchema>;
 export type RepositoryChoice = z.output<typeof repositoryInputSchema>;
 
 export const defaultRepoInputSchema = z.object({ repo: z.string().regex(REPO_NAME, "Name the repo as owner/name.") });
 export type DefaultRepoInput = z.input<typeof defaultRepoInputSchema>;
+
+class RepositoryChangedError extends Error {}
 
 export async function writeRepository(database: Db, choice: RepositoryChoice, by: string, at: Date) {
   const updated = await database
@@ -186,13 +190,18 @@ export async function writeRepository(database: Db, choice: RepositoryChoice, by
       provider: choice.provider,
       execution: choice.execution,
       autonomy: choice.autonomy,
-      require_bugbot: choice.requireBugbot,
+      required_reviewers: [...new Set(choice.requiredReviewers)],
       updated_at: at,
       updated_by: by,
     })
-    .where(eq(repoSettings.repo, choice.repo))
+    .where(and(
+      eq(repoSettings.repo, choice.repo),
+      choice.expectedRequiredReviewers.length === 0
+        ? eq(repoSettings.required_reviewers, [])
+        : and(arrayContains(repoSettings.required_reviewers, choice.expectedRequiredReviewers), arrayContained(repoSettings.required_reviewers, choice.expectedRequiredReviewers)),
+    ))
     .returning({ repo: repoSettings.repo });
-  if (updated.length === 0) throw new Error(`${choice.repo} is not in the registry`);
+  if (updated.length === 0) throw new RepositoryChangedError("The required reviewers changed while this page was open. Reload the page and review the settings before saving.");
 }
 
 export type RepositoryDeps = {
@@ -233,6 +242,7 @@ export async function saveRepository(deps: RepositoryDeps, input: unknown): Prom
     await deps.save(choice, user.email);
     return { ok: true };
   } catch (error) {
+    if (error instanceof RepositoryChangedError) return { ok: false, status: 409, message: error.message };
     return failed(error);
   }
 }

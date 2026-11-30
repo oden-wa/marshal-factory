@@ -81,7 +81,7 @@ export const onboardingDetailSchema = z.object({
   /** Where the recipe came from: the repo's main, or an agent's PR not merged yet. */
   recipeSource: z.enum(["committed", "agent"]).optional(),
   recipePr: z.string().optional(),
-  /** The recipe PR the factory watches for a Bugbot check run, from when it was recorded, until require_bugbot is set from it. */
+  /** The recipe PR the factory watches for a Bugbot check run, from when it was recorded, until required_reviewers is set from it. */
   bugbotProbe: z.object({ pr: z.string(), since: z.string() }).optional(),
   summary: z.string().optional(),
   checks: z.array(checkResultSchema).optional(),
