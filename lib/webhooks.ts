@@ -37,6 +37,7 @@ const githubPrSchema = z.object({
 });
 const githubPushSchema = z.object({
   ref: z.string(),
+  before: z.string().optional(),
   after: z.string().optional(),
   repository: z.object({ default_branch: z.string(), full_name: z.string().optional() }),
   commits: z.array(z.object({ added: z.array(z.string()).optional(), removed: z.array(z.string()).optional(), modified: z.array(z.string()).optional() })).optional(),
@@ -48,11 +49,11 @@ const githubPushSchema = z.object({
 /** GitHub may list only this many of a push's commits, so a push with that many may have changed paths it does not name. */
 export const PUSH_COMMITS_LISTED = 20;
 
-/** At most this many changed paths go in a push's intent; a push with more counts as touching everything. */
 export const PUSH_FILES_MAX = 2000;
 
 export const repoPushDetailSchema = z.object({
   repo: z.string(),
+  before: z.string().optional(),
   after: z.string().optional(),
   files: z.array(z.string()),
   /** The file list may miss paths: more than the intent keeps, commits GitHub left out, or a forced push. */
@@ -104,6 +105,7 @@ export function githubPushIntent(event: string, body: unknown): IntentDraft | nu
   const partial = commits.length >= PUSH_COMMITS_LISTED || Math.max(push.size ?? 0, push.distinct_size ?? 0) > commits.length || push.forced === true;
   const detail: RepoPushDetail = {
     repo: push.repository.full_name,
+    ...(push.before && { before: push.before }),
     ...(push.after && { after: push.after }),
     files: files.slice(0, PUSH_FILES_MAX),
     ...((partial || files.length > PUSH_FILES_MAX) && { truncated: true }),

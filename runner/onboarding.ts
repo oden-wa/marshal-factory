@@ -100,7 +100,6 @@ type Change = { state?: OnboardingState | null; detail: OnboardingDetail };
 type OnboardingRequest = Pick<RepoSettingsRow, "repo" | "onboarding_started_at"> & { agentSandboxId?: string };
 type MainRecipeRead = {
   kind: "push" | "recheck";
-  observed: OnboardingDetail;
   result: ReturnType<typeof parseRecipe> | null;
 };
 type StartedRun = OnboardingRun & { sandboxId: string };
@@ -542,7 +541,8 @@ const deferMainRecheck = (detail: OnboardingDetail): Change => ({ detail: { ...d
 const canRecheckMain = (row: RepoSettingsRow, detail: OnboardingDetail) =>
   detail.recheckMain && !detail.run && row.onboarding_state !== "analyzing";
 
-const sameMainState = (current: OnboardingDetail, observed: OnboardingDetail) =>
+const sameMainDetail = (current: OnboardingDetail, observed: OnboardingDetail) =>
+  current.reviewerProbePolicy?.phase === observed.reviewerProbePolicy?.phase &&
   current.recheckMain === observed.recheckMain && current.recipeSource === observed.recipeSource &&
   isDeepStrictEqual(current.recipe, observed.recipe) && isDeepStrictEqual(current.failure, observed.failure) &&
   isDeepStrictEqual(current.run, observed.run) && isDeepStrictEqual(current.rebuild, observed.rebuild);
@@ -564,11 +564,12 @@ async function readMainRecipe(repo: string): Promise<MainRecipeRead["result"]> {
   return parsed.ok ? parsed : { ok: false, error: `main's ${RECIPE_PATH} is not a valid recipe: ${parsed.error}` };
 }
 
-function applyMainRead(request: OnboardingRequest, { kind, observed, result }: MainRecipeRead, reason: string) {
+function applyMainRead(observedRow: RepoSettingsRow, { kind, result }: MainRecipeRead, reason: string) {
+  const observed = parseDetail(observedRow.onboarding_detail);
   const sameContentPush = kind === "push" && result?.ok === true && observed.recipeSource === "committed" &&
     observed.recipe !== undefined && recipeHash(result.recipe) === recipeHash(observed.recipe);
-  return update(request.repo, (row, current) => {
-    const unchanged = sameMainState(current, observed);
+  return update(observedRow.repo, (row, current) => {
+    const unchanged = row.onboarding_state === observedRow.onboarding_state && sameMainDetail(current, observed);
     if (kind === "recheck") {
       if (!canRecheckMain(row, current) || !unchanged) return null;
     } else {
@@ -591,7 +592,20 @@ function applyMainRead(request: OnboardingRequest, { kind, observed, result }: M
     }
     if (kind === "recheck") return { detail };
     return rebuildChange(row, detail, reason) ?? (current.recheckMain ? { detail } : null);
-  }, request);
+  }, observedRow);
+}
+
+const githubRepoNameSchema = z.templateLiteral([z.string(), "/", z.string()]);
+
+async function pushChangesRecipe(repo: string, { files, truncated, before, after }: RepoPushDetail) {
+  if (files.includes(RECIPE_PATH)) return true;
+  if (!truncated) return false;
+  if (!before || !after) return true;
+  if (before === after) return false;
+  const name = githubRepoNameSchema.parse(repo);
+  const blobAt = (commit: string) => /^0+$/.test(commit) ? null : github.fileShaAt(name, RECIPE_PATH, commit);
+  const [oldBlob, newBlob] = await Promise.all([blobAt(before), blobAt(after)]);
+  return oldBlob !== newBlob;
 }
 
 /**
@@ -602,21 +616,21 @@ export async function repoPushed(push: RepoPushDetail) {
   const [row] = await db.select().from(repoSettings).where(sql`lower(${repoSettings.repo}) = lower(${push.repo})`);
   if (!row?.onboarding_state) return { repo: push.repo, skipped: "not onboarded" };
   const detail = parseDetail(row.onboarding_detail);
-  const recipeChanged = push.truncated || push.files.includes(RECIPE_PATH);
+  const recipeChanged = await pushChangesRecipe(row.repo, push);
   if (detail.run?.kind === "agent") {
     if (!recipeChanged) return { repo: row.repo, skipped: "the onboarding agent is still running" };
     const queued = await update(row.repo, (_row, current) => deferMainRecheck(current), row);
     return queued ? { repo: row.repo, deferred: "main will be checked after the onboarding agent ends" }
       : { repo: row.repo, skipped: "a newer onboarding was requested" };
   }
+  const partialReason = push.truncated ? "a push to main changed more than the factory can list" : undefined;
   if (!recipeChanged) {
-    if (!detail.recipe || !warmKeyTouched(detail.recipe, push.files)) return { repo: row.repo, skipped: "nothing the warm image depends on changed" };
-    return requestRebuild(row.repo, "dependencies changed on main");
+    if (!detail.recipe || (!push.truncated && !warmKeyTouched(detail.recipe, push.files))) return { repo: row.repo, skipped: "nothing the warm image depends on changed" };
+    return requestRebuild(row.repo, partialReason ?? "dependencies changed on main");
   }
 
-  const reason = push.truncated ? "a push to main changed more than the factory can list" : "the recipe changed on main";
   const result = await readMainRecipe(row.repo);
-  const updated = await applyMainRead(row, { kind: "push", observed: detail, result }, reason);
+  const updated = await applyMainRead(row, { kind: "push", result }, partialReason ?? "the recipe changed on main");
   if (!updated) return { repo: row.repo, skipped: result === null && !detail.recipe ? "no recipe yet" : "the main recipe no longer applies" };
   if (updated.onboarding_detail.run?.kind === "agent") return { repo: row.repo, deferred: "main will be checked after the onboarding agent ends" };
   if (result?.ok === false) {
@@ -627,9 +641,9 @@ export async function repoPushed(push: RepoPushDetail) {
   return { repo: row.repo, state: updated.onboarding_state, builds: await startBuilds() };
 }
 
-async function recheckMainRecipe(row: RepoSettingsRow, detail: OnboardingDetail) {
+async function recheckMainRecipe(row: RepoSettingsRow) {
   const result = await readMainRecipe(row.repo);
-  const updated = await applyMainRead(row, { kind: "recheck", observed: detail, result }, "the recipe changed on main");
+  const updated = await applyMainRead(row, { kind: "recheck", result }, "the recipe changed on main");
   if (!result) return;
   if (!updated) return { repo: row.repo, skipped: "the main recipe no longer applies" };
   if (!result.ok) {
@@ -754,7 +768,7 @@ export async function advanceOnboarding({ only }: { only?: readonly string[] } =
     const detail = parseDetail(row.onboarding_detail);
     if (canRecheckMain(row, detail)) {
       try {
-        const outcome = await recheckMainRecipe(row, detail);
+        const outcome = await recheckMainRecipe(row);
         if (outcome) results.push(outcome);
       } catch (error) {
         results.push({ repo: row.repo, error: message(error) });

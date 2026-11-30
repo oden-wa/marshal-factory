@@ -192,7 +192,7 @@ export async function writeRepository(database: Db, choice: RepositoryChoice, by
       autonomy: choice.autonomy,
       required_reviewers: [...new Set(choice.requiredReviewers)],
       onboarding_detail: sql`(
-        case when ${repoSettings.onboarding_state} = 'analyzing'
+        case when ${repoSettings.onboarding_state} in ('analyzing', 'failed')
           or ${repoSettings.onboarding_detail} ?| array['reviewerProbePolicy', 'reviewerProbe', 'bugbotProbe']
           or (${repoSettings.onboarding_state} in ('needs_input', 'building', 'rebuilding', 'ready')
             and jsonb_typeof(${repoSettings.onboarding_detail}->'recipe') = 'object')

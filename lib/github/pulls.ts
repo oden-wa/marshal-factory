@@ -60,6 +60,7 @@ const fileSchema = z.object({
   additions: z.number(),
   deletions: z.number(),
 });
+const shaSchema = z.object({ sha: z.string().min(1) });
 
 const checkRunSchema = z.object({
   name: z.string(),
@@ -477,6 +478,14 @@ export function pullsClient({ api, tokens }: { api: string; tokens: TokenSource 
       const { status, json } = await request(repo, "GET", `/repos/${repo}/contents/${path}?ref=${encodeURIComponent(ref)}`, { allow: [404] });
       if (status === 404) return null;
       return Buffer.from(z.object({ content: z.string() }).parse(json).content, "base64").toString("utf8");
+    },
+
+    async fileShaAt(repo: RepoName, path: string, commit: string): Promise<string | null> {
+      const ref = encodeURIComponent(commit);
+      const { status, json } = await request(repo, "GET", `/repos/${repo}/contents/${path}?ref=${ref}`, { allow: [404] });
+      if (status !== 404) return shaSchema.parse(json).sha;
+      shaSchema.parse((await request(repo, "GET", `/repos/${repo}/git/commits/${ref}`)).json);
+      return null;
     },
 
     async pullFiles(url: string): Promise<ChangedFile[]> {
