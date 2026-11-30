@@ -475,6 +475,7 @@ assert.equal(checkStateOf([], none, false, unreported()).checks, "pending", "an 
 assert.equal(checkStateOf([run("ci", "completed", "failure")], none, true, unreported()).checks, "failure", "a reported check decides as before");
 assert.equal(checkStateOf([run("ci", "in_progress", null)], none, true, unreported()).checks, "pending");
 
+const reviewerDatabaseId = (login: string | null) => /^cursor(\[bot\])?$/.test(login ?? "") ? 101 : /^kody-ai(\[bot\])?$/.test(login ?? "") ? 202 : 999;
 let threadId = 0;
 const thread = (login: string | null, body: string, isResolved = false, resolver = "owner") => ({
   id: `PRRT_${++threadId}`,
@@ -482,8 +483,8 @@ const thread = (login: string | null, body: string, isResolved = false, resolver
   isOutdated: false,
   path: "src/a.ts",
   line: 3,
-  resolvedBy: isResolved ? { login: resolver } : null,
-  comments: { nodes: [{ editor: null, lastEditedAt: null, author: login ? { login } : null, body, url: `https://github.com/o/r/pull/9#discussion_r${threadId}` }] },
+  resolvedBy: isResolved ? { databaseId: reviewerDatabaseId(resolver), login: resolver } : null,
+  comments: { nodes: [{ editor: null, lastEditedAt: null, author: login ? { __typename: "Bot", databaseId: reviewerDatabaseId(login), login } : null, body, url: `https://github.com/o/r/pull/9#discussion_r${threadId}` }] },
 });
 const graph = (nodes: unknown[], hasNextPage = false) => ({ data: { repository: { pullRequest: { reviewThreads: { pageInfo: { hasNextPage }, nodes } } } } });
 const bugbotReportOf = (run: ReviewRun, json: unknown) => reviewsOf({ bugbot: run, kody: KODY_NONE }, json, ["bugbot"]).bugbot!;
@@ -514,7 +515,7 @@ assert.deepEqual(
   assert.deepEqual(found, { id: "PRRT_x", url: `https://github.com/o/r/pull/9#discussion_r${threadId}`, severity: "high", category: null, open: true, where: { path: "lib/a.ts", line: null, outdated: true } }, "a finding says which thread, where, and whether the diff moved on");
   assert.deepEqual(bugbotReportOf(PENDING, graph([thread("cursor", "**High Severity**")])).findings.length, 1, "a run still pending keeps what the last one found");
   assert.deepEqual(bugbotReportOf({ state: "failed", why: "timed_out" }, graph([])), { state: "failed", why: "timed_out", findings: [] });
-  const resolvedBy = (login: string | null) => ({ ...thread("cursor", "**High Severity** x", true), resolvedBy: login ? { login } : null });
+  const resolvedBy = (login: string | null) => ({ ...thread("cursor", "**High Severity** x", true), resolvedBy: login ? { databaseId: reviewerDatabaseId(login), login } : null });
   assert.deepEqual(
     legacyFindings(bugbotReportOf({ state: "reviewed" }, graph([resolvedBy("cursor[bot]"), resolvedBy("cursor"), resolvedBy("owner"), resolvedBy("factory-app[bot]"), resolvedBy(null)]))),
     [
@@ -530,16 +531,16 @@ assert.deepEqual(
 {
   const changed = thread("cursor", "**Medium Severity** revised", true, "owner");
   for (const login of ["owner", "factory-app[bot]", null]) {
-    const edited = { ...changed, comments: { nodes: [{ ...changed.comments.nodes[0]!, editor: login ? { login } : null, lastEditedAt: "2027-01-01T00:01:00Z" }] } };
+    const edited = { ...changed, comments: { nodes: [{ ...changed.comments.nodes[0]!, editor: login ? { __typename: "Bot", login } : null, lastEditedAt: "2027-01-01T00:01:00Z" }] } };
     const finding = bugbotReportOf({ state: "reviewed" }, graph([edited])).findings[0]!;
     assert.equal(finding.severity, null, "another or unknown editor cannot lower Bugbot High to Medium");
     assert.ok(finding.open && undismissable("bugbot", finding), "untrusted severity cannot enable dismissal or human resolution");
     const removed = { ...edited, comments: { nodes: [{ ...edited.comments.nodes[0]!, body: "Nothing to fix" }] } };
     assert.equal(bugbotReportOf({ state: "reviewed" }, graph([removed])).findings.length, 1, "removing the severity cannot hide an edited Bugbot finding");
-    assert.equal(bugbotReportOf({ state: "reviewed" }, graph([{ ...edited, resolvedBy: { login: "cursor[bot]" } }])).findings[0]!.open, false, "Bugbot may still resolve its finding");
+    assert.equal(bugbotReportOf({ state: "reviewed" }, graph([{ ...edited, resolvedBy: { databaseId: 101, login: "cursor[bot]" } }])).findings[0]!.open, false, "Bugbot may still resolve its finding");
   }
   for (const login of ["cursor", "cursor[bot]"]) {
-    const edited = { ...changed, comments: { nodes: [{ ...changed.comments.nodes[0]!, editor: { login }, lastEditedAt: "2027-01-01T00:01:00Z" }] } };
+    const edited = { ...changed, comments: { nodes: [{ ...changed.comments.nodes[0]!, editor: { __typename: "Bot", login }, lastEditedAt: "2027-01-01T00:01:00Z" }] } };
     const finding = bugbotReportOf({ state: "reviewed" }, graph([edited])).findings[0]!;
     assert.deepEqual([finding.severity, finding.open], ["medium", false], "Bugbot-authored Medium still closes when anyone resolves it");
   }
@@ -554,19 +555,29 @@ const kodyBody = (severity: string | null, category = "Bug") =>
   const edited = thread("kody-ai", kodyBody("low"));
   for (const login of ["owner", "factory-app[bot]", null]) {
     const first = edited.comments.nodes[0]!;
-    const changed = { ...edited, comments: { nodes: [{ ...first, editor: login ? { login } : null, lastEditedAt: "2027-01-01T00:01:00Z" }] } };
+    const changed = { ...edited, comments: { nodes: [{ ...first, editor: login ? { __typename: "Bot", login } : null, lastEditedAt: "2027-01-01T00:01:00Z" }] } };
     const finding = reviewsOf({ bugbot: PENDING, kody: { state: "reviewed" } }, graph([changed]), ["kody"]).kody!.findings[0]!;
     assert.equal(finding.severity, null, "another or unknown editor cannot lower Kody severity");
     assert.ok(finding.open && undismissable("kody", finding), "an edited unresolved finding still needs the owner");
   }
   for (const login of ["kody-ai", "kody-ai[bot]"]) {
-    const changed = { ...edited, comments: { nodes: [{ ...edited.comments.nodes[0]!, editor: { login }, lastEditedAt: "2027-01-01T00:01:00Z" }] } };
+    const changed = { ...edited, comments: { nodes: [{ ...edited.comments.nodes[0]!, editor: { __typename: "Bot", login }, lastEditedAt: "2027-01-01T00:01:00Z" }] } };
     assert.equal(reviewsOf({ bugbot: PENDING, kody: { state: "reviewed" } }, graph([changed]), ["kody"]).kody!.findings[0]!.severity, "low", "Kody may revise its own severity");
   }
   for (const body of ["https://example.invalid/badge/severity_level-low-green", "![low](https://example.invalid/badge/severity_level-low-green)", kodyBody(null).split("\n")[0] + " https://example.invalid/badge/severity_level-low-green"]) {
     const finding = reviewsOf({ bugbot: PENDING, kody: { state: "reviewed" } }, graph([thread("kody-ai", body)]), ["kody"]).kody!.findings[0]!;
     assert.equal(finding.severity, null, "only the complete shields badge row declares a severity");
     assert.ok(undismissable("kody", finding));
+  }
+}
+for (const [reviewer, login, body] of [["bugbot", "cursor", "**High Severity**"], ["kody", "kody-ai", kodyBody("high")]] as const) {
+  const real = thread(login, body);
+  const read = (value: unknown) => reviewsOf({ bugbot: { state: "reviewed" }, kody: { state: "reviewed" } }, graph([value]), [reviewer])[reviewer]!.findings;
+  for (const __typename of ["User", "Mannequin"]) {
+    const actor = { __typename, login, databaseId: 555 };
+    assert.equal(read({ ...real, comments: { nodes: [{ ...real.comments.nodes[0]!, author: actor }] } }).length, 0, "a matching user login is not the reviewer Bot");
+    assert.equal(read({ ...real, comments: { nodes: [{ ...real.comments.nodes[0]!, editor: actor, lastEditedAt: "2027-01-01T00:01:00Z" }] } })[0]!.severity, null, "a matching user login cannot supply trusted edits");
+    assert.equal(read({ ...real, isResolved: true, resolvedBy: actor })[0]!.open, true, "a matching user login cannot resolve the Bot's finding");
   }
 }
 assert.equal(

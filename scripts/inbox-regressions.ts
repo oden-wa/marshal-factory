@@ -227,7 +227,7 @@ const server = await serve(0, async (request) => {
   if (/^\/repos\/[^/]+\/[^/]+\/branches\/main$/.test(path)) return Response.json({ message: "Resource not accessible by integration" }, { status: 403 });
   if (/^\/repos\/[^/]+\/[^/]+\/rules\/branches\/main$/.test(path)) return Response.json({ message: "Not Found" }, { status: 404 });
   if (path === "/graphql") {
-    const finding = { id: "PRRT_1", isResolved: false, isOutdated: false, path: "src/a.ts", line: 3, resolvedBy: null, comments: { nodes: [{ editor: null, lastEditedAt: null, author: { login: "cursor" }, body: "**High Severity** bug", url: "https://github.com/o/r/pull/1#discussion_r1" }] } };
+    const finding = { id: "PRRT_1", isResolved: false, isOutdated: false, path: "src/a.ts", line: 3, resolvedBy: null, comments: { nodes: [{ editor: null, lastEditedAt: null, author: { __typename: "Bot", databaseId: 101, login: "cursor" }, body: "**High Severity** bug", url: "https://github.com/o/r/pull/1#discussion_r1" }] } };
     const n = (body.variables as { number?: number } | undefined)?.number ?? 0;
     const nodes = pulls.get(keyOf(REPO, n))?.threads ?? [finding];
     return Response.json({ data: { repository: { pullRequest: { reviewThreads: { pageInfo: { hasNextPage: false }, nodes } } } } });
@@ -376,7 +376,7 @@ try {
   const KODY = await job("KODY", {}, { number: 43, kody: "failure" });
   assert.deepEqual(await approveMerge((await row(KODY)).id, { actor: OWNER, headSha: "h43", via: "inbox" }), { merged: "merge-43" }, "a required reviewer that failed, or never ran, does not block the owner");
 
-  const thread = (r: number, login: string, body: string) => ({ id: `PRRT_${r}`, isResolved: false, isOutdated: false, path: "src/list.tsx", line: 2, resolvedBy: null, comments: { nodes: [{ editor: null, lastEditedAt: null, author: { login }, body, url: `${prUrl(44)}#discussion_r${r}` }] } });
+  const thread = (r: number, login: string, body: string) => ({ id: `PRRT_${r}`, isResolved: false, isOutdated: false, path: "src/list.tsx", line: 2, resolvedBy: null, comments: { nodes: [{ editor: null, lastEditedAt: null, author: { __typename: "Bot", databaseId: login.startsWith("cursor") ? 101 : 202, login }, body, url: `${prUrl(44)}#discussion_r${r}` }] } });
   const bugbotMedium = thread(441, "cursor", "**Medium Severity** bug");
   const kodyMedium = thread(442, "kody-ai", "![kody code-review](https://img.shields.io/badge/kody-code--review-green) ![Bug](https://img.shields.io/badge/Bug-blue) ![medium](https://img.shields.io/badge/severity_level-medium-red)\n\n<!-- kody-codereview -->\n\nx");
   const dismissing: AssessmentInput = {

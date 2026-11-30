@@ -215,6 +215,8 @@ const KODY_SEVERITY = new RegExp(
 );
 const TOO_MANY_THREADS = "レビューのスレッドが 100 件を超え、指摘を数えきれません";
 
+const actorSchema = z.object({ __typename: z.string(), login: z.string(), databaseId: z.number().nullable().optional() }).nullable();
+
 const threadsSchema = z.object({
   data: z.object({
     repository: z.object({
@@ -228,8 +230,8 @@ const threadsSchema = z.object({
               isOutdated: z.boolean(),
               path: z.string(),
               line: z.number().nullable(),
-              resolvedBy: z.object({ login: z.string() }).nullable(),
-              comments: z.object({ nodes: z.array(z.object({ author: z.object({ login: z.string() }).nullable(), editor: z.object({ login: z.string() }).nullable(), lastEditedAt: z.iso.datetime().nullable(), body: z.string(), url: z.string() })) }),
+              resolvedBy: z.object({ login: z.string(), databaseId: z.number().nullable() }).nullable(),
+              comments: z.object({ nodes: z.array(z.object({ author: actorSchema, editor: actorSchema, lastEditedAt: z.iso.datetime().nullable(), body: z.string(), url: z.string() })) }),
             }),
           ),
         }),
@@ -240,29 +242,34 @@ const threadsSchema = z.object({
 
 type Thread = z.infer<typeof threadsSchema>["data"]["repository"]["pullRequest"]["reviewThreads"]["nodes"][number];
 
+const isBugbotActor = (actor: z.infer<typeof actorSchema> | undefined) => actor?.__typename === "Bot" && BUGBOT_LOGIN.test(actor.login);
+const isKodyActor = (actor: z.infer<typeof actorSchema> | undefined) => actor?.__typename === "Bot" && KODY_LOGIN.test(actor.login);
+
 const whereOf = (thread: Thread) => ({ path: thread.path, line: thread.line, outdated: thread.isOutdated });
 
 function bugbotFindingOf(thread: Thread): ReviewFinding | null {
   const first = thread.comments.nodes[0];
-  if (!first || !BUGBOT_LOGIN.test(first.author?.login ?? "")) return null;
-  const trusted = first.editor ? BUGBOT_LOGIN.test(first.editor.login) : first.lastEditedAt === null;
+  if (!first || !isBugbotActor(first.author)) return null;
+  const trusted = first.editor ? isBugbotActor(first.editor) : first.lastEditedAt === null;
   const severity = trusted ? (SEVERITY.exec(first.body)?.[1]?.toLowerCase() as Severity | undefined) ?? null : null;
   if (trusted && severity === null) return null;
-  const resolved = thread.isResolved && ((severity !== null && severity !== "high") || BUGBOT_LOGIN.test(thread.resolvedBy?.login ?? ""));
+  const resolvedByBot = first.author?.databaseId != null && first.author.databaseId === thread.resolvedBy?.databaseId;
+  const resolved = thread.isResolved && ((severity !== null && severity !== "high") || resolvedByBot);
   return { id: thread.id, url: first.url, severity, category: null, open: !resolved, where: whereOf(thread) };
 }
 
 function kodyFindingOf(thread: Thread): ReviewFinding | null {
   const first = thread.comments.nodes[0];
-  if (!first || !KODY_LOGIN.test(first.author?.login ?? "")) return null;
-  const trusted = first.editor ? KODY_LOGIN.test(first.editor.login) : first.lastEditedAt === null;
+  if (!first || !isKodyActor(first.author)) return null;
+  const trusted = first.editor ? isKodyActor(first.editor) : first.lastEditedAt === null;
   const badges = trusted ? first.body.split("\n", 1)[0] : "";
+  const resolvedByBot = first.author?.databaseId != null && first.author.databaseId === thread.resolvedBy?.databaseId;
   return {
     id: thread.id,
     url: first.url,
     severity: (KODY_SEVERITY.exec(badges)?.[1] as Severity | undefined) ?? null,
     category: KODY_CATEGORY.exec(badges)?.[1] ?? null,
-    open: !(thread.isResolved && KODY_LOGIN.test(thread.resolvedBy?.login ?? "")),
+    open: !(thread.isResolved && resolvedByBot),
     where: whereOf(thread),
   };
 }
@@ -286,7 +293,7 @@ export function reviewsOf(runs: Record<Reviewer, ReviewRun>, threadsJson: unknow
 const THREADS_QUERY = `query($owner: String!, $name: String!, $number: Int!) {
   repository(owner: $owner, name: $name) {
     pullRequest(number: $number) {
-      reviewThreads(first: 100) { pageInfo { hasNextPage } nodes { id isResolved isOutdated path line resolvedBy { login } comments(first: 1) { nodes { author { login } editor { login } lastEditedAt body url } } } }
+      reviewThreads(first: 100) { pageInfo { hasNextPage } nodes { id isResolved isOutdated path line resolvedBy { login databaseId } comments(first: 1) { nodes { author { __typename login ... on Bot { databaseId } } editor { __typename login } lastEditedAt body url } } } }
     }
   }
 }`;
