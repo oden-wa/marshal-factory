@@ -545,7 +545,7 @@ const canRecheckMain = (row: RepoSettingsRow, detail: OnboardingDetail) =>
 const sameMainState = (current: OnboardingDetail, observed: OnboardingDetail) =>
   current.recheckMain === observed.recheckMain && current.recipeSource === observed.recipeSource &&
   isDeepStrictEqual(current.recipe, observed.recipe) && isDeepStrictEqual(current.failure, observed.failure) &&
-  isDeepStrictEqual(current.run, observed.run);
+  isDeepStrictEqual(current.run, observed.run) && isDeepStrictEqual(current.rebuild, observed.rebuild);
 
 function rebuildChange(row: RepoSettingsRow, detail: OnboardingDetail, reason: string): Change | null {
   if (!detail.recipe) return null;
@@ -565,27 +565,31 @@ async function readMainRecipe(repo: string): Promise<MainRecipeRead["result"]> {
 }
 
 function applyMainRead(request: OnboardingRequest, { kind, observed, result }: MainRecipeRead, reason: string) {
+  const sameContentPush = kind === "push" && result?.ok === true && observed.recipeSource === "committed" &&
+    observed.recipe !== undefined && recipeHash(result.recipe) === recipeHash(observed.recipe);
   return update(request.repo, (row, current) => {
+    const unchanged = sameMainState(current, observed);
     if (kind === "recheck") {
-      if (!canRecheckMain(row, current) || !sameMainState(current, observed)) return null;
+      if (!canRecheckMain(row, current) || !unchanged) return null;
     } else {
       if (current.run?.kind === "agent") return deferMainRecheck(current);
-      const unchanged = result?.ok ? isDeepStrictEqual(current.failure, observed.failure) : sameMainState(current, observed);
-      if (!unchanged) throw new Error("onboarding changed while reading main; retry the push");
+      const applies = sameContentPush ? isDeepStrictEqual(current.failure, observed.failure) : unchanged;
+      if (!applies) throw new Error("onboarding changed while reading main; retry the push");
     }
 
-    const detail = { ...current, recheckMain: undefined };
+    const detail = unchanged ? { ...current, recheckMain: undefined } : current;
     if (result?.ok) {
-      const replace = kind === "recheck" || !observed.recipe || observed.recipeSource !== "committed" || recipeHash(result.recipe) !== recipeHash(observed.recipe);
       return rebuildChange(row, {
         ...detail,
-        ...(replace && { recipe: result.recipe, recipeSource: "committed" }),
+        ...(!sameContentPush && { recipe: result.recipe, recipeSource: "committed" }),
         failure: undefined,
         reviewerProbePolicy: reviewerPolicyAfterRecipe(detail),
-      }, replace ? "the recipe changed on main" : reason);
+      }, sameContentPush ? reason : "the recipe changed on main");
+    }
+    if (result) {
+      return failedChange(row.onboarding_state, kind === "recheck" ? { ...detail, rebuild: undefined } : detail, result.error);
     }
     if (kind === "recheck") return { detail };
-    if (result) return failedChange(row.onboarding_state, detail, result.error);
     return rebuildChange(row, detail, reason) ?? (current.recheckMain ? { detail } : null);
   }, request);
 }
@@ -626,7 +630,13 @@ export async function repoPushed(push: RepoPushDetail) {
 async function recheckMainRecipe(row: RepoSettingsRow, detail: OnboardingDetail) {
   const result = await readMainRecipe(row.repo);
   const updated = await applyMainRead(row, { kind: "recheck", observed: detail, result }, "the recipe changed on main");
-  if (result?.ok) return updated ? { repo: row.repo, state: updated.onboarding_state } : { repo: row.repo, skipped: "the main recipe no longer applies" };
+  if (!result) return;
+  if (!updated) return { repo: row.repo, skipped: "the main recipe no longer applies" };
+  if (!result.ok) {
+    log("onboarding:failed", { repo: row.repo, reason: result.error });
+    return { repo: row.repo, failed: result.error };
+  }
+  return { repo: row.repo, state: updated.onboarding_state };
 }
 
 /**
