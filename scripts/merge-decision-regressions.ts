@@ -319,9 +319,14 @@ assert.equal(checkStateOf([run("ci", "completed", "success"), run("lint", "compl
 assert.equal(checkStateOf([run("ci", "completed", "skipped")], { state: "failure", total_count: 1 }).checks, "failure", "a failed commit status counts");
 assert.equal(checkStateOf([], { state: "success", total_count: 2 }).checks, "success", "statuses alone are enough");
 assert.deepEqual(checkStateOf([run("Cursor Bugbot", "in_progress", null)], { state: "success", total_count: 1 }), { checks: "success", reviewRuns: NO_REVIEWS });
+const partialKody = checkStateOf([run("ci", "completed", "success"), kody("completed", "success")], none, true, undefined, { runs: [], complete: false });
+assert.equal(partialKody.checks, "success", "unread optional Kody history does not block complete CI");
+assert.equal(partialKody.reviewRuns.kody.state, "pending", "required Kody still waits for complete history");
 const GRACE = 5 * 60_000;
 const unreported = (over: { pushedAt?: number; required?: string[] } = {}) => ({ pushedAt: NOW - GRACE, now: NOW, graceMs: GRACE, required: [], ...over });
 assert.equal(checkStateOf([], none, true, unreported()).checks, "none", "nothing reported past the grace period, nothing required: no CI");
+assert.equal(checkStateOf([kody("completed", "success")], none, true, unreported({ required: ["Kody Code Review"] }), { runs: [], complete: false }).checks, "pending", "branch-required Kody cannot pass with unread history");
+assert.equal(checkStateOf([kody("completed", "success")], none, true, unreported(), { runs: [], complete: false }).checks, "none", "optional Kody with unread history does not invent CI");
 assert.equal(checkStateOf([run("Cursor Bugbot", "completed", "success")], none, true, unreported()).checks, "none", "Bugbot alone is no CI");
 assert.equal(checkStateOf([kody("completed", "success")], none, true, unreported()).checks, "none", "nor is Kody");
 for (const older of ["failure", "skipped"]) {
@@ -459,6 +464,13 @@ const stub = await serve(0, async (request) => {
     const all = url.searchParams.get("filter") === "all" && url.searchParams.get("check_name") === "Kody Code Review";
     return Response.json({ total_count: all ? 101 : 2, check_runs: all ? (page === 1 ? Array.from({ length: 100 }, () => kody("completed", "success")) : [kody("completed", "skipped", "2027-01-01T00:01:00Z")]) : [kody("completed", "success"), run("ci", "completed", "success")] });
   }
+  if (/^\/repos\/o\/r\/commits\/kody-(missing|error)\/check-runs$/.test(url.pathname)) {
+    if (url.searchParams.get("filter") === "all") {
+      return url.pathname.includes("error") ? Response.json({ message: "unavailable" }, { status: 500 }) : Response.json({ total_count: 2, check_runs: [] });
+    }
+    return Response.json({ total_count: 2, check_runs: [kody("completed", "success"), run("ci", "completed", "success")] });
+  }
+  if (/^\/repos\/o\/r\/commits\/kody-(missing|error)\/status$/.test(url.pathname)) return Response.json({ state: "success", total_count: 0, statuses: [] });
   if (url.pathname === "/repos/o/r/commits/kody-order/status") return Response.json({ state: "success", total_count: 0, statuses: [] });
   if (url.pathname === "/repos/o/r/commits/h12/check-runs") return Response.json({ total_count: 0, check_runs: [] });
   // Heads nothing reported on: an old commit, a fresh one, and old ones whose base requires checks.
@@ -491,6 +503,11 @@ try {
   assert.equal(files.length, 103, "files page until a short page");
   assert.deepEqual(files[0], { path: "f0.ts", additions: 1, deletions: 2 });
   assert.deepEqual(await client.checkState("o/r", "h9"), { checks: "success", reviewRuns: NO_REVIEWS });
+  for (const sha of ["kody-missing", "kody-error"]) {
+    const state = await client.checkState("o/r", sha);
+    assert.equal(state.checks, "success", "Kody history errors and missing pages do not replace ordinary CI results");
+    assert.equal(state.reviewRuns.kody.state, "pending", "Kody history errors and missing pages cannot pass its review");
+  }
   const ordered = await client.checkState("o/r", "kody-order");
   assert.equal(ordered.reviewRuns.kody.state, "skipped", "all Kody history pages are read even when GitHub's latest filter hides the newer start");
   assert.equal(ordered.checks, "success", "ordinary CI keeps GitHub's latest results while Kody history is read separately");
