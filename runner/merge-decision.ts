@@ -198,7 +198,12 @@ export async function decideMerges({ now = Date.now(), only }: { now?: number; o
         }
       }
       await syncComments(job, current);
-      if (result.startKody && result.headSha) await github.startKodyReview(job.pr_url!, result.headSha);
+      if (result.startKody && result.headSha) {
+        const latest = await github.pullDetail(job.pr_url!);
+        if (latest.state === "open" && latest.headSha === result.headSha && latest.baseRef === latest.defaultBranch) {
+          await github.startKodyReview(job.pr_url!, result.headSha);
+        }
+      }
     } catch (error) {
       errors.push({ key: job.key, error: error instanceof Error ? error.message : String(error) });
     }

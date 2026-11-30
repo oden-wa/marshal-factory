@@ -438,9 +438,10 @@ assert.equal(
 }
 
 const seen: string[] = [];
-const comments: { id: number; body: string; user: { type: string } }[] = [];
+const comments: { id: number; node_id: string; body: string; user: { type: string } }[] = [];
+let authorshipError = false;
 const filePage = (n: number, from: number) => Array.from({ length: n }, (_, i) => ({ filename: `f${from + i}.ts`, additions: 1, deletions: 2 }));
-const crowded = Array.from({ length: 100 }, (_, i) => ({ id: 1000 + i, body: "looks good", user: { type: "User" } }));
+const crowded = Array.from({ length: 100 }, (_, i) => ({ id: 1000 + i, node_id: `crowded-${i}`, body: "looks good", user: { type: "User" } }));
 const stub = await serve(0, async (request) => {
   const url = new URL(request.url);
   seen.push(`${request.method} ${url.pathname}${url.search}`);
@@ -448,7 +449,7 @@ const stub = await serve(0, async (request) => {
   if (url.pathname === "/repos/o/r/issues/9/comments") {
     if (request.method === "GET") return Response.json(comments);
     const { body } = (await request.json()) as { body: string };
-    comments.push({ id: comments.length + 1, body, user: { type: "Bot" } });
+    comments.push({ id: comments.length + 1, node_id: `owned-${comments.length + 1}`, body, user: { type: "Bot" } });
     return Response.json({ id: comments.length }, { status: 201 });
   }
   if (url.pathname === "/repos/o/r/issues/12/comments") return Response.json(crowded);
@@ -490,7 +491,8 @@ const stub = await serve(0, async (request) => {
     return Response.json({ state: "failure", total_count: 101, statuses: page === 1 ? statuses : [{ context: "ci/late", state: "failure" }] });
   }
   if (url.pathname === "/graphql") {
-    const body = (await request.json()) as { variables: { number: number } };
+    const body = (await request.json()) as { variables: { number?: number; ids?: string[] } };
+    if (body.variables.ids) return Response.json(authorshipError ? { errors: [{ message: "authorship unavailable" }] } : { data: { nodes: body.variables.ids.map((id) => ({ id, viewerDidAuthor: id.startsWith("owned-") })) } });
     if (body.variables.number === 10) return Response.json({ errors: [{ message: "Something went wrong" }] });
     return Response.json(graph([thread("cursor", "**High Severity**")]));
   }
@@ -530,13 +532,18 @@ try {
   assert.equal(seen.length, asked, "asks GitHub nothing");
 
   const marker = "<!-- marshal-factory:kody-start-review h9 -->";
-  const pasted = { id: 900, body: `@kody start-review\n\n${marker}`, user: { type: "User" } };
-  const quoted = { id: 901, body: `> ${marker}\n\nOn it.`, user: { type: "Bot" } };
-  comments.push(pasted, quoted);
-  assert.equal(await client.startKodyReview("https://github.com/o/r/pull/9", "h9"), "created", "a person's copy and a bot's quote of the marker are not ours");
+  const pasted = { id: 900, node_id: "person", body: `@kody start-review\n\n${marker}`, user: { type: "User" } };
+  const quoted = { id: 901, node_id: "quoted", body: `> ${marker}\n\nOn it.`, user: { type: "Bot" } };
+  const foreign = { id: 902, node_id: "foreign-bot", body: pasted.body, user: { type: "Bot" } };
+  comments.push(pasted, quoted, foreign);
+  assert.equal(await client.startKodyReview("https://github.com/o/r/pull/9", "h9"), "created", "a person's copy, a bot's quote and another bot's exact copy are not ours");
   assert.equal(await client.startKodyReview("https://github.com/o/r/pull/9", "h9"), "unchanged", "asking again for the same head posts nothing");
   assert.equal(await client.startKodyReview("https://github.com/o/r/pull/9", "h9b"), "created", "a new head is asked once more");
-  comments.splice(0, 2);
+  assert.deepEqual(comments.slice(0, 3), [pasted, quoted, foreign], "other authors' comments are left unchanged");
+  authorshipError = true;
+  await assert.rejects(client.startKodyReview("https://github.com/o/r/pull/9", "h9"), "unread authorship cannot authorize a write or suppress a request as already sent");
+  authorshipError = false;
+  comments.splice(0, 3);
   assert.equal(comments.length, 2);
   for (const { body } of comments) {
     assert.match(body, /^@kody start-review\n/, "Kody reads a command only at the start of the comment");
@@ -741,6 +748,28 @@ try {
   await decideMerges({ only: [KODY], now: at(72) + RECHECK_MS + 1 });
   assert.equal(kodyAsked.length, 1, "a repo that doesn't require Kody never asks it");
   assert.ok(calls.includes("reviews bugbot"), JSON.stringify(calls));
+
+  await db.update(repoSettings).set({ required_reviewers: ["kody"] }).where(eq(repoSettings.repo, KODY_REPO));
+  const readDetail = github.pullDetail;
+  const changedBeforeRequest = [{ headSha: "h2" }, { baseRef: "feature" }, { state: "closed" }] as const;
+  let lastRace = KODY;
+  for (const [i, change] of changedBeforeRequest.entries()) {
+    lastRace = await insert(`KODYRACE${i}`, { stage: "pr", pr_url: prUrl(20 + i), repo: KODY_REPO, merge_assessment: assessment() });
+    await verified(lastRace, "h1");
+    let reads = 0;
+    github.pullDetail = async (url) => {
+      const detail = await readDetail(url);
+      return ++reads === 1 ? detail : { ...detail, ...change };
+    };
+    const askedBefore: number = kodyAsked.length;
+    await decideMerges({ only: [lastRace], now: at(80) });
+    assert.equal(reads, 2, "the PR is checked again immediately before requesting Kody");
+    assert.equal(kodyAsked.length, askedBefore, "a changed head, changed base or closed PR receives no stale request");
+  }
+  github.pullDetail = readDetail;
+  const askedBefore: number = kodyAsked.length;
+  await decideMerges({ only: [lastRace], now: at(81) });
+  assert.equal(kodyAsked.length, askedBefore + 1, "the next eligible evaluation can request the current head");
 
   // A job that left pr meanwhile keeps no decision written for the old report.
   github.pullDetail = async (url) => {

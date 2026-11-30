@@ -364,18 +364,34 @@ export function pullsClient({ api, tokens }: { api: string; tokens: TokenSource 
 
   /**
    * Creates or edits the one comment on the PR that carries `marker`, so a decision is never posted
-   * twice. Ours is a bot's comment with the marker on a line of its own: a person quoting it, or a
-   * bot quoting it in a reply, is left alone. Past the pages it reads it can't tell, so it throws.
+   * twice. Ours is authored by the authenticated App and has the marker on a line of its own:
+   * other authors and quoted markers are left alone. Past the pages it reads it can't tell, so it throws.
    */
   async function upsertComment(url: string, marker: string, body: string): Promise<CommentWrite> {
     const { repo, number } = parsePullUrl(url);
     const commentSchema = z.array(
-      z.object({ id: z.number(), body: z.string().nullable().optional(), user: z.object({ type: z.string() }).nullable().optional() }),
+      z.object({ id: z.number(), node_id: z.string(), body: z.string().nullable().optional(), user: z.object({ type: z.string() }).nullable().optional() }),
     );
     for (let page = 1; page <= FILE_PAGES; page++) {
       const { json } = await request(repo, "GET", `/repos/${repo}/issues/${number}/comments?per_page=100&page=${page}`);
       const batch = commentSchema.parse(json);
-      const ours = batch.find((c) => c.user?.type === "Bot" && (c.body ?? "").split("\n").includes(marker));
+      const candidates = batch.filter((c) => c.user?.type === "Bot" && (c.body ?? "").split("\n").includes(marker));
+      let ours: (typeof batch)[number] | undefined;
+      if (candidates.length > 0) {
+        const { json } = await request(repo, "POST", "/graphql", {
+          body: {
+            query: "query($ids: [ID!]!) { nodes(ids: $ids) { ... on IssueComment { id viewerDidAuthor } } }",
+            variables: { ids: candidates.map((c) => c.node_id) },
+          },
+        });
+        const { data } = z.object({
+          errors: z.array(z.unknown()).max(0).optional(),
+          data: z.object({ nodes: z.array(z.object({ id: z.string(), viewerDidAuthor: z.boolean() })) }),
+        }).parse(json);
+        const authors = new Map(data.nodes.map((node) => [node.id, node.viewerDidAuthor]));
+        if (candidates.some((c) => !authors.has(c.node_id))) throw new Error("GitHub did not identify the comment authors");
+        ours = candidates.find((c) => authors.get(c.node_id));
+      }
       if (ours) {
         if (ours.body === body) return "unchanged";
         await request(repo, "PATCH", `/repos/${repo}/issues/comments/${ours.id}`, { body: { body } });
