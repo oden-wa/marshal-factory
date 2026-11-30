@@ -555,8 +555,11 @@ async function scheduleRebuild(repo: string, reason: string, main?: MainRecipeRe
         ...detail,
         missingSecrets,
         rebuild: { reason, at: onboardingRuntime.now().toISOString() },
-        ...(main && { reviewerProbePolicy: reviewerPolicyAfterRecipe(detail) }),
-        ...(main?.kind === "recheck" && { recheckMain: undefined }),
+        ...(main && {
+          failure: undefined,
+          recheckMain: undefined,
+          reviewerProbePolicy: reviewerPolicyAfterRecipe(detail),
+        }),
       },
     };
   }, main?.request);
