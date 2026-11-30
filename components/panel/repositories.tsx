@@ -193,8 +193,9 @@ function Detail({ entry, harnesses, panelTakesSecrets }: { entry: Entry; harness
   const [execution, setExecution] = useState<Execution | typeof SETTINGS_DEFAULT>(row.execution ?? SETTINGS_DEFAULT);
   const [autonomy, setAutonomy] = useState<Autonomy>(row.autonomy);
   const [requiredReviewers, setRequiredReviewers] = useState<Reviewer[]>(row.required_reviewers.filter(isReviewer));
+  const [expectedRequiredReviewers, setExpectedRequiredReviewers] = useState(row.required_reviewers);
   // A reviewer this build can't read, left by a newer one, still holds every pull request until a save drops it.
-  const unreadable = row.required_reviewers.filter((reviewer) => !isReviewer(reviewer));
+  const unreadable = expectedRequiredReviewers.filter((reviewer) => !isReviewer(reviewer));
   const unreadableNames = new Intl.ListFormat("en").format(unreadable);
   const [confirmingRemoval, setConfirmingRemoval] = useState(false);
   const [failure, setFailure] = useState<string | null>(null);
@@ -226,8 +227,8 @@ function Detail({ entry, harnesses, panelTakesSecrets }: { entry: Entry; harness
   };
 
   const save = () => {
-    run(() =>
-      saveRepository({
+    run(async () => {
+      const outcome = await saveRepository({
         repo: row.repo,
         displayName: name,
         enabled,
@@ -235,8 +236,11 @@ function Detail({ entry, harnesses, panelTakesSecrets }: { entry: Entry; harness
         execution: execution === SETTINGS_DEFAULT ? null : execution,
         autonomy,
         requiredReviewers,
-      }),
-    );
+        expectedRequiredReviewers,
+      });
+      if (outcome.ok) setExpectedRequiredReviewers(requiredReviewers);
+      return outcome;
+    });
   };
 
   return (

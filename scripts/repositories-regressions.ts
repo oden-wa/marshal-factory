@@ -127,7 +127,7 @@ const deps = (user: typeof owner | null = owner) => ({
   harnesses: async () => harnesses,
   save: async (choice: unknown) => void saved.push(choice),
 });
-const input = { repo: B, displayName: "Shop app", enabled: true, provider: "codex", execution: "modal", autonomy: "trial", requiredReviewers: ["bugbot"] };
+const input = { repo: B, displayName: "Shop app", enabled: true, provider: "codex", execution: "modal", autonomy: "trial", requiredReviewers: ["bugbot"], expectedRequiredReviewers: ["bugbot"] };
 for (const user of [null, { email: "x@example.com", emailVerified: true }, { email: OWNER, emailVerified: false }]) {
   assert.equal((await repos.saveRepository(deps(user), input)).ok, false, `${user?.email ?? "signed out"} cannot save`);
   assert.deepEqual(await repos.makeDefaultRepo({ ...deps(user), save: async () => void saved.push("default") }, { repo: B }), {
@@ -150,6 +150,7 @@ assert.equal(await refused({ provider: "off" }), "400 No machine reports an enab
 for (const bad of [{ execution: "cloud" }, { autonomy: "always" }, { enabled: "yes" }]) assert.match(await refused(bad), /^400 /, `${JSON.stringify(bad)} is refused`);
 assert.equal(await refused({ requiredReviewers: "no" }), "400 Say which reviewers pull requests wait for.", "Require Bugbot review is a yes or no");
 assert.equal(await refused({ requiredReviewers: undefined }), "400 Say which reviewers pull requests wait for.", "and must be sent");
+assert.equal(await refused({ expectedRequiredReviewers: undefined }), "400 Reload this page before saving the repository.", "a pre-update tab must reload before saving");
 assert.equal(saved.length, 0);
 const kept = { ...deps(), registry: async () => registry.map((r) => (r.repo === B ? { ...r, provider: "gone" } : r)) };
 assert.equal((await repos.saveRepository(kept, { ...input, provider: "gone", displayName: "Shop renamed" })).ok, true, "a stored harness no machine reports any more does not block other edits");
@@ -250,13 +251,37 @@ try {
   await createJob({ ...fileDeps, file: async (d: (typeof dupFiled)[number]) => (dupFiled.push(d), { key: "FAC-2", url: "u" }), registry: async () => legacy2 }, { title: "Title", description: "", requestId, repo: `${OWNER_NS}-other/web` });
   assert.deepEqual(dupFiled[0]!.labels, [{ group: "Repository", name: `${OWNER_NS}-other/web` }], "New Job files the label that names only that repo");
 
-  await repos.writeRepository(db, { repo: B, displayName: "shop", enabled: true, provider: null, execution: "modal", autonomy: "trial", requiredReviewers: [] }, OWNER, new Date());
+  await repos.writeRepository(db, { repo: B, displayName: "shop", enabled: true, provider: null, execution: "modal", autonomy: "trial", requiredReviewers: [], expectedRequiredReviewers: ["bugbot"] }, OWNER, new Date());
   const [shopRow] = await db.select().from(repoSettings).where(eq(repoSettings.repo, B));
   assert.deepEqual([shopRow!.display_name, shopRow!.execution, shopRow!.autonomy, shopRow!.required_reviewers], [null, "modal", "trial", []], "a display name equal to the repo name stores as the default");
   const { resolvePolicy, readRepoSettings } = await import("../lib/settings");
   assert.deepEqual(resolvePolicy(await readRepoSettings(db), B).requiredReviewers, [], "saved with no reviewers, the policy waits for none");
-  await repos.writeRepository(db, { repo: B, displayName: "shop", enabled: true, provider: null, execution: "modal", autonomy: "trial", requiredReviewers: ["bugbot", "bugbot"] }, OWNER, new Date());
+  await repos.writeRepository(db, { repo: B, displayName: "shop", enabled: true, provider: null, execution: "modal", autonomy: "trial", requiredReviewers: ["bugbot", "bugbot"], expectedRequiredReviewers: [] }, OWNER, new Date());
   assert.deepEqual(resolvePolicy(await readRepoSettings(db), B).requiredReviewers, ["bugbot"], "saved with Bugbot, it round trips once");
+
+  const staleChoice = { ...input, provider: null, execution: "modal" as const, autonomy: "trial" as const, requiredReviewers: [], expectedRequiredReviewers: ["bugbot"] };
+  const conflictDeps = {
+    ...deps(),
+    registry: async () => {
+      const rows = await repos.readRegistry(db);
+      await db.update(repoSettings).set({ required_reviewers: ["bugbot", "future-reviewer"] }).where(eq(repoSettings.repo, B));
+      return rows;
+    },
+    save: (choice: Parameters<typeof repos.writeRepository>[1], by: string) => repos.writeRepository(db, choice, by, new Date()),
+  };
+  const conflict = await repos.saveRepository(conflictDeps, staleChoice);
+  assert.deepEqual(conflict, { ok: false, status: 409, message: "The required reviewers changed while this page was open. Reload the page and review the settings before saving." }, "an update after validation still cannot remove a newly required reviewer");
+  const [unchanged] = await db.select().from(repoSettings).where(eq(repoSettings.repo, B));
+  assert.deepEqual([unchanged!.display_name, unchanged!.required_reviewers], [null, ["bugbot", "future-reviewer"]], "a conflict changes neither the reviewer list nor other settings");
+  const concurrent = await Promise.allSettled([
+    repos.writeRepository(db, { ...staleChoice, expectedRequiredReviewers: ["bugbot", "future-reviewer"] }, OWNER, new Date()),
+    repos.writeRepository(db, { ...staleChoice, expectedRequiredReviewers: ["bugbot", "future-reviewer"], requiredReviewers: ["bugbot"] }, OWNER, new Date()),
+  ]);
+  assert.equal(concurrent.filter((result) => result.status === "fulfilled").length, 1, "only one simultaneous edit can replace the same reviewer list");
+  assert.equal(concurrent.filter((result) => result.status === "rejected").length, 1, "the stale simultaneous edit is refused");
+  const [winner] = await db.select().from(repoSettings).where(eq(repoSettings.repo, B));
+  await repos.writeRepository(db, { ...staleChoice, displayName: "shop", requiredReviewers: ["bugbot"], expectedRequiredReviewers: winner!.required_reviewers }, OWNER, new Date());
+  assert.deepEqual(resolvePolicy(await readRepoSettings(db), B).requiredReviewers, ["bugbot"], "a reloaded form can save again and explicitly remove an unreadable reviewer");
 
   // Claim: each job goes to its labeled repo, else the default; a retry routes again from the labels it has now.
   ops.config.factory.maxInFlight = 1000;
