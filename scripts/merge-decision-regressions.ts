@@ -319,6 +319,14 @@ assert.equal(checkStateOf([run("ci", "completed", "success"), run("lint", "compl
 assert.equal(checkStateOf([run("ci", "completed", "skipped")], { state: "failure", total_count: 1 }).checks, "failure", "a failed commit status counts");
 assert.equal(checkStateOf([], { state: "success", total_count: 2 }).checks, "success", "statuses alone are enough");
 assert.deepEqual(checkStateOf([run("Cursor Bugbot", "in_progress", null)], { state: "success", total_count: 1 }), { checks: "success", reviewRuns: NO_REVIEWS });
+for (const conclusion of ["failure", "cancelled", null]) {
+  const runs = [run("ci", "completed", "success"), kody(conclusion === null ? "in_progress" : "completed", conclusion)];
+  assert.equal(checkStateOf(runs, none, true, undefined, undefined, ["Kody Code Review"]).checks, "pending", "ordinary CI cannot hide branch-required Kody");
+  assert.equal(checkStateOf(runs, none).checks, "success", "optional Kody remains separate from ordinary CI");
+}
+assert.equal(checkStateOf([run("ci", "completed", "success")], none, true, undefined, undefined, ["Kody Code Review"]).checks, "pending", "missing branch-required Kody still blocks when CI exists");
+assert.equal(checkStateOf([run("ci", "completed", "success"), kody("completed", "success")], none, true, undefined, { runs: [], complete: false }, ["Kody Code Review"]).checks, "pending", "branch-required Kody needs its history even with ordinary CI");
+assert.equal(checkStateOf([run("ci", "completed", "success"), kody("completed", "failure"), kody("completed", "success", "2027-01-01T00:01:00Z")], none, true, undefined, undefined, ["Kody Code Review"]).checks, "success", "a successful latest retry satisfies branch-required Kody with CI");
 const partialKody = checkStateOf([run("ci", "completed", "success"), kody("completed", "success")], none, true, undefined, { runs: [], complete: false });
 assert.equal(partialKody.checks, "success", "unread optional Kody history does not block complete CI");
 assert.equal(partialKody.reviewRuns.kody.state, "pending", "required Kody still waits for complete history");
@@ -481,6 +489,8 @@ const stub = await serve(0, async (request) => {
   if (commit) return Response.json({ committer: { date: new Date(commit[1] === "fresh" ? NOW - 60_000 : NOW - 3_600_000).toISOString() } });
   if (url.pathname === "/repos/o/r/branches/main") return Response.json({ message: "Resource not accessible by integration" }, { status: 403 });
   if (url.pathname === "/repos/o/r/rules/branches/main") return Response.json({ message: "Not Found" }, { status: 404 });
+  if (url.pathname === "/repos/o/r/branches/kody-required") return Response.json({ protection: { required_status_checks: { contexts: ["Kody Code Review"] } } });
+  if (url.pathname === "/repos/o/r/rules/branches/kody-required") return Response.json([]);
   if (url.pathname === "/repos/o/r/branches/guarded") return Response.json({ name: "guarded", protected: true, protection: { required_status_checks: { contexts: ["ci/test"], checks: [] } } });
   if (url.pathname === "/repos/o/r/rules/branches/guarded") return Response.json([]);
   if (url.pathname === "/repos/o/r/branches/ruled") return Response.json({ name: "ruled", protected: false });
@@ -509,7 +519,9 @@ try {
     const state = await client.checkState("o/r", sha);
     assert.equal(state.checks, "success", "Kody history errors and missing pages do not replace ordinary CI results");
     assert.equal(state.reviewRuns.kody.state, "pending", "Kody history errors and missing pages cannot pass its review");
+    assert.equal((await client.checkState("o/r", sha, { baseRef: "kody-required" })).checks, "pending", "branch-required Kody history cannot be skipped because CI exists");
   }
+  assert.equal((await client.checkState("o/r", "h9", { baseRef: "kody-required" })).checks, "pending", "branch-required Kody must report even when CI is green");
   const ordered = await client.checkState("o/r", "kody-order");
   assert.equal(ordered.reviewRuns.kody.state, "skipped", "all Kody history pages are read even when GitHub's latest filter hides the newer start");
   assert.equal(ordered.checks, "success", "ordinary CI keeps GitHub's latest results while Kody history is read separately");
@@ -523,7 +535,7 @@ try {
   assert.equal((await client.checkState("o/r", "guarded", { ...opts, baseRef: "guarded" })).checks, "pending", "branch protection's required check keeps it pending");
   assert.equal((await client.checkState("o/r", "ruled", { ...opts, baseRef: "ruled" })).checks, "pending", "and so does a ruleset's");
   assert.equal((await client.checkState("o/r", "old", opts)).checks, "pending", "without the base branch it never says none");
-  assert.equal((await client.checkState("o/r", "h9", { ...opts, baseRef: "main" })).checks, "success", "a head with CI asks nothing more");
+  assert.equal((await client.checkState("o/r", "h9", { ...opts, baseRef: "main" })).checks, "success", "a head with CI and no required Kody passes");
   const reviewed = { bugbot: { state: "reviewed" }, kody: KODY_NONE } as const;
   assert.deepEqual(legacyFindings((await client.readReviews("https://github.com/o/r/pull/9", reviewed, ["bugbot"])).bugbot!), [{ severity: "high", resolved: false }]);
   await assert.rejects(client.readReviews("https://github.com/o/r/pull/10", reviewed, ["bugbot"]), /GitHub GraphQL: Something went wrong/, "a GraphQL error is an error, not zero findings");

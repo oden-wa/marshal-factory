@@ -141,6 +141,7 @@ export function checkStateOf(
   complete = true,
   noCi?: NoCiFacts,
   kodyHistory?: { runs: readonly CheckRun[]; complete: boolean },
+  requiredChecks: readonly string[] = noCi?.required ?? [],
 ): { checks: CheckState; reviewRuns: Record<Reviewer, ReviewRun> } {
   const states: CheckState[] = runs.filter((run) => !isReviewRun(run)).map(runState);
   if (status.total_count > 0) states.push(status.state === "success" ? "success" : status.state === "pending" ? "pending" : "failure");
@@ -157,6 +158,7 @@ export function checkStateOf(
     const current = [...named.filter((run) => !isKody(run)), ...latest];
     return current.length > 0 && current.every((run) => runState(run) === "success");
   };
+  if (states.length > 0 && requiredChecks.includes(KODY_CHECK) && !passed(KODY_CHECK)) states.push("pending");
   const unreported = states.length === 0 && noCi !== undefined && noCi.required.every(passed) && noCi.now - noCi.pushedAt >= noCi.graceMs;
   const checks: CheckState = states.includes("failure") ? "failure" : unreported ? "none" : states.length === 0 || states.includes("pending") ? "pending" : "success";
   const reviewRuns = reviewRunsOf(runs);
@@ -489,8 +491,10 @@ export function pullsClient({ api, tokens }: { api: string; tokens: TokenSource 
           )
         : undefined;
       // Without the base branch its required checks are unknown, so an empty report stays pending.
-      if (!onlyReviewBotsReported(report) || !baseRef) return checkStateOf(report.runs, report.status, report.complete, undefined, kodyHistory);
-      const [pushed, required] = await Promise.all([pushedAt(repo, sha, seenAt), requiredStatusChecks(repo, baseRef)]);
+      if (!baseRef) return checkStateOf(report.runs, report.status, report.complete, undefined, kodyHistory);
+      const required = await requiredStatusChecks(repo, baseRef);
+      if (!onlyReviewBotsReported(report)) return checkStateOf(report.runs, report.status, report.complete, undefined, kodyHistory, required);
+      const pushed = await pushedAt(repo, sha, seenAt);
       return checkStateOf(report.runs, report.status, report.complete, { pushedAt: pushed, now, graceMs, required }, kodyHistory);
     },
 

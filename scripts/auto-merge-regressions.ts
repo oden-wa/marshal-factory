@@ -104,6 +104,8 @@ const server = await serve(0, async (request) => {
   const path = url.pathname;
   const body = request.method === "GET" ? {} : ((await request.json().catch(() => ({}))) as Record<string, unknown>);
   if (request.method !== "GET") writes.push({ method: request.method, path, body });
+  if (/^\/repos\/[^/]+\/[^/]+\/branches\//.test(path)) return Response.json({ protection: { required_status_checks: null } });
+  if (/^\/repos\/[^/]+\/[^/]+\/rules\/branches\//.test(path)) return Response.json([]);
   let m: RegExpExecArray | null;
   if ((m = /^\/repos\/([^/]+\/[^/]+)$/.exec(path))) return Response.json(repoFlags.get(m[1]!) ?? {});
   if ((m = /^\/repos\/([^/]+\/[^/]+)\/pulls$/.exec(path))) {
