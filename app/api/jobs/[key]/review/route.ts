@@ -6,8 +6,11 @@ import { github } from "@/lib/github/pulls";
 import { inboxReview } from "@/lib/inbox-actions";
 import { parseJobKey } from "@/lib/live-queries";
 
-/** The changed files and Bugbot's findings an inbox item shows. A read, so a route and not a server action. */
-export async function GET(_request: Request, { params }: RouteContext<"/api/jobs/[key]/review">) {
+/** A read, so a route and not a server action. */
+export async function GET(request: Request, { params }: RouteContext<"/api/jobs/[key]/review">) {
+  if (new URL(request.url).searchParams.get("version") !== "2") {
+    return Response.json({ review: null, error: "The panel has been updated. Reload this page to see the review." }, { status: 409, headers: { "Cache-Control": "no-store" } });
+  }
   const key = parseJobKey((await params).key);
   if (!key) return Response.json({ error: "invalid job key" }, { status: 400 });
   const [job] = await db.select({ id: jobs.id }).from(jobs).where(eq(jobs.key, key));

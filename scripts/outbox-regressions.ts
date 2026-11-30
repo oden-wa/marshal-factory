@@ -1,7 +1,7 @@
 import "./test-guard";
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
-import { existsSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -97,6 +97,7 @@ function gitRepo(branch: string) {
   execFileSync("git", ["-C", repo, "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "--allow-empty", "-m", "init"]);
   return repo;
 }
+const headOf = (repo: string) => execFileSync("git", ["-C", repo, "rev-parse", "HEAD"], { encoding: "utf8" }).trim();
 
 // The six-check shape agents reported before confidence replaced it; ingest still takes it.
 const assessment = {
@@ -171,7 +172,8 @@ try {
   const CODEX = await insert("CODEX", {});
   const codexEnv = { FACTORY_REPORTER: "mcp", FACTORY_JOB_KEY: CODEX, FACTORY_ATTEMPT: "1", FACTORY_REPO: "factory-demo" };
   const session = `mcp:factory/${CODEX}`;
-  const first = await mcp(codexEnv);
+  const codexRepo = gitRepo(`factory/${CODEX}`);
+  const first = await mcp(codexEnv, codexRepo);
   ingestDown = true;
   assert.match(await first.report({ stage: "triage", summary: "Reading the issue." }), /queued and will be delivered later/);
   assert.equal(pending(state).length, 2, "the run's opening and the stage wait in the outbox");
@@ -195,9 +197,34 @@ try {
   job = await row(CODEX);
   assert.deepEqual([job.stage, job.pr_url, job.merge_assessment?.recommendation], ["pr", prUrl, "handover"], "the PR URL and the merge assessment land like Claude's");
   assert.deepEqual(job.merge_assessment?.confidence, { confident: false, reason: "Proven: n" }, "stored in the current shape");
+  assert.equal(job.merge_assessment?.headSha, headOf(codexRepo), "with the commit the server reported at");
   const runsOf = await db.select().from(runs).where(eq(runs.job_key, CODEX));
   assert.equal(harnessLine(boardCards([job], runsOf)[0]!.harness!), "Codex · cost unknown", "the card shows stages, and no cost before the runner reads its usage");
   await first.close();
+
+  const TIMED = await insert("TIMED", {});
+  const gitBin = join(dir, "git-bin");
+  const gitFinished = join(dir, "git-finished.txt");
+  const realGit = execFileSync("which", ["git"], { encoding: "utf8" }).trim();
+  mkdirSync(gitBin);
+  writeFileSync(join(gitBin, "git"), `#!/usr/bin/env bun
+const args = process.argv.slice(2);
+if (args[0] === "rev-parse" && args[1] === "HEAD") {
+  await Bun.sleep(50);
+  await Bun.write(${JSON.stringify(gitFinished)}, String(Date.now()));
+  await Bun.sleep(50);
+}
+const child = Bun.spawnSync([${JSON.stringify(realGit)}, ...args], { stdout: "inherit", stderr: "inherit" });
+process.exit(child.exitCode);
+`, { mode: 0o755 });
+  const timed = await mcp({ ...codexEnv, FACTORY_JOB_KEY: TIMED, PATH: `${gitBin}:${process.env.PATH}` }, codexRepo);
+  try {
+    assert.equal(await timed.report({ stage: "implementing", summary: "Timing a slow HEAD read." }), "Recorded stage implementing.");
+    const recorded = (await db.select().from(events).where(eq(events.job_key, TIMED))).find((e) => e.kind === "stage")!;
+    assert.ok(recorded.at.getTime() < Number(readFileSync(gitFinished, "utf8")), "a slow HEAD lookup doesn't move the report's timestamp forward");
+  } finally {
+    await timed.close();
+  }
 
   // A restarted server opens the same run once and goes on.
   const second = await mcp(codexEnv);
@@ -231,6 +258,8 @@ try {
   await runHook(post);
   await runHook(post);
   assert.deepEqual(await stagesOf(CLAUDE), ["triage"], "the hook's report lands once, however often it fires");
+  const [hooked] = (await db.select().from(events).where(eq(events.job_key, CLAUDE))).filter((e) => e.kind === "stage");
+  assert.equal((hooked!.payload as { headSha?: string }).headSha, headOf(repo), "with the commit the agent reported at");
   assert.deepEqual((await db.select().from(runs).where(eq(runs.job_key, CLAUDE))).map((r) => r.session_id), [`claude-${CLAUDE}`], "no second run from the MCP server");
 
   // The hook queues while ingest is down and the next hook call, even one with no event, delivers it.

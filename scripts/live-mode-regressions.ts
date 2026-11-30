@@ -34,4 +34,14 @@ const renewal = await sealedResponse(runsQuery());
 assert.equal(renewal.status, 404, "a preview live route seals nothing");
 assert.deepEqual(await renewal.json(), { error: "Live updates are off" });
 
+const { GET: review } = await import("../app/api/jobs/[key]/review/route");
+const invalidKey = { params: Promise.resolve({ key: "invalid key" }) };
+for (const query of ["", "?version=1", "?version=3"]) {
+  const response = await review(new Request(`http://localhost/api/jobs/example/review${query}`), invalidKey);
+  assert.equal(response.status, 409, "an old or unknown client never receives an incompatible review shape");
+  assert.equal(response.headers.get("Cache-Control"), "no-store");
+  assert.deepEqual(await response.json(), { review: null, error: "The panel has been updated. Reload this page to see the review." }, "the old Inbox already displays non-success errors instead of rendering a review");
+}
+assert.equal((await review(new Request("http://localhost/api/jobs/example/review?version=2"), invalidKey)).status, 400, "the current client proceeds to normal job validation");
+
 console.log("live mode regressions passed");

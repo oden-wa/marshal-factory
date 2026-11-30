@@ -27,6 +27,7 @@ const { writeRepoAutonomy } = await import("../lib/settings");
 const { allows, approveDetailSchema, changesMessage, feedbackDetailSchema, followUpHint, followUpIssue, inboxItems, inboxKind, isDismissed } = await import("../lib/inbox");
 const { OWNER_LANGUAGE } = await import("../lib/owner-language");
 const { approvalBlockers, reviewSummary } = await import("../lib/merge-decision");
+const { reviewerLine } = await import("../components/panel/reviewer-line");
 const { githubIntent } = await import("../lib/webhooks");
 const inbox = await import("../lib/inbox-actions");
 const { approveMerge } = await import("../runner/merge-decision");
@@ -105,11 +106,42 @@ assert.deepEqual(
   reviewSummary({
     headSha: "h1",
     files: [{ path: "a.ts", additions: 3, deletions: 1 }],
-    reviews: { bugbot: { state: "reviewed", findings: [{ id: "t1", severity: "high", category: null, open: true, where: { path: "a.ts", line: 1, outdated: false } }, { id: "t2", severity: "low", category: null, open: true, where: { path: "a.ts", line: 1, outdated: false } }, { id: "t3", severity: "medium", category: null, open: false, where: { path: "a.ts", line: 1, outdated: false } }] } },
-  }),
-  { headSha: "h1", files: [{ path: "a.ts", additions: 3, deletions: 1 }], fileCount: 1, bugbot: { state: "reviewed", high: 1, medium: 0, low: 1, resolved: 1 } },
+    reviews: {
+      bugbot: {
+        state: "reviewed",
+        findings: [
+          { id: "t1", url: "https://github.com/o/r/pull/1#discussion_r1", severity: "high", category: null, open: true, where: { path: "a.ts", line: 1, outdated: false } },
+          { id: "t2", url: "https://github.com/o/r/pull/1#discussion_r2", severity: "low", category: null, open: true, where: { path: "a.ts", line: 1, outdated: false } },
+          { id: "t3", url: "https://github.com/o/r/pull/1#discussion_r3", severity: "medium", category: null, open: false, where: { path: "a.ts", line: 1, outdated: false } },
+        ],
+      },
+    },
+  }, { autonomy: "auto", requiredReviewers: ["bugbot", "kody"], unknownReviewers: [] }, null),
+  {
+    headSha: "h1",
+    files: [{ path: "a.ts", additions: 3, deletions: 1 }],
+    fileCount: 1,
+    reviewers: [
+      { reviewer: "bugbot", state: "reviewed", open: { critical: 0, high: 1, medium: 0, low: 1, unrated: 0 }, resolved: 1 },
+      { reviewer: "kody", state: "pending", why: "not read", open: { critical: 0, high: 0, medium: 0, low: 0, unrated: 0 }, resolved: 0 },
+    ],
+    dismissed: [],
+  },
   "the summary keeps counts, not patches",
 );
+{
+  const none = { critical: 0, high: 0, medium: 0, low: 0, unrated: 0 };
+  const line = (state: "pending" | "skipped" | "failed" | "reviewed", open = none, why?: string) => reviewerLine({ reviewer: "kody", state, why, open, resolved: 0 });
+  const stale = { ...none, high: 1, unrated: 1, low: 3 };
+  assert.deepEqual(line("pending"), { text: "Kody hasn't finished its review.", tone: "text-muted-foreground" }, "nothing open: waiting only");
+  assert.deepEqual(line("pending", stale), { text: "Kody hasn't finished its review · 2 unresolved blocking findings.", tone: "text-destructive" }, "a pending reviewer still shows what blocks the merge");
+  assert.deepEqual(line("skipped", { ...none, medium: 1 }), { text: "Kody skipped this commit · 1 unresolved blocking finding.", tone: "text-destructive" });
+  assert.deepEqual(line("failed", stale, "the run failed"), { text: "Kody didn't complete its review (the run failed) · 2 unresolved blocking findings in the threads read.", tone: "text-destructive" });
+  assert.deepEqual(line("failed", { ...none, low: 2 }), { text: "Kody didn't complete its review · no unresolved blocking findings in the threads read.", tone: "text-warning" }, "low findings never block");
+  assert.deepEqual(line("failed", none, "more than 100 review threads"), { text: "Kody didn't complete its review (more than 100 review threads) · no unresolved blocking findings in the threads read.", tone: "text-warning" }, "zero findings in a partial read doesn't claim the entire PR is clear");
+  assert.deepEqual(line("failed", { ...none, medium: 1 }, "more than 100 review threads"), { text: "Kody didn't complete its review (more than 100 review threads) · 1 unresolved blocking finding in the threads read.", tone: "text-destructive" }, "the blocker count is limited to threads read");
+  assert.deepEqual(line("reviewed", stale), { text: "Kody: 1 high, 3 low, 1 unrated unresolved", tone: "text-destructive" });
+}
 
 // GitHub reviews: a person's request for changes or comments is forwarded, keyed by the review.
 const review = (over: Record<string, unknown> = {}, user: { login: string; type: string } | null = { login: "jan", type: "User" }) => ({
@@ -146,7 +178,7 @@ const framed = changesMessage({ prUrl: "https://github.com/o/r/pull/1", feedback
 assert.equal(framed, `The reviewer requested changes on https://github.com/o/r/pull/1:\n\n> Use the existing hook.\n\nUpdate the same branch and PR, then report the PR again with a fresh assessment.\n\n${OWNER_LANGUAGE}`);
 
 // --- fake GitHub
-type Pull = { repo: string; number: number; head: string; state: "open" | "closed"; merged: string | null; mergeable: boolean; behind: number; checks: string; files: { filename: string; additions: number; deletions: number; patch?: string }[]; merge: { status: number; body: unknown } };
+type Pull = { repo: string; number: number; head: string; state: "open" | "closed"; merged: string | null; mergeable: boolean; behind: number; checks: string; kody?: string; threads?: unknown[]; files: { filename: string; additions: number; deletions: number; patch?: string }[]; merge: { status: number; body: unknown } };
 const pulls = new Map<string, Pull>();
 const writes: { method: string; path: string; body: Record<string, unknown> }[] = [];
 const keyOf = (repo: string, n: number) => `${repo}#${n}`;
@@ -185,7 +217,8 @@ const server = await serve(0, async (request) => {
   }
   if ((m = /\/commits\/([^/]+)\/(check-runs|status)$/.exec(path))) {
     const p = [...pulls.values()].find((x) => x.head === m![1]);
-    const runs = p?.checks === "none" ? [] : [{ name: "ci", status: "completed", conclusion: p?.checks ?? "success" }, { name: "Cursor Bugbot", status: "completed", conclusion: "neutral" }];
+    const kody = p?.kody ? [{ name: "Kody Code Review", status: "completed", conclusion: p.kody, started_at: "2027-01-01T00:00:00Z", app: { slug: "kody-ai" } }] : [];
+    const runs = p?.checks === "none" ? kody : [{ name: "ci", status: "completed", conclusion: p?.checks ?? "success" }, { name: "Cursor Bugbot", status: "completed", conclusion: "neutral" }, ...kody];
     if (m[2] === "check-runs") return Response.json({ total_count: runs.length, check_runs: runs });
     return Response.json({ state: "success", total_count: 0, statuses: [] });
   }
@@ -194,8 +227,10 @@ const server = await serve(0, async (request) => {
   if (/^\/repos\/[^/]+\/[^/]+\/branches\/main$/.test(path)) return Response.json({ message: "Resource not accessible by integration" }, { status: 403 });
   if (/^\/repos\/[^/]+\/[^/]+\/rules\/branches\/main$/.test(path)) return Response.json({ message: "Not Found" }, { status: 404 });
   if (path === "/graphql") {
-    const finding = { id: "PRRT_1", isResolved: false, isOutdated: false, path: "src/a.ts", line: 3, resolvedBy: null, comments: { nodes: [{ author: { login: "cursor" }, body: "**High Severity** bug" }] } };
-    return Response.json({ data: { repository: { pullRequest: { reviewThreads: { pageInfo: { hasNextPage: false }, nodes: [finding] } } } } });
+    const finding = { id: "PRRT_1", isResolved: false, isOutdated: false, path: "src/a.ts", line: 3, resolvedBy: null, comments: { nodes: [{ author: { login: "cursor" }, body: "**High Severity** bug", url: "https://github.com/o/r/pull/1#discussion_r1" }] } };
+    const n = (body.variables as { number?: number } | undefined)?.number ?? 0;
+    const nodes = pulls.get(keyOf(REPO, n))?.threads ?? [finding];
+    return Response.json({ data: { repository: { pullRequest: { reviewThreads: { pageInfo: { hasNextPage: false }, nodes } } } } });
   }
   if (/\/issues\/\d+\/comments$/.test(path)) return request.method === "GET" ? Response.json([]) : Response.json({}, { status: 201 });
   return Response.json({ message: `no fake for ${request.method} ${path}` }, { status: 500 });
@@ -285,6 +320,7 @@ const putsTo = (n: number) => writes.filter((w) => w.method === "PUT" && w.path 
 
 try {
   await writeRepoAutonomy(db, { repo: REPO, autonomy: "off" }, OWNER, new Date());
+  await db.update(repoSettings).set({ required_reviewers: ["bugbot", "kody"] }).where(eq(repoSettings.repo, REPO));
   assert.equal(INTENT_ROUTES.approve_merge, "owner", "only the job's machine merges through its App");
   assert.equal(INTENT_ROUTES.request_changes, "owner", "and reaches its thread");
 
@@ -336,6 +372,27 @@ try {
 
   const BEHIND = await job("BEHIND", {}, { number: 42, behind: 3 });
   assert.deepEqual(await approveMerge((await row(BEHIND)).id, { actor: OWNER, headSha: "h42", via: "inbox" }), { merged: "merge-42" }, "a branch behind its base does not block the owner; GitHub refuses when protection requires it up to date");
+
+  const KODY = await job("KODY", {}, { number: 43, kody: "failure" });
+  assert.deepEqual(await approveMerge((await row(KODY)).id, { actor: OWNER, headSha: "h43", via: "inbox" }), { merged: "merge-43" }, "a required reviewer that failed, or never ran, does not block the owner");
+
+  const thread = (r: number, login: string, body: string) => ({ id: `PRRT_${r}`, isResolved: false, isOutdated: false, path: "src/list.tsx", line: 2, resolvedBy: null, comments: { nodes: [{ author: { login }, body, url: `${prUrl(44)}#discussion_r${r}` }] } });
+  const bugbotMedium = thread(441, "cursor", "**Medium Severity** bug");
+  const kodyMedium = thread(442, "kody-ai", "![kody code-review](https://img.shields.io/badge/kody-code--review-green) ![Bug](https://img.shields.io/badge/Bug-blue) ![medium](https://img.shields.io/badge/severity_level-medium-red)\n\n<!-- kody-codereview -->\n\nx");
+  const dismissing: AssessmentInput = {
+    ...assessment,
+    recommendation: "merge",
+    headSha: "h44",
+    dismissals: [441, 442].map((r) => ({ reviewer: r === 441 ? "bugbot" : "kody", finding: `${prUrl(44)}#discussion_r${r}`, kind: "false-positive", reason: "The list is never empty here." })),
+  };
+  const dismissedUrls = async (k: string) => (await row(k)).merge_decision?.review?.dismissed.map((d) => d.url);
+  const KEPT = await job("KEPT", { merge_assessment: dismissing }, { number: 44, kody: "failure", threads: [bugbotMedium, kodyMedium] });
+  assert.deepEqual(await approveMerge((await row(KEPT)).id, { actor: OWNER, headSha: "h44", via: "inbox" }), { merged: "merge-44" });
+  assert.deepEqual(await dismissedUrls(KEPT), [`${prUrl(44)}#discussion_r441`, `${prUrl(44)}#discussion_r442`], "approval records the dismissals that still match the findings, even when the reviewer's run failed");
+  pulls.delete(keyOf(REPO, 44));
+  const UNMATCHED = await job("UNMATCHED", { merge_assessment: dismissing }, { number: 44, threads: [bugbotMedium] });
+  assert.deepEqual(await approveMerge((await row(UNMATCHED)).id, { actor: OWNER, headSha: "h44", via: "inbox" }), { merged: "merge-44" }, "a dismissal that no longer matches never blocks the owner");
+  assert.deepEqual(await dismissedUrls(UNMATCHED), [], "but it voids the record of them all, as at evaluation");
 
   const RED = await job("RED", {}, { number: 2, checks: "failure", behind: 3 });
   assert.deepEqual(await approveMerge((await row(RED)).id, { actor: OWNER, headSha: null, via: "inbox" }), { blocked: "最新のコミットでチェックが失敗しました。" });

@@ -1,7 +1,8 @@
 import { createHash } from "node:crypto";
 import type { MergeAssessment } from "./assessment";
 import { shortSha } from "./evidence";
-import type { MergeDecision } from "./merge-decision";
+import type { MergeDecision, ReviewSummary } from "./merge-decision";
+import { REVIEWER_LABELS } from "./reviewers";
 
 // The comments a merge decision leaves on its PR and in its source. Each body follows from the
 // decision alone, so the runner posts one only when its fingerprint changes.
@@ -24,6 +25,41 @@ function assessmentBlock(assessment: MergeAssessment | null) {
     `**確信度**\n\n${confidenceLine(assessment)}`,
     assessment.notes ? `**補足**\n\n${assessment.notes}` : "",
   ];
+}
+
+const STATE_LABELS = { reviewed: "レビュー済み", pending: "レビュー待ち", skipped: "スキップ", failed: "レビュー未完了" } as const satisfies Record<ReviewSummary["reviewers"][number]["state"], string>;
+const SEVERITY_ORDER = ["critical", "high", "medium", "low", "unrated"] as const;
+
+function reviewersBlock({ review }: MergeDecision) {
+  if (!review?.reviewers.length) return "";
+  const items = review.reviewers.map(({ reviewer, state, why, open, resolved }) => {
+    const counts = SEVERITY_ORDER.filter((s) => open[s] > 0).map((s) => `${s === "unrated" ? "重要度なし" : s} ${open[s]}`);
+    const findings = counts.length > 0 ? `未解決の指摘 ${counts.join("、")}` : "未解決の指摘なし";
+    const closed = resolved > 0 ? `、解決済み ${resolved}` : "";
+    return `${REVIEWER_LABELS[reviewer]}: ${STATE_LABELS[state]}${why ? `（${why}）` : ""} · ${state === "failed" ? "読めた範囲では" : ""}${findings}${closed}`;
+  });
+  return `**レビュー**\n\n${bullets(items)}`;
+}
+
+const KIND_LABELS = { "false-positive": "誤検知", "over-engineering": "過剰な指摘" } as const;
+
+function codeSpan(text: string) {
+  const shown = text.replaceAll("\r", "\\r").replaceAll("\n", "\\n");
+  const longest = Math.max(0, ...(shown.match(/`+/g) ?? []).map((run) => run.length));
+  if (longest === 0) return `\`${shown}\``;
+  const fence = "`".repeat(longest + 1);
+  return `${fence} ${shown} ${fence}`;
+}
+
+const oneLine = (text: string) => text.replace(/\s+/g, " ").trim();
+
+function dismissedBlock({ review }: MergeDecision) {
+  if (!review?.dismissed.length) return "";
+  const items = review.dismissed.map(({ reviewer, url, severity, kind, reason, path, line }) => {
+    const where = line === null ? path : `${path}:${line}`;
+    return `[${REVIEWER_LABELS[reviewer]} · ${severity ?? "重要度なし"}](${url}) ${codeSpan(where)} ${KIND_LABELS[kind]}: ${codeSpan(oneLine(reason))}`;
+  });
+  return `**却下した指摘**\n\n${bullets(items)}`;
 }
 
 function watchLine({ watch, merged }: MergeDecision) {
@@ -54,18 +90,20 @@ function evidenceLine({ evidence }: MergeDecision) {
 /** The PR comment for the decision, or null when it has nothing to say there yet. */
 export function prCommentBody(decision: MergeDecision, assessment: MergeAssessment | null): string | null {
   const parts = (() => {
-    if (decision.merged) return ["✅ ファクトリーがマージしました", evidenceLine(decision), watchLine(decision), ...assessmentBlock(assessment)];
+    if (decision.merged) return ["✅ ファクトリーがマージしました", evidenceLine(decision), watchLine(decision), reviewersBlock(decision), dismissedBlock(decision), ...assessmentBlock(assessment)];
     if (decision.autonomy === "off") return null;
     switch (decision.outcome) {
       case "pending":
         return null;
       case "merge":
-        return decision.autonomy === "trial" ? ["マージ可と判断（試行）", evidenceLine(decision), ...assessmentBlock(assessment)] : null;
+        return decision.autonomy === "trial" ? ["マージ可と判断（試行）", evidenceLine(decision), reviewersBlock(decision), dismissedBlock(decision), ...assessmentBlock(assessment)] : null;
       case "handover":
-        if (decision.autonomy === "trial") return [`引き継ぎと判断（試行）。理由:\n\n${bullets(decision.reasons)}`];
+        if (decision.autonomy === "trial") return [`引き継ぎと判断（試行）。理由:\n\n${bullets(decision.reasons)}`, reviewersBlock(decision), dismissedBlock(decision)];
         return [
           "レビューをお願いします",
           bullets(decision.reasons),
+          reviewersBlock(decision),
+          dismissedBlock(decision),
           assessment?.notes ? `**補足**\n\n${assessment.notes}` : "",
         ];
       default: {

@@ -3,6 +3,7 @@ import type { NodePgDatabase } from "drizzle-orm/node-postgres";
 import { z } from "zod";
 import * as schema from "@/db/schema";
 import { auditLog, intents, jobs, type IntentKind, type JobRow } from "@/db/schema";
+import { parseAssessment } from "@/lib/assessment";
 import { isOwner, type SessionUser } from "@/lib/auth/owner";
 import type { RepoName } from "@/lib/github/app";
 import type { Mergeable, PullsClient } from "@/lib/github/pulls";
@@ -19,8 +20,9 @@ import {
   type InboxAction,
   type RetryDetail,
 } from "@/lib/inbox";
-import { INBOX_REVIEWER, mergeDecisionSchema, reviewSummary, type ReviewSummary } from "@/lib/merge-decision";
+import { mergeDecisionSchema, reviewSummary, type ReviewSummary } from "@/lib/merge-decision";
 import { createJob, type NewJobDeps } from "@/lib/new-job";
+import { readRepoSettings, resolvePolicy } from "@/lib/settings";
 import { parseJob } from "@/lib/sources";
 import type { Job, JobId } from "@/lib/sources/types";
 
@@ -306,7 +308,7 @@ export async function intentOutcome(deps: Pick<InboxDeps, "db" | "user">, intent
 export type ReviewDeps = Pick<InboxDeps, "db" | "user"> & { pulls: Pick<PullsClient, "pullDetail" | "pullFiles" | "checkState" | "readReviews"> };
 
 /**
- * The changed files and Bugbot's findings the inbox shows: what the runner stored with its decision
+ * The changed files and the required reviewers' findings the inbox shows: what the runner stored with its decision
  * on this report, else read from GitHub here on the server, as when autonomy is off.
  */
 export async function inboxReview(deps: ReviewDeps, jobId: JobId): Promise<ReviewSummary | null> {
@@ -316,10 +318,12 @@ export async function inboxReview(deps: ReviewDeps, jobId: JobId): Promise<Revie
   const decision = mergeDecisionSchema.safeParse(job.merge_decision).data;
   if (decision?.review && (decision.stageEventId === job.stage_event_id || decision.merged)) return decision.review;
   const detail = await deps.pulls.pullDetail(job.pr_url);
-  const [files, state] = await Promise.all([
+  const [files, state, settings] = await Promise.all([
     deps.pulls.pullFiles(job.pr_url),
     deps.pulls.checkState(job.repo as RepoName, detail.headSha, { baseRef: detail.baseRef }),
+    readRepoSettings(deps.db),
   ]);
-  const reviews = await deps.pulls.readReviews(job.pr_url, state.reviewRuns, [INBOX_REVIEWER]);
-  return reviewSummary({ headSha: detail.headSha, files, reviews });
+  const policy = resolvePolicy(settings, job.repo);
+  const reviews = await deps.pulls.readReviews(job.pr_url, state.reviewRuns, policy.requiredReviewers);
+  return reviewSummary({ headSha: detail.headSha, files, reviews }, policy, parseAssessment(job.merge_assessment));
 }
