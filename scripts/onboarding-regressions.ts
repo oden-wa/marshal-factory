@@ -6,9 +6,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { eq, inArray, like, sql } from "drizzle-orm";
+import { pullsClient } from "../lib/github/pulls";
 import type { OnboardingDetail } from "../lib/onboarding";
 import type { Reviewer } from "../lib/reviewers";
 import { fake, fakeModal, sandboxes, type FakeSandbox } from "./fake-modal";
+import { serve } from "./serve";
 
 const { db } = await import("../db/client");
 const { codexSlotLeases, intents, jobs, repoSettings } = await import("../db/schema");
@@ -890,6 +892,113 @@ try {
     legacyManual: { afterDelayedAgent: [], afterRetry: ["bugbot", "kody"] },
     changedOutsideOnly: [],
   }, "Retry cancels stale lookups, manual save survives a delayed agent, and only limits changes to the named repo");
+
+  const INCOMPLETE = `${NS}/incomplete-reviewer-report`;
+  await watch(INCOMPLETE, [], ["bugbot"]);
+  const kodyCheck = { name: "Kody Code Review", status: "completed", conclusion: "skipped", app: { slug: "kody-ai" } };
+  let report = { complete: false, kody: false };
+  const stub = await serve(0, async (request) => {
+    const url = new URL(request.url);
+    switch (url.pathname) {
+      case `/repos/${INCOMPLETE}/pulls/4`:
+        return Response.json({ state: "open", merged_at: null, closed_at: null, head: { sha: "recipe-head" } });
+      case `/repos/${INCOMPLETE}/commits/recipe-head/check-runs`:
+        return Response.json({
+          total_count: Number(report.kody) + Number(!report.complete),
+          check_runs: report.kody && url.searchParams.get("page") === "1" ? [kodyCheck] : [],
+        });
+      case `/repos/${INCOMPLETE}/commits/recipe-head/status`:
+        return Response.json({ state: "pending", total_count: 0, statuses: [] });
+      default:
+        return new Response(null, { status: 404 });
+    }
+  });
+  const probeDeadline = probeStartedAt.getTime() + config.factory.noCiGraceMinutes * 60_000;
+  const probeTimeline: { required: string[]; pending: Reviewer[] | undefined }[] = [];
+  try {
+    runner.onboardingRuntime.reviewersRan = pullsClient({
+      api: `http://localhost:${stub.port}`,
+      tokens: { get: async () => "stub-token", evict: () => undefined },
+    }).reviewersRan;
+    for (const snapshot of [
+      { at: probeDeadline - 1, complete: false, kody: false },
+      { at: probeDeadline + 1, complete: false, kody: true },
+      { at: probeDeadline + 2, complete: true, kody: false },
+    ]) {
+      report = snapshot;
+      runner.onboardingRuntime.now = () => new Date(snapshot.at);
+      await runner.advanceOnboarding({ only: [INCOMPLETE] });
+      const settings = await row(INCOMPLETE);
+      probeTimeline.push({ required: settings.required_reviewers, pending: settings.onboarding_detail?.reviewerProbe?.pending });
+    }
+  } finally {
+    runner.onboardingRuntime.now = realNow;
+    runner.onboardingRuntime.reviewersRan = readReviewers;
+    await stub.close();
+  }
+
+  const STALE_VALID_MAIN = `${NS}/valid-main-after-failure`;
+  await insert(STALE_VALID_MAIN, "needs_input", { recipe: oldRecipe, recipeSource: "committed" });
+  await actions.writeRepoRequest(db, "onboard_repo", STALE_VALID_MAIN, new Date());
+  await writeRepository(db, { ...manual, repo: STALE_VALID_MAIN, requiredReviewers: [] }, OWNER, new Date());
+  committed[STALE_VALID_MAIN] = JSON.stringify(newRecipe);
+  await pauseAtTransaction("before", () => runner.repoPushed({ repo: STALE_VALID_MAIN, files: [recipes.RECIPE_PATH], after: "old-valid" }), async () => {
+    committed[STALE_VALID_MAIN] = "{";
+    await runner.repoPushed({ repo: STALE_VALID_MAIN, files: [recipes.RECIPE_PATH], after: "new-invalid" });
+    assert.equal((await row(STALE_VALID_MAIN)).onboarding_state, "failed", "the newer invalid recipe committed its failure first");
+  });
+  const afterStaleValid = await row(STALE_VALID_MAIN);
+  const reviewersAfterStaleValid = await reviewersAfterRetry(STALE_VALID_MAIN);
+
+  const STALE_INVALID_MAIN = `${NS}/invalid-main-after-retry`;
+  await insert(STALE_INVALID_MAIN, "needs_input", { recipe: oldRecipe, recipeSource: "committed" });
+  committed[STALE_INVALID_MAIN] = "{";
+  await pauseAtTransaction("before", () => runner.repoPushed({ repo: STALE_INVALID_MAIN, files: [recipes.RECIPE_PATH] }), async () => {
+    await actions.writeRepoRequest(db, "onboard_repo", STALE_INVALID_MAIN, new Date());
+  });
+  const afterStaleInvalid = await row(STALE_INVALID_MAIN);
+
+  const LEGACY_SETTLED = `${NS}/settled-legacy-with-delayed-agent`;
+  const legacySettledPr = await writeLegacyProbe(LEGACY_SETTLED);
+  await db.update(repoSettings).set({
+    onboarding_started_at: probeStartedAt,
+    onboarding_detail: sql`${repoSettings.onboarding_detail} || ${JSON.stringify({ recipe: agentRecipe, recipeSource: "agent", recipePr: legacySettledPr })}::jsonb`,
+  }).where(eq(repoSettings.repo, LEGACY_SETTLED));
+  reviewerRuns.set(legacySettledPr, ["bugbot"]);
+  await runner.advanceOnboarding({ only: [LEGACY_SETTLED] });
+  await checkProbe(LEGACY_SETTLED, ["retired-bot", "bugbot"]);
+  assert.equal((await detail(LEGACY_SETTLED)).reviewerProbePolicy, undefined, "consuming the old probe left no policy");
+  await pauseAtTransaction("before", () => runner.onboardRepo(LEGACY_SETTLED), async () => {
+    await writeRepository(db, { ...manual, repo: LEGACY_SETTLED, expectedRequiredReviewers: ["retired-bot", "bugbot"], requiredReviewers: [] }, OWNER, new Date());
+  });
+  const settledManualPolicy = (await detail(LEGACY_SETTLED)).reviewerProbePolicy;
+  const settledDelayedPr = `https://github.com/${LEGACY_SETTLED}/pull/7`;
+  await completeAgent(LEGACY_SETTLED, { prUrl: settledDelayedPr });
+  assert.equal((await detail(LEGACY_SETTLED)).recipePr, settledDelayedPr, "the same-start agent still records its recipe");
+  await runner.advanceOnboarding({ only: [LEGACY_SETTLED] });
+  const settledManualReviewers = (await row(LEGACY_SETTLED)).required_reviewers;
+  const settledRetryReviewers = await reviewersAfterRetry(LEGACY_SETTLED);
+
+  assert.deepEqual({
+    probeTimeline,
+    staleValidMain: {
+      state: afterStaleValid.onboarding_state,
+      setup: afterStaleValid.onboarding_detail?.recipe?.setup,
+      rebuild: afterStaleValid.onboarding_detail?.rebuild?.reason,
+      afterRetry: reviewersAfterStaleValid,
+    },
+    staleInvalidMain: { state: afterStaleInvalid.onboarding_state, failure: afterStaleInvalid.onboarding_detail?.failure?.reason },
+    settledLegacy: { policy: settledManualPolicy, afterDelayedAgent: settledManualReviewers, afterRetry: settledRetryReviewers },
+  }, {
+    probeTimeline: [
+      { required: ["bugbot"], pending: ["bugbot", "kody"] },
+      { required: ["bugbot", "kody"], pending: ["bugbot"] },
+      { required: ["kody"], pending: undefined },
+    ],
+    staleValidMain: { state: "failed", setup: oldRecipe.setup, rebuild: undefined, afterRetry: [] },
+    staleInvalidMain: { state: "analyzing", failure: undefined },
+    settledLegacy: { policy: { phase: "completed", manual: true }, afterDelayedAgent: [], afterRetry: ["bugbot", "kody"] },
+  }, "incomplete reports keep watching, stale main reads do not change newer state, and settled legacy saves keep reviewers off until Retry");
 
   // A run that never gets recorded hands its lease back: here the sandbox cannot be created.
   const FLAKY = `${NS}/flaky`;
