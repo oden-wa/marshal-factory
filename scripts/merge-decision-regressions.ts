@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { eq, inArray, like } from "drizzle-orm";
 import type { MergeAssessment } from "../lib/assessment";
 import type { DecisionInput, PrFacts } from "../lib/merge-decision";
-import type { Reviewer, ReviewerReport, ReviewFinding, ReviewRun } from "../lib/reviewers";
+import { undismissable, type Reviewer, type ReviewerReport, type ReviewFinding, type ReviewRun } from "../lib/reviewers";
 
 const OWNER = "owner@example.com";
 process.env.FACTORY_OWNER_EMAILS = OWNER;
@@ -305,9 +305,10 @@ const bothPr = (kody: Partial<ReviewFinding>[], bugbot: BugbotFacts["findings"] 
 }
 handsOver({ ...BOTH, pr: bothPr([{ severity: "critical" }]), assessment: dismissing(dismiss("kody", KODY_0)) }, /^Kody の指摘（Bug、critical）はオーナーしか却下できません: /, "Kody critical is the owner's to dismiss");
 handsOver({ ...BOTH, pr: bothPr([{ severity: "medium", category: "SECURITY" }]), assessment: dismissing(dismiss("kody", KODY_0)) }, /^Kody の指摘（SECURITY、medium）はオーナーしか/, "so is a Security finding, in any case");
-handsOver({ ...BOTH, pr: bothPr([{ severity: null, category: null }]), assessment: dismissing(dismiss("kody", KODY_0)) }, /^Kody の指摘（重要度なし）はオーナーしか/, "and one without a severity");
+handsOver({ ...BOTH, pr: bothPr([{ severity: null, category: null }]), assessment: dismissing(dismiss("kody", KODY_0)) }, /^Kody の指摘（分類なし、重要度なし）はオーナーしか/, "and one without a severity");
+handsOver({ ...BOTH, pr: bothPr([{ severity: "medium", category: null }]), assessment: dismissing(dismiss("kody", KODY_0)) }, /^Kody の指摘（分類なし、medium）はオーナーしか/, "and one without a category");
 handsOver({ ...BOTH, pr: bothPr([], [{ severity: "high", resolved: false }]), assessment: dismissing(dismiss("bugbot", BUGBOT_0)) }, /^Bugbot の指摘（high）はオーナーしか/, "and Bugbot high");
-handsOver({ ...BOTH, pr: bothPr([{ severity: "medium" }]), assessment: dismissing(dismiss("kody", findingUrl(999))) }, /^エージェントが却下した指摘が Kody の指摘に見つかりません: /, "a URL that names no finding");
+handsOver({ ...BOTH, pr: bothPr([{ severity: "medium" }]), assessment: dismissing(dismiss("kody", findingUrl(999))) }, /^エージェントが却下した 1 件目の指摘が Kody の指摘に見つかりません。$/, "a URL that names no finding, without echoing it");
 handsOver(
   { ...BOTH, pr: bothPr([{ severity: "medium" }, { severity: "critical" }]), assessment: dismissing(dismiss("kody", KODY_0), dismiss("kody", findingUrl(101))) },
   /^Kody の未解決の指摘（low を除く）が 2 件あります。$/,
@@ -450,6 +451,18 @@ assert.deepEqual(
   assert.deepEqual(found, { id: "PRRT_x", url: `https://github.com/o/r/pull/9#discussion_r${threadId}`, severity: "high", category: null, open: true, where: { path: "lib/a.ts", line: null, outdated: true } }, "a finding says which thread, where, and whether the diff moved on");
   assert.deepEqual(bugbotReportOf(PENDING, graph([thread("cursor", "**High Severity**")])).findings.length, 1, "a run still pending keeps what the last one found");
   assert.deepEqual(bugbotReportOf({ state: "failed", why: "timed_out" }, graph([])), { state: "failed", why: "timed_out", findings: [] });
+  const resolvedBy = (login: string | null) => ({ ...thread("cursor", "**High Severity** x", true), resolvedBy: login ? { login } : null });
+  assert.deepEqual(
+    legacyFindings(bugbotReportOf({ state: "reviewed" }, graph([resolvedBy("cursor[bot]"), resolvedBy("cursor"), resolvedBy("owner"), resolvedBy("factory-app[bot]"), resolvedBy(null)]))),
+    [
+      { severity: "high", resolved: true },
+      { severity: "high", resolved: true },
+      { severity: "high", resolved: false },
+      { severity: "high", resolved: false },
+      { severity: "high", resolved: false },
+    ],
+    "a Bugbot high closes only when Bugbot resolves it, since an agent may resolve with the owner's own login",
+  );
 }
 const kodyBody = (severity: string | null, category = "Bug") =>
   [
@@ -466,6 +479,15 @@ assert.equal(
   null,
   "a severity badge below the first line is quoted, not the finding's",
 );
+{
+  const [found] = reviewsOf(
+    { bugbot: PENDING, kody: { state: "reviewed" } },
+    graph([thread("kody-ai", `Missing check\n${kodyBody("medium", "Security")}`)]),
+    ["kody"],
+  ).kody!.findings;
+  assert.deepEqual([found!.category, found!.severity], [null, null], "badges pushed off the first line read as neither category nor severity");
+  assert.ok(undismissable("kody", found!), "so the owner, not the agent, sets that finding aside");
+}
 {
   const reviewed = { bugbot: { state: "reviewed" }, kody: { state: "reviewed" } } as const;
   const threads = graph([

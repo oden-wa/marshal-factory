@@ -87,6 +87,16 @@ assert.match(prCommentBody({ ...base, outcome: "handover", autonomy: "trial", re
     "a merge records each required reviewer's state, so an owner's merge over a failed review stays on the PR",
   );
   assert.doesNotMatch(prCommentBody(approved, assessment)!, /却下した指摘/);
+  for (const autonomy of ["trial", "auto"] as const) {
+    const handover = prCommentBody({ ...base, outcome: "handover", autonomy, reasons: ["Kody の未解決の指摘（low を除く）が 1 件あります。"], review: { ...approved.review!, dismissed: [dismissed] } }, assessment)!;
+    assert.match(handover, /\*\*レビュー\*\*\n\n- Bugbot: レビュー済み/, `a ${autonomy} handover records each reviewer's state too`);
+    assert.match(handover, /\*\*却下した指摘\*\*\n\n- \[Kody · medium\]/, `and the findings the agent dismissed (${autonomy})`);
+  }
+  assert.doesNotMatch(
+    prCommentBody({ ...base, outcome: "handover", autonomy: "auto", reasons: ["Kody の指摘（Bug、critical）はオーナーしか却下できません: u"], review: approved.review }, assessment)!,
+    /却下した指摘/,
+    "a refused dismissal voids them all, so a refusal handover lists none",
+  );
 }
 
 // --- fake GitHub

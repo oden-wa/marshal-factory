@@ -88,10 +88,12 @@ export function prCommentBody(decision: MergeDecision, assessment: MergeAssessme
       case "merge":
         return decision.autonomy === "trial" ? ["マージ可と判断（試行）", evidenceLine(decision), reviewersBlock(decision), dismissedBlock(decision), ...assessmentBlock(assessment)] : null;
       case "handover":
-        if (decision.autonomy === "trial") return [`引き継ぎと判断（試行）。理由:\n\n${bullets(decision.reasons)}`];
+        if (decision.autonomy === "trial") return [`引き継ぎと判断（試行）。理由:\n\n${bullets(decision.reasons)}`, reviewersBlock(decision), dismissedBlock(decision)];
         return [
           "レビューをお願いします",
           bullets(decision.reasons),
+          reviewersBlock(decision),
+          dismissedBlock(decision),
           assessment?.notes ? `**補足**\n\n${assessment.notes}` : "",
         ];
       default: {

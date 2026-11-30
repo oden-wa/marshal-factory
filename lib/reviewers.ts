@@ -58,7 +58,7 @@ export function undismissable(reviewer: Reviewer, finding: ReviewFinding): boole
     case "bugbot":
       return finding.severity === "high";
     case "kody":
-      return finding.severity === null || finding.severity === "critical" || /^security$/i.test(finding.category ?? "");
+      return finding.severity === null || finding.severity === "critical" || finding.category === null || /^security$/i.test(finding.category);
     default: {
       const never: never = reviewer;
       throw new Error(`unknown reviewer ${String(never)}`);

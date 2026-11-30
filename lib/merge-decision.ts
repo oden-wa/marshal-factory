@@ -199,18 +199,19 @@ export function dismissalsOf(policy: RepoPolicy, assessment: MergeAssessment | n
   const { reviews } = pr;
   const accepted: AcceptedDismissal[] = [];
   const refused: string[] = [];
-  for (const dismissal of assessment.dismissals ?? []) {
+  for (const [i, dismissal] of (assessment.dismissals ?? []).entries()) {
     if (!policy.requiredReviewers.includes(dismissal.reviewer)) continue;
     const label = REVIEWER_LABELS[dismissal.reviewer];
     const finding = reviews[dismissal.reviewer]?.findings.find((f) => f.url === dismissal.finding);
     if (!finding) {
-      refused.push(`エージェントが却下した指摘が ${label} の指摘に見つかりません: ${dismissal.finding}`);
+      refused.push(`エージェントが却下した ${i + 1} 件目の指摘が ${label} の指摘に見つかりません。`);
       continue;
     }
     if (!blocks(dismissal.reviewer, finding) || accepted.some((a) => a.finding.id === finding.id)) continue;
     if (undismissable(dismissal.reviewer, finding)) {
-      const what = [finding.category, finding.severity ?? "重要度なし"].filter(Boolean).join("、");
-      refused.push(`${label} の指摘（${what}）はオーナーしか却下できません: ${dismissal.finding}`);
+      const category = finding.category ?? (dismissal.reviewer === "kody" ? "分類なし" : null);
+      const what = [category, finding.severity ?? "重要度なし"].filter(Boolean).join("、");
+      refused.push(`${label} の指摘（${what}）はオーナーしか却下できません: ${finding.url}`);
       continue;
     }
     accepted.push({ ...dismissal, finding });
