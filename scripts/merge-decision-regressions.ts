@@ -441,6 +441,10 @@ for (const conclusion of ["failure", "cancelled", null]) {
 assert.equal(checkStateOf([run("ci", "completed", "success")], none, true, undefined, undefined, ["Kody Code Review"]).checks, "pending", "missing branch-required Kody still blocks when CI exists");
 assert.equal(checkStateOf([run("ci", "completed", "success"), kody("completed", "success")], none, true, undefined, { runs: [], complete: false }, ["Kody Code Review"]).checks, "pending", "branch-required Kody needs its history even with ordinary CI");
 assert.equal(checkStateOf([run("ci", "completed", "success"), kody("completed", "failure"), kody("completed", "success", "2027-01-01T00:01:00Z")], none, true, undefined, undefined, ["Kody Code Review"]).checks, "success", "a successful latest retry satisfies branch-required Kody with CI");
+for (const ordinary of [[], [run("ci", "completed", "success")]]) {
+  const forged = [...ordinary, run("Kody Code Review", "completed", "success")];
+  assert.equal(checkStateOf(forged, none, true, undefined, undefined, ["Kody Code Review"]).checks, "pending", "a different app's same-name success cannot satisfy required Kody");
+}
 const partialKody = checkStateOf([run("ci", "completed", "success"), kody("completed", "success")], none, true, undefined, { runs: [], complete: false });
 assert.equal(partialKody.checks, "success", "unread optional Kody history does not block complete CI");
 assert.equal(partialKody.reviewRuns.kody.state, "pending", "required Kody still waits for complete history");
@@ -682,15 +686,16 @@ try {
   const pasted = { id: 900, node_id: "person", body: `@kody start-review\n\n${marker}`, user: { type: "User" } };
   const quoted = { id: 901, node_id: "quoted", body: `> ${marker}\n\nOn it.`, user: { type: "Bot" } };
   const foreign = { id: 902, node_id: "foreign-bot", body: pasted.body, user: { type: "Bot" } };
-  comments.push(pasted, quoted, foreign);
+  const embedded = { id: 903, node_id: "owned-decision", body: `<!-- marshal-factory:decision -->\n\nReview needed\n\n~~~\n${marker}\n~~~`, user: { type: "Bot" } };
+  comments.push(pasted, quoted, foreign, embedded);
   assert.equal(await client.startKodyReview("https://github.com/o/r/pull/9", "h9"), "created", "a person's copy, a bot's quote and another bot's exact copy are not ours");
   assert.equal(await client.startKodyReview("https://github.com/o/r/pull/9", "h9"), "unchanged", "asking again for the same head posts nothing");
   assert.equal(await client.startKodyReview("https://github.com/o/r/pull/9", "h9b"), "created", "a new head is asked once more");
-  assert.deepEqual(comments.slice(0, 3), [pasted, quoted, foreign], "other authors' comments are left unchanged");
+  assert.deepEqual(comments.slice(0, 4), [pasted, quoted, foreign, embedded], "other authors and an owned decision quoting the marker are left unchanged");
   authorshipError = true;
   await assert.rejects(client.startKodyReview("https://github.com/o/r/pull/9", "h9"), "unread authorship cannot authorize a write or suppress a request as already sent");
   authorshipError = false;
-  comments.splice(0, 3);
+  comments.splice(0, 4);
   assert.equal(comments.length, 2);
   for (const { body } of comments) {
     assert.match(body, /^@kody start-review\n/, "Kody reads a command only at the start of the comment");

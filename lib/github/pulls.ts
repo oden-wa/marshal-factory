@@ -150,13 +150,11 @@ export function checkStateOf(
   const kodyComplete = complete && (kodyHistory?.complete ?? true);
   const passed = (name: string) => {
     const named = runs.filter((run) => run.name === name);
-    const hasKody = named.some(isKody);
-    if (hasKody && !kodyComplete) return false;
-    const kody = hasKody ? kodyRuns : [];
-    const latest = latestKodyRuns(kody);
-    if (kody.length > 0 && latest.length === 0) return false;
-    const current = [...named.filter((run) => !isKody(run)), ...latest];
-    return current.length > 0 && current.every((run) => runState(run) === "success");
+    if (name === KODY_CHECK) {
+      const latest = latestKodyRuns(kodyRuns);
+      return kodyComplete && latest.length > 0 && latest.every((run) => runState(run) === "success");
+    }
+    return named.length > 0 && named.every((run) => runState(run) === "success");
   };
   if (states.length > 0 && requiredChecks.includes(KODY_CHECK) && !passed(KODY_CHECK)) states.push("pending");
   const unreported = states.length === 0 && noCi !== undefined && noCi.required.every(passed) && noCi.now - noCi.pushedAt >= noCi.graceMs;
@@ -367,11 +365,11 @@ export function pullsClient({ api, tokens }: { api: string; tokens: TokenSource 
   }
 
   /**
-   * Creates or edits the one comment on the PR that carries `marker`, so a decision is never posted
-   * twice. Ours is authored by the authenticated App and has the marker on a line of its own:
+   * Creates or edits the one comment on the PR that starts with `prefix`, so a decision is never posted
+   * twice. Ours is authored by the authenticated App and starts with the generated identifier:
    * other authors and quoted markers are left alone. Past the pages it reads it can't tell, so it throws.
    */
-  async function upsertComment(url: string, marker: string, body: string): Promise<CommentWrite> {
+  async function upsertComment(url: string, prefix: string, body: string): Promise<CommentWrite> {
     const { repo, number } = parsePullUrl(url);
     const commentSchema = z.array(
       z.object({ id: z.number(), node_id: z.string(), body: z.string().nullable().optional(), user: z.object({ type: z.string() }).nullable().optional() }),
@@ -379,7 +377,7 @@ export function pullsClient({ api, tokens }: { api: string; tokens: TokenSource 
     for (let page = 1; page <= FILE_PAGES; page++) {
       const { json } = await request(repo, "GET", `/repos/${repo}/issues/${number}/comments?per_page=100&page=${page}`);
       const batch = commentSchema.parse(json);
-      const candidates = batch.filter((c) => c.user?.type === "Bot" && (c.body ?? "").split("\n").includes(marker));
+      const candidates = batch.filter((c) => c.user?.type === "Bot" && (c.body === prefix || c.body?.startsWith(`${prefix}\n`)));
       let ours: (typeof batch)[number] | undefined;
       if (candidates.length > 0) {
         const { json } = await request(repo, "POST", "/graphql", {
@@ -523,7 +521,8 @@ export function pullsClient({ api, tokens }: { api: string; tokens: TokenSource 
      */
     async startKodyReview(url: string, headSha: string): Promise<CommentWrite> {
       const marker = `<!-- marshal-factory:kody-start-review ${headSha} -->`;
-      return upsertComment(url, marker, `@kody start-review\n\n${marker}`);
+      const body = `@kody start-review\n\n${marker}`;
+      return upsertComment(url, body, body);
     },
 
     /** `sha` pins the head, so a push since the decision makes GitHub refuse the merge. */
