@@ -60,7 +60,7 @@ export type SettingsDeps = {
   save: (choice: Required<SettingsChoice>, by: string) => Promise<void>;
 };
 
-export type SettingsOutcome = { ok: true } | { ok: false; status: 400 | 403 | 502; message: string };
+export type SettingsOutcome = { ok: true } | { ok: false; status: 400 | 403 | 409 | 502; message: string };
 
 export const readRepoSettings = (database: Db): Promise<RepoSettingsRow[]> => database.select().from(repoSettings);
 
