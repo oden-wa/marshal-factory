@@ -137,7 +137,7 @@ const pulls = new Map<string, Pull>();
 const pullKey = (repo: string, n: number) => `${repo}#${n}`;
 const repoFlags = new Map<string, Record<string, unknown>>();
 const checksOf = new Map<string, { runs: { name: string; status: string; conclusion: string | null }[]; statuses: { context: string; state: string }[] }>();
-const comments = new Map<string, { id: number; body: string; user: { type: string } }[]>();
+const comments = new Map<string, { id: number; node_id: string; body: string; user: { type: string } }[]>();
 const writes: { method: string; path: string; body: Record<string, unknown> }[] = [];
 let nextComment = 1;
 let nextPull = 900;
@@ -196,6 +196,10 @@ const server = await serve(0, async (request) => {
     const state = checks.statuses.some((s) => s.state !== "success") ? "failure" : "success";
     return Response.json({ state, total_count: checks.statuses.length, statuses: checks.statuses });
   }
+  if (path === "/graphql" && typeof body.query === "string" && body.query.includes("viewerDidAuthor")) {
+    const ids = (body.variables as { ids: string[] }).ids;
+    return Response.json({ data: { nodes: ids.map((id) => ({ id, viewerDidAuthor: true })) } });
+  }
   if (path === "/graphql") return Response.json({ data: { repository: { pullRequest: { reviewThreads: { pageInfo: { hasNextPage: false }, nodes: [] } } } } });
   if ((m = /^\/repos\/([^/]+\/[^/]+)\/issues\/(\d+)\/events$/.exec(path))) {
     const p = pulls.get(pullKey(m[1]!, Number(m[2])));
@@ -204,7 +208,7 @@ const server = await serve(0, async (request) => {
   if ((m = /^\/repos\/([^/]+\/[^/]+)\/issues\/(\d+)\/comments$/.exec(path))) {
     const list = comments.get(pullKey(m[1]!, Number(m[2]))) ?? [];
     if (request.method === "GET") return Response.json(list);
-    list.push({ id: nextComment++, body: String(body.body), user: { type: "Bot" } });
+    list.push({ node_id: `comment-${nextComment}`, id: nextComment++, body: String(body.body), user: { type: "Bot" } });
     comments.set(pullKey(m[1]!, Number(m[2])), list);
     return Response.json({}, { status: 201 });
   }

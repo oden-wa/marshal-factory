@@ -140,13 +140,18 @@ export function checkStateOf(
   status: z.infer<typeof combinedStatusSchema>,
   complete = true,
   noCi?: NoCiFacts,
+  kodyHistory?: { runs: readonly CheckRun[]; complete: boolean },
 ): { checks: CheckState; reviewRuns: Record<Reviewer, ReviewRun> } {
   const states: CheckState[] = runs.filter((run) => !isReviewRun(run)).map(runState);
   if (status.total_count > 0) states.push(status.state === "success" ? "success" : status.state === "pending" ? "pending" : "failure");
   if (!complete) states.push("pending");
+  const kodyRuns = kodyHistory?.runs ?? runs.filter(isKody);
+  const kodyComplete = complete && (kodyHistory?.complete ?? true);
   const passed = (name: string) => {
     const named = runs.filter((run) => run.name === name);
-    const kody = named.filter(isKody);
+    const hasKody = named.some(isKody);
+    if (hasKody && !kodyComplete) return false;
+    const kody = hasKody ? kodyRuns : [];
     const latest = latestKodyRuns(kody);
     if (kody.length > 0 && latest.length === 0) return false;
     const current = [...named.filter((run) => !isKody(run)), ...latest];
@@ -155,7 +160,7 @@ export function checkStateOf(
   const unreported = states.length === 0 && noCi !== undefined && noCi.required.every(passed) && noCi.now - noCi.pushedAt >= noCi.graceMs;
   const checks: CheckState = states.includes("failure") ? "failure" : unreported ? "none" : states.length === 0 || states.includes("pending") ? "pending" : "success";
   const reviewRuns = reviewRunsOf(runs);
-  if (!complete) reviewRuns.kody = { state: "pending", why: "The check listing is incomplete" };
+  reviewRuns.kody = kodyComplete ? kodyRunOf(kodyRuns) : { state: "pending", why: "The Kody check listing is incomplete" };
   return { checks, reviewRuns };
 }
 
@@ -339,17 +344,6 @@ export function pullsClient({ api, tokens }: { api: string; tokens: TokenSource 
         return { total: combined.total_count, items: combined.statuses };
       }),
     ]);
-    if (runs.items.some(isKody)) {
-      const kody = await pages(repo, `/repos/${repo}/commits/${sha}/check-runs?check_name=${encodeURIComponent(KODY_CHECK)}&filter=all`, (json) => {
-        const { total_count, check_runs } = checkRunsSchema.parse(json);
-        return { total: total_count, items: check_runs };
-      });
-      return {
-        runs: [...runs.items.filter((run) => !isKody(run)), ...kody.items.filter(isKody)],
-        status: { ...combined, statuses: statuses.items },
-        complete: runs.complete && statuses.complete && kody.complete && kody.items.some(isKody),
-      };
-    }
     return { runs: runs.items, status: { ...combined, statuses: statuses.items }, complete: runs.complete && statuses.complete };
   }
 
@@ -372,18 +366,34 @@ export function pullsClient({ api, tokens }: { api: string; tokens: TokenSource 
 
   /**
    * Creates or edits the one comment on the PR that carries `marker`, so a decision is never posted
-   * twice. Ours is a bot's comment with the marker on a line of its own: a person quoting it, or a
-   * bot quoting it in a reply, is left alone. Past the pages it reads it can't tell, so it throws.
+   * twice. Ours is authored by the authenticated App and has the marker on a line of its own:
+   * other authors and quoted markers are left alone. Past the pages it reads it can't tell, so it throws.
    */
   async function upsertComment(url: string, marker: string, body: string): Promise<CommentWrite> {
     const { repo, number } = parsePullUrl(url);
     const commentSchema = z.array(
-      z.object({ id: z.number(), body: z.string().nullable().optional(), user: z.object({ type: z.string() }).nullable().optional() }),
+      z.object({ id: z.number(), node_id: z.string(), body: z.string().nullable().optional(), user: z.object({ type: z.string() }).nullable().optional() }),
     );
     for (let page = 1; page <= FILE_PAGES; page++) {
       const { json } = await request(repo, "GET", `/repos/${repo}/issues/${number}/comments?per_page=100&page=${page}`);
       const batch = commentSchema.parse(json);
-      const ours = batch.find((c) => c.user?.type === "Bot" && (c.body ?? "").split("\n").includes(marker));
+      const candidates = batch.filter((c) => c.user?.type === "Bot" && (c.body ?? "").split("\n").includes(marker));
+      let ours: (typeof batch)[number] | undefined;
+      if (candidates.length > 0) {
+        const { json } = await request(repo, "POST", "/graphql", {
+          body: {
+            query: "query($ids: [ID!]!) { nodes(ids: $ids) { ... on IssueComment { id viewerDidAuthor } } }",
+            variables: { ids: candidates.map((c) => c.node_id) },
+          },
+        });
+        const { data } = z.object({
+          errors: z.array(z.unknown()).max(0).optional(),
+          data: z.object({ nodes: z.array(z.object({ id: z.string(), viewerDidAuthor: z.boolean() })) }),
+        }).parse(json);
+        const authors = new Map(data.nodes.map((node) => [node.id, node.viewerDidAuthor]));
+        if (candidates.some((c) => !authors.has(c.node_id))) throw new Error("GitHub did not identify the comment authors");
+        ours = candidates.find((c) => authors.get(c.node_id));
+      }
       if (ours) {
         if (ours.body === body) return "unchanged";
         await request(repo, "PATCH", `/repos/${repo}/issues/comments/${ours.id}`, { body: { body } });
@@ -471,10 +481,19 @@ export function pullsClient({ api, tokens }: { api: string; tokens: TokenSource 
 
     async checkState(repo: RepoName, sha: string, { baseRef, seenAt, graceMs = DEFAULT_NO_CI_GRACE_MS, now = Date.now() }: CheckStateOptions = {}) {
       const report = await commitReport(repo, sha);
+      const kodyHistory = report.runs.some(isKody)
+        ? await pages(repo, `/repos/${repo}/commits/${sha}/check-runs?check_name=${encodeURIComponent(KODY_CHECK)}&filter=all`, (json) => {
+            const { total_count, check_runs } = checkRunsSchema.parse(json);
+            return { total: total_count, items: check_runs };
+          }).then(
+            ({ items, complete }) => ({ runs: items.filter(isKody), complete: complete && items.some(isKody) }),
+            () => ({ runs: [], complete: false }),
+          )
+        : undefined;
       // Without the base branch its required checks are unknown, so an empty report stays pending.
-      if (!onlyReviewBotsReported(report) || !baseRef) return checkStateOf(report.runs, report.status, report.complete);
+      if (!onlyReviewBotsReported(report) || !baseRef) return checkStateOf(report.runs, report.status, report.complete, undefined, kodyHistory);
       const [pushed, required] = await Promise.all([pushedAt(repo, sha, seenAt), requiredStatusChecks(repo, baseRef)]);
-      return checkStateOf(report.runs, report.status, report.complete, { pushedAt: pushed, now, graceMs, required });
+      return checkStateOf(report.runs, report.status, report.complete, { pushedAt: pushed, now, graceMs, required }, kodyHistory);
     },
 
     /** Whether Bugbot has a check run on the PR's head, in any state. */
