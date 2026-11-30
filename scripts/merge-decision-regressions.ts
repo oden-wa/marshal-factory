@@ -527,6 +527,23 @@ assert.deepEqual(
     "a Bugbot high closes only when Bugbot resolves it, since an agent may resolve with the owner's own login",
   );
 }
+{
+  const changed = thread("cursor", "**Medium Severity** revised", true, "owner");
+  for (const login of ["owner", "factory-app[bot]", null]) {
+    const edited = { ...changed, comments: { nodes: [{ ...changed.comments.nodes[0]!, editor: login ? { login } : null, lastEditedAt: "2027-01-01T00:01:00Z" }] } };
+    const finding = bugbotReportOf({ state: "reviewed" }, graph([edited])).findings[0]!;
+    assert.equal(finding.severity, null, "another or unknown editor cannot lower Bugbot High to Medium");
+    assert.ok(finding.open && undismissable("bugbot", finding), "untrusted severity cannot enable dismissal or human resolution");
+    const removed = { ...edited, comments: { nodes: [{ ...edited.comments.nodes[0]!, body: "Nothing to fix" }] } };
+    assert.equal(bugbotReportOf({ state: "reviewed" }, graph([removed])).findings.length, 1, "removing the severity cannot hide an edited Bugbot finding");
+    assert.equal(bugbotReportOf({ state: "reviewed" }, graph([{ ...edited, resolvedBy: { login: "cursor[bot]" } }])).findings[0]!.open, false, "Bugbot may still resolve its finding");
+  }
+  for (const login of ["cursor", "cursor[bot]"]) {
+    const edited = { ...changed, comments: { nodes: [{ ...changed.comments.nodes[0]!, editor: { login }, lastEditedAt: "2027-01-01T00:01:00Z" }] } };
+    const finding = bugbotReportOf({ state: "reviewed" }, graph([edited])).findings[0]!;
+    assert.deepEqual([finding.severity, finding.open], ["medium", false], "Bugbot-authored Medium still closes when anyone resolves it");
+  }
+}
 const kodyBody = (severity: string | null, category = "Bug") =>
   [
     "![kody code-review](https://img.shields.io/badge/kody-code--review-green)",

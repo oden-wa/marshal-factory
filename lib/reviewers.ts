@@ -56,7 +56,7 @@ export function blocks(reviewer: Reviewer, finding: ReviewFinding): boolean {
 export function undismissable(reviewer: Reviewer, finding: ReviewFinding): boolean {
   switch (reviewer) {
     case "bugbot":
-      return finding.severity === "high";
+      return finding.severity === null || finding.severity === "high";
     case "kody":
       return finding.severity === null || finding.severity === "critical" || finding.category === null || /^security$/i.test(finding.category);
     default: {
