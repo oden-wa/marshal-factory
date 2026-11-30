@@ -1,7 +1,7 @@
 import { z } from "zod";
-import type { MergeAssessment } from "./assessment";
+import { DISMISSAL_KINDS, type Dismissal, type MergeAssessment } from "./assessment";
 import { headEvidenceSchema, notVerifiedWhy, shortSha, type HeadEvidence } from "./evidence";
-import { REVIEWER_LABELS, blocks, type Reviewer, type ReviewerReport, type Severity } from "./reviewers";
+import { REVIEWERS, REVIEWER_LABELS, SEVERITIES, blocks, undismissable, type Reviewer, type ReviewerReport, type ReviewFinding, type Severity } from "./reviewers";
 import { uiFiles } from "./screenshots";
 
 // Whether a factory PR would merge on its own. The agent recommends merge unless it isn't confident
@@ -67,19 +67,34 @@ export type MergeWatch = z.infer<typeof watchSchema>;
 /** The most changed files a review summary lists; fileCount still counts them all. */
 export const REVIEW_FILE_LIMIT = 100;
 
-/** What the owner reviews in the inbox: the PR's changed files and Bugbot's findings at one head. */
+const int = z.number().int();
+
+/** What the owner reviews in the inbox: the PR's changed files and its required reviewers' findings at one head. */
 export const reviewSchema = z.object({
   headSha: z.string(),
   files: z.array(z.object({ path: z.string(), additions: z.number(), deletions: z.number() })),
-  fileCount: z.number().int(),
-  bugbot: z.object({
-    state: z.enum(["pending", "reviewed", "failed"]),
-    /** Unresolved findings by severity. */
-    high: z.number().int(),
-    medium: z.number().int(),
-    low: z.number().int(),
-    resolved: z.number().int(),
-  }),
+  fileCount: int,
+  reviewers: z.array(
+    z.object({
+      reviewer: z.enum(REVIEWERS),
+      state: z.enum(["pending", "skipped", "reviewed", "failed"]),
+      why: z.string().optional(),
+      /** Unresolved findings by severity, the dismissed ones aside; unrated ones carry no severity badge. */
+      open: z.object({ critical: int, high: int, medium: int, low: int, unrated: int }),
+      resolved: int,
+    }),
+  ),
+  dismissed: z.array(
+    z.object({
+      reviewer: z.enum(REVIEWERS),
+      url: z.string(),
+      severity: z.enum(SEVERITIES).nullable(),
+      kind: z.enum(DISMISSAL_KINDS),
+      reason: z.string(),
+      path: z.string(),
+      line: z.number().nullable(),
+    }),
+  ),
 });
 export type ReviewSummary = z.infer<typeof reviewSchema>;
 
@@ -116,8 +131,8 @@ export const mergeDecisionSchema = z.object({
   watch: watchSchema.optional(),
   /** Fingerprints of the decision comments last posted on the PR and in the source. */
   comments: z.object({ pr: z.string().optional(), source: z.string().optional() }).optional(),
-  /** The facts the decision read, for the inbox; absent when autonomy is off, which reads none. */
-  review: reviewSchema.optional(),
+  /** The facts the decision read, for the inbox; absent when autonomy is off, which reads none, and on an older row, which the inbox reads afresh. */
+  review: reviewSchema.optional().catch(undefined),
   /** Set when the owner approved this head in the inbox or run detail; the merge then skips the agent's and the policy's reasons. */
   approvedBy: z.string().optional(),
   /** What the evidence proved about headSha when the decision read it; absent when autonomy is off or before evidence existed. */
@@ -129,15 +144,13 @@ export type MergeDecision = z.infer<typeof mergeDecisionSchema>;
 
 /** `none`: no check run or status reported on the head past the grace period, and the base branch requires none. */
 export type CheckState = "success" | "pending" | "failure" | "none";
-/** Bugbot's check run on the head: still running (or not started), reviewed, or ended without a review. */
-export type BugbotReview = { state: "pending" } | { state: "reviewed" } | { state: "failed"; conclusion: string };
 export type ChangedFile = { path: string; additions: number; deletions: number };
 
 /** What GitHub says about the PR head. */
 export type PrFacts = {
   headSha: string;
   mergeable: "mergeable" | "conflicting" | "unknown";
-  /** Every check run and commit status on the head, Bugbot's aside; pending also when none reported yet, none once the repo has no CI. */
+  /** Every check run and commit status on the head, the review bots' aside; pending also when none reported yet, none once the repo has no CI. */
   checks: CheckState;
   /** Each reviewer's report; a required reviewer without one is treated as still pending. */
   reviews: Partial<Record<Reviewer, ReviewerReport>>;
@@ -167,20 +180,64 @@ export type Decision = { outcome: MergeOutcome; reasons: string[]; verify?: true
 
 const minutes = (ms: number) => Math.round(ms / 60_000);
 
+export type AcceptedDismissal = Omit<Dismissal, "finding"> & { finding: ReviewFinding };
+
+/**
+ * The agent's dismissals the gate accepts, or why it accepts none. Only a merge recommendation
+ * dismisses anything. A dismissal for a reviewer the repo doesn't require, or of a finding that
+ * doesn't block (low or resolved), is passed over, and one dismissal the agent may not make voids
+ * them all. Dismissals made at another commit, or at one the reporter never recorded, void them all too.
+ */
+export function dismissalsOf(policy: RepoPolicy, assessment: MergeAssessment | null, pr: Pick<PrFacts, "headSha" | "reviews">): { accepted: AcceptedDismissal[]; refused: string[] } {
+  const dismissals = assessment?.recommendation === "merge"
+    ? [...(assessment.dismissals ?? []).entries()]
+        .filter(([, d]) => policy.requiredReviewers.includes(d.reviewer))
+        .map(([i, dismissal]) => ({ i, dismissal, finding: pr.reviews[dismissal.reviewer]?.findings.find((f) => f.url === dismissal.finding) }))
+        .filter(({ dismissal, finding }) => !finding || blocks(dismissal.reviewer, finding))
+    : [];
+  if (!assessment || dismissals.length === 0) return { accepted: [], refused: [] };
+  if (assessment.headSha !== pr.headSha) {
+    const why = assessment.headSha
+      ? `エージェントの却下は ${shortSha(assessment.headSha)} の時点のもので、プルリクエストの最新は ${shortSha(pr.headSha)} です。`
+      : `エージェントの却下がどのコミットに対するものか記録がありません（プルリクエストの最新は ${shortSha(pr.headSha)}）。`;
+    return { accepted: [], refused: [why] };
+  }
+  const accepted: AcceptedDismissal[] = [];
+  const refused: string[] = [];
+  for (const { i, dismissal, finding } of dismissals) {
+    const label = REVIEWER_LABELS[dismissal.reviewer];
+    if (!finding) {
+      refused.push(`エージェントが却下した ${i + 1} 件目の指摘が ${label} の指摘に見つかりません。`);
+      continue;
+    }
+    if (accepted.some((a) => a.finding.id === finding.id)) continue;
+    if (undismissable(dismissal.reviewer, finding)) {
+      const category = finding.category ?? (dismissal.reviewer === "kody" ? "分類なし" : null);
+      const what = [category, finding.severity ?? "重要度なし"].filter(Boolean).join("、");
+      refused.push(`${label} の指摘（${what}）はオーナーしか却下できません: ${finding.url}`);
+      continue;
+    }
+    accepted.push({ ...dismissal, finding });
+  }
+  return refused.length > 0 ? { accepted: [], refused } : { accepted, refused };
+}
+
 /** Hard limits only; each failure is one plain reason. */
 function hardLimits(input: DecisionInput, pr: PrFacts) {
   const reasons: string[] = [];
   if (input.labels.some((l) => l.toLowerCase() === REVIEW_LABEL)) reasons.push(`イシューに "${REVIEW_LABEL}" ラベルが付いています。`);
   if (pr.checks === "failure") reasons.push("最新のコミットでチェックが失敗しました。");
   if (pr.mergeable === "conflicting") reasons.push("プルリクエストがベースブランチとコンフリクトしています。");
+  const { accepted, refused } = dismissalsOf(input.policy, input.assessment, pr);
   for (const reviewer of input.policy.requiredReviewers) {
     const report = pr.reviews[reviewer];
     if (!report) continue;
     const label = REVIEWER_LABELS[reviewer];
     if (report.state === "failed") reasons.push(`${label} がレビューを完了しませんでした（${report.why}）。`);
-    const open = report.findings.filter((f) => blocks(reviewer, f));
-    if (open.length > 0) reasons.push(`${label} の未解決の medium または high の指摘が ${open.length} 件あります。`);
+    const open = report.findings.filter((f) => blocks(reviewer, f) && !accepted.some((a) => a.finding.id === f.id));
+    if (open.length > 0) reasons.push(`${label} の未解決の指摘（low を除く）が ${open.length} 件あります。`);
   }
+  reasons.push(...refused);
   for (const name of input.policy.unknownReviewers) reasons.push(`リポジトリの設定にある必須レビュアー「${name}」を、このファクトリーは読めません。リポジトリの設定を保存し直すと外れます。`);
   return reasons;
 }
@@ -241,7 +298,8 @@ function waitingOn(input: DecisionInput, pr: PrFacts) {
   const waiting: string[] = [];
   if (pr.checks === "pending") waiting.push("チェック");
   for (const reviewer of input.policy.requiredReviewers) {
-    if ((pr.reviews[reviewer]?.state ?? "pending") === "pending") waiting.push(REVIEWER_LABELS[reviewer]);
+    const state = pr.reviews[reviewer]?.state ?? "pending";
+    if (state === "pending" || state === "skipped") waiting.push(REVIEWER_LABELS[reviewer]);
   }
   if (pr.mergeable === "unknown") waiting.push("GitHub のマージ可否の確認");
   if (evidenceReasons(input, pr).length === 0 && input.evidence.state !== "verified") waiting.push(verificationWait(pr));
@@ -271,22 +329,33 @@ export function decideMerge(input: DecisionInput): Decision {
 /** Said on a merge where the factory's evidence at the head stood in for CI. */
 export const noCiReason = (headSha: string) => `このリポジトリには CI がないため、${shortSha(headSha)} でのファクトリー自身のチェックを根拠にしています。`;
 
-/** The inbox's summary is Bugbot's alone; a PR whose Bugbot was never read shows it as pending with nothing found. */
-export function reviewSummary(pr: Pick<PrFacts, "headSha" | "files" | "reviews">): ReviewSummary {
-  const bugbot = pr.reviews.bugbot ?? { state: "pending" as const, why: "not read", findings: [] };
-  const open = bugbot.findings.filter((f) => f.open);
-  const count = (severity: Severity) => open.filter((f) => f.severity === severity).length;
+/** Each required reviewer's line and the accepted dismissals; a reviewer never read shows as pending with nothing found. */
+export function reviewSummary(pr: Pick<PrFacts, "headSha" | "files" | "reviews">, policy: RepoPolicy, assessment: MergeAssessment | null): ReviewSummary {
+  const { accepted } = dismissalsOf(policy, assessment, pr);
+  const dismissedIds = new Set(accepted.map((a) => a.finding.id));
   return {
     headSha: pr.headSha,
     files: pr.files.slice(0, REVIEW_FILE_LIMIT).map(({ path, additions, deletions }) => ({ path, additions, deletions })),
     fileCount: pr.files.length,
-    bugbot: { state: bugbot.state, high: count("high"), medium: count("medium"), low: count("low"), resolved: bugbot.findings.length - open.length },
+    reviewers: policy.requiredReviewers.map((reviewer) => {
+      const report = pr.reviews[reviewer] ?? { state: "pending" as const, why: "not read", findings: [] };
+      const open = report.findings.filter((f) => f.open && !dismissedIds.has(f.id));
+      const count = (severity: Severity | null) => open.filter((f) => f.severity === severity).length;
+      return {
+        reviewer,
+        state: report.state,
+        ...("why" in report && { why: report.why }),
+        open: { critical: count("critical"), high: count("high"), medium: count("medium"), low: count("low"), unrated: count(null) },
+        resolved: report.findings.filter((f) => !f.open).length,
+      };
+    }),
+    dismissed: accepted.map(({ reviewer, kind, reason, finding }) => ({ reviewer, url: finding.url, severity: finding.severity, kind, reason, path: finding.where.path, line: finding.where.line })),
   };
 }
 
 /**
  * What still stops a merge the owner approved. Only facts about the PR count: the agent's
- * reasons, the policy's limits and Bugbot's findings are the owner's to overrule.
+ * reasons, the policy's limits and the reviewers' findings are the owner's to overrule.
  */
 export function approvalBlockers(pr: Pick<PrFacts, "checks" | "mergeable">): string[] {
   const reasons: string[] = [];

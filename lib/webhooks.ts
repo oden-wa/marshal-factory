@@ -76,7 +76,7 @@ const FORWARDED_REVIEWS = new Set(["changes_requested", "commented"]);
 
 /**
  * A person's review asking for changes, or commenting on the code. Bots, the factory's own App
- * among them, are not reviewers here; Bugbot's findings reach the agent through its own playbook.
+ * among them, are not reviewers here.
  */
 function reviewIntent(body: unknown): IntentDraft | null {
   const { action, review, pull_request } = githubReviewSchema.parse(body);

@@ -15,6 +15,7 @@ import { parseAssessment } from "@/lib/assessment";
 import { INBOX_LABELS, inboxItems, inboxReason, type InboxItem, type InboxKind } from "@/lib/inbox";
 import { stopLine, stopView } from "@/lib/stop";
 import { AUTONOMY_LABELS, type ReviewSummary } from "@/lib/merge-decision";
+import { REVIEWER_LABELS } from "@/lib/reviewers";
 import { sourceLink } from "@/lib/sources/shapes";
 import { cn } from "@/lib/utils";
 import type { BoardCard } from "./cards";
@@ -24,6 +25,7 @@ import { InboxActions } from "./inbox-actions";
 import { FullViewToggle, useEscapeToSidePanel, type FullView } from "./full-view";
 import { jobsHref } from "./job-view";
 import { Confidence } from "./merge-decision";
+import { reviewerLine } from "./reviewer-line";
 import { useRowKeys } from "./row-keys";
 import { ShortTime } from "./time";
 
@@ -190,14 +192,13 @@ function Assessment({ job }: { job: JobRow }) {
 
 type Loaded = { kind: "loading" } | { kind: "ready"; review: ReviewSummary | null } | { kind: "failed"; message: string };
 
-/** The PR's files and Bugbot's findings, read on the server so the browser never calls GitHub. */
 function useReview(job: JobRow, wanted: boolean) {
   const [loaded, setLoaded] = useState<Loaded>({ kind: "loading" });
   const head = job.stage_event_id;
   useEffect(() => {
     if (!wanted) return;
     const controller = new AbortController();
-    fetch(`/api/jobs/${encodeURIComponent(job.key)}/review`, { signal: controller.signal })
+    fetch(`/api/jobs/${encodeURIComponent(job.key)}/review?version=2`, { signal: controller.signal })
       .then(async (res) => {
         const body = (await res.json().catch(() => ({}))) as { review?: ReviewSummary | null; error?: string };
         setLoaded(res.ok ? { kind: "ready", review: body.review ?? null } : { kind: "failed", message: body.error ?? `The panel answered ${res.status}.` });
@@ -208,27 +209,46 @@ function useReview(job: JobRow, wanted: boolean) {
   return loaded;
 }
 
-function bugbotLine(bugbot: ReviewSummary["bugbot"]) {
-  switch (bugbot.state) {
-    case "pending":
-      return { text: "Bugbot hasn't finished its review.", tone: "text-muted-foreground" };
-    case "failed":
-      return { text: "Bugbot didn't complete its review.", tone: "text-warning" };
-    case "reviewed": {
-      const open = [
-        bugbot.high && `${bugbot.high} high`,
-        bugbot.medium && `${bugbot.medium} medium`,
-        bugbot.low && `${bugbot.low} low`,
-      ].filter(Boolean);
-      const resolved = bugbot.resolved ? ` · ${bugbot.resolved} resolved` : "";
-      if (open.length === 0) return { text: `No open findings${resolved}`, tone: "text-success" };
-      return { text: `${open.join(", ")} unresolved${resolved}`, tone: bugbot.high || bugbot.medium ? "text-destructive" : "text-muted-foreground" };
-    }
-    default: {
-      const never: never = bugbot.state;
-      throw new Error(`unknown Bugbot state ${String(never)}`);
-    }
-  }
+const KIND_LABELS = { "false-positive": "False positive", "over-engineering": "Over-engineering" } as const;
+
+function Reviews({ review }: { review: ReviewSummary }) {
+  if (review.reviewers.length === 0) return null;
+  return (
+    <Section title="Reviews">
+      <ul className="flex flex-col gap-0.5">
+        {review.reviewers.map((line) => {
+          const { text, tone } = reviewerLine(line);
+          return (
+            <li key={line.reviewer} className={tone}>
+              {text}
+            </li>
+          );
+        })}
+      </ul>
+      {review.dismissed.length > 0 && (
+        <div className="flex flex-col gap-1">
+          <p className="text-xs font-medium text-muted-foreground">Dismissed by the agent · {review.dismissed.length}</p>
+          <ul className="flex flex-col gap-1.5">
+            {review.dismissed.map((d) => (
+              <li key={d.url} className="flex flex-col text-xs">
+                <a href={d.url} target="_blank" rel="noreferrer" className="flex items-center gap-2 font-mono hover:underline">
+                  <span className="shrink-0">
+                    {REVIEWER_LABELS[d.reviewer]} · {d.severity ?? "unrated"}
+                  </span>
+                  <span className="min-w-0 truncate text-muted-foreground" title={d.path}>
+                    {d.line === null ? d.path : `${d.path}:${d.line}`}
+                  </span>
+                </a>
+                <span className="text-muted-foreground">
+                  {KIND_LABELS[d.kind]}: {d.reason}
+                </span>
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+    </Section>
+  );
 }
 
 function Review({ loaded, prUrl }: { loaded: Loaded; prUrl: string }) {
@@ -252,15 +272,12 @@ function Review({ loaded, prUrl }: { loaded: Loaded; prUrl: string }) {
   }
   const review = loaded.review;
   if (!review) return null;
-  const bugbot = bugbotLine(review.bugbot);
   const added = review.files.reduce((sum, f) => sum + f.additions, 0);
   const removed = review.files.reduce((sum, f) => sum + f.deletions, 0);
   const files = `${prUrl}/files`;
   return (
     <>
-      <Section title="Bugbot">
-        <p className={bugbot.tone}>{bugbot.text}</p>
-      </Section>
+      <Reviews review={review} />
       <Section title={`Changed files · ${review.fileCount}`}>
         <p className="text-xs text-muted-foreground">
           <span className="text-success">+{added}</span> <span className="text-destructive">−{removed}</span> at{" "}
