@@ -4,7 +4,7 @@ A software factory that turns Linear issues into pull requests while you watch.
 
 You label an issue in Linear, file one from the panel, or send one from Slack. A runner on your Mac picks it up within seconds and starts a [T3 Code](https://github.com/pingdotgg/t3code) thread for it on its own branch, `factory/<issue>`, either on the Mac itself or in its own [Modal](https://modal.com) sandbox in the cloud. The thread runs a harness (Claude Code, Codex, or another agent T3 offers, such as Cursor) with PStack, and works the issue on its own: triage, investigation, implementation, verification, and a pull request. Every stage, subagent, model and dollar spent streams live to a web panel, and Slack tells you when something needs you. When the agent needs a decision, it asks on the Linear issue and continues once you reply.
 
-When the PR is ready, the agent reports whether it is confident it built what the issue asked for. In repos you switch to **Merge when confident**, the factory merges every PR the agent is confident about and that clears the hard limits (green checks, no conflicts, no open Bugbot findings, checks verified at the PR head), and reverts a merge that turns main red. Everything else is handed to you to review and merge from the panel, Slack or GitHub ([Merge decisions](docs/operations.md#merge-decisions)).
+When the PR is ready, the agent reports whether it is confident it built what the issue asked for. In repos set to **Merge when confident**, the factory merges a confident agent's PR only if it clears the hard limits. The PR needs verification at its current head and a completed review from every required reviewer. Failed or pending checks, conflicts, and unresolved findings that block a merge all prevent automatic merging. The factory reverts a merge that turns main red. If the factory hands over a PR, review it in the panel, Slack, or GitHub. [Merge decisions](docs/operations.md#merge-decisions) explains what blocks a merge.
 
 ![The whole factory: sources, Neon, your Mac, Modal, Vercel and GitHub, with the numbered path one ticket takes](docs/images/factory-diagram.jpg)
 
@@ -204,7 +204,7 @@ Then restart the runner so it loads the new repo: `bun scripts/install-runner.ts
 
 ## Repositories
 
-The factory can work in several repos. **Repositories** in the panel lists each one with its open jobs, its last job, where its jobs can run (Modal, a runner's local checkout, or neither yet) and how far the factory may merge there. Open a repo to change its display name, make it the default, disable it, give it a default harness and place, or set merging and **Require Bugbot review**.
+The factory can work in several repos. **Repositories** in the panel shows each repo's open jobs, last job, where jobs can run, and merging mode. Open a repo to change its display name, make it the default, disable it, or set its default harness and execution location. The same form has the merging mode and the list of required reviewers. Use **Require Bugbot review** and **Require Kody review** to choose which reviews the factory waits for. [Required reviewers](docs/operations.md#required-reviewers) explains the defaults and how onboarding detects reviewers.
 
 An issue picks its repo with a child of the **Repository** label group in Linear, named by the repo's display name (`factory-demo` for `ski043/factory-demo` unless you rename it). An issue without one goes to the default repo. A label that names an unknown or disabled repo also goes to the default, and the issue gets one comment saying so. **New job** has a Repository select and always files the issue with its Repository label.
 
@@ -251,7 +251,7 @@ Within seconds the issue moves to In Progress, a comment says the factory took i
 
 ## Settings
 
-The panel's **Settings** page holds what you change day to day: the default harness and model for new jobs, where jobs run (**Run jobs on**: this Mac or Modal, with what's still missing for Modal), and Slack notifications. Per repo, **Repositories** sets merging (**Off**, **Trial** or **Merge when confident**) and **Require Bugbot review**. A ticket's **Harness**, **Runs on** and **Repository** labels beat the repo's defaults, which beat Settings.
+Use **Settings** to set the default harness and model for new jobs, choose where jobs run (**Run jobs on**), and configure Slack notifications. Use **Repositories** to set each repo's merging mode (**Off**, **Trial**, or **Merge when confident**) and required reviewers (Bugbot, Kody, both, or neither). A ticket's **Repository** label selects the repo. Its **Harness** and **Runs on** labels override the repo defaults, which override Settings.
 
 The optional `factory` object in `~/.config/marshal-factory/config.json` overrides these defaults (from `lib/config.ts`):
 
