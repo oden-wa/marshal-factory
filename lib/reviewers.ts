@@ -8,11 +8,14 @@ export const REVIEWER_LABELS: Record<Reviewer, string> = { bugbot: "Bugbot", kod
 
 export const isReviewer = (value: string): value is Reviewer => (REVIEWERS as readonly string[]).includes(value);
 
-export type Severity = "critical" | "high" | "medium" | "low";
+export const SEVERITIES = ["critical", "high", "medium", "low"] as const;
+export type Severity = (typeof SEVERITIES)[number];
 
 export type ReviewFinding = {
   /** The review thread's id. */
   id: string;
+  /** The URL of the thread's first comment. */
+  url: string;
   /** Null when the reviewer posted no severity badge. */
   severity: Severity | null;
   /** The reviewer's own category (Bug, Security, ...), when it gives one. */
@@ -42,6 +45,20 @@ export function blocks(reviewer: Reviewer, finding: ReviewFinding): boolean {
     case "bugbot":
     case "kody":
       return finding.open && finding.severity !== "low";
+    default: {
+      const never: never = reviewer;
+      throw new Error(`unknown reviewer ${String(never)}`);
+    }
+  }
+}
+
+/** Whether only the owner may set a blocking finding aside. */
+export function undismissable(reviewer: Reviewer, finding: ReviewFinding): boolean {
+  switch (reviewer) {
+    case "bugbot":
+      return finding.severity === "high";
+    case "kody":
+      return finding.severity === null || finding.severity === "critical" || finding.category === null || /^security$/i.test(finding.category);
     default: {
       const never: never = reviewer;
       throw new Error(`unknown reviewer ${String(never)}`);

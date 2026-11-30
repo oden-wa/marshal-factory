@@ -17,7 +17,6 @@ import {
   OFF_DECISION,
   type Decision,
   type MergeDecision,
-  INBOX_REVIEWER,
   type PrFacts,
   type RepoPolicy,
   type ReviewSummary,
@@ -58,8 +57,6 @@ async function prFacts(prUrl: string, repo: RepoName, headSha: string, baseRef: 
   const reviews = await github.readReviews(prUrl, state.reviewRuns, reviewers);
   return { headSha, mergeable, files, checks: state.checks, reviews };
 }
-
-const reviewersToRead = (policy: RepoPolicy): Reviewer[] => [...new Set<Reviewer>([INBOX_REVIEWER, ...policy.requiredReviewers])];
 
 type Evaluated =
   | {
@@ -116,12 +113,13 @@ async function evaluate(job: Job, policy: RepoPolicy, previous: MergeDecision | 
 
   const headSeenAt = sameHead && previous.headSeenAt ? Date.parse(previous.headSeenAt) : now;
   const [pr, labels] = await Promise.all([
-    prFacts(job.pr_url!, job.repo as RepoName, detail.headSha, detail.baseRef, detail.mergeable, reviewersToRead(policy), headSeenAt),
+    prFacts(job.pr_url!, job.repo as RepoName, detail.headSha, detail.baseRef, detail.mergeable, policy.requiredReviewers, headSeenAt),
     sourceFor(job.source).labels(job),
   ]);
+  const assessment = parseAssessment(job.merge_assessment);
   const decision = decideMerge({
     policy,
-    assessment: parseAssessment(job.merge_assessment),
+    assessment,
     labels,
     pr,
     headSeenAt,
@@ -132,7 +130,7 @@ async function evaluate(job: Job, policy: RepoPolicy, previous: MergeDecision | 
     trustEdits: await changedTrust(job, detail, pr, required),
   });
   const startKody = policy.requiredReviewers.includes("kody") && pr.reviews.kody?.state === "skipped" && detail.baseRef === detail.defaultBranch;
-  return { decision, headSha: detail.headSha, headSeenAt, review: reviewSummary(pr), evidence, runner, startKody };
+  return { decision, headSha: detail.headSha, headSeenAt, review: reviewSummary(pr, policy, assessment), evidence, runner, startKody };
 }
 
 /** The runner's verification record for this head: failed once it couldn't, running once it started. */
@@ -241,10 +239,10 @@ export async function approveMerge(id: JobId, { actor, headSha, via }: ApproveDe
     return stop("head_moved", headSha, { refused: `The pull request moved to ${detail.headSha.slice(0, 7)} since you reviewed ${headSha.slice(0, 7)}. Review the new commit first.` });
   }
   const seenAt = previous?.headSha === detail.headSha && previous.headSeenAt ? Date.parse(previous.headSeenAt) : undefined;
-  const pr = await prFacts(job.pr_url, job.repo as RepoName, detail.headSha, detail.baseRef, detail.mergeable, [INBOX_REVIEWER], seenAt);
+  const policy = resolvePolicy(await readRepoSettings(db), job.repo);
+  const pr = await prFacts(job.pr_url, job.repo as RepoName, detail.headSha, detail.baseRef, detail.mergeable, policy.requiredReviewers, seenAt);
   const blockers = approvalBlockers(pr);
   if (blockers.length > 0) return stop("not_mergeable", detail.headSha, { blocked: blockers.join(" ") });
-  const policy = resolvePolicy(await readRepoSettings(db), job.repo);
   const iso = new Date(now).toISOString();
   const approved: MergeDecision = {
     ...previous,
@@ -255,7 +253,7 @@ export async function approveMerge(id: JobId, { actor, headSha, via }: ApproveDe
     headSha: detail.headSha,
     headSeenAt: previous?.headSha === detail.headSha ? previous.headSeenAt : iso,
     stageEventId: job.stage_event_id,
-    review: reviewSummary(pr),
+    review: reviewSummary(pr, policy, parseAssessment(job.merge_assessment)),
     approvedBy: actor,
     blocked: undefined,
     merging: undefined,
