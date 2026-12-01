@@ -2593,6 +2593,10 @@ try {
     });
     await insert(repo, agentRunning ? "analyzing" : "needs_input", agentRunning ? {} : { recipe: oldRecipe, recipeSource: "committed" });
     if (agentRunning) assert.deepEqual(await runner.onboardRepo(repo), { repo, agent: "thread-onb" });
+    else await db.update(repoSettings).set({ onboarding_detail: {
+      recipe: oldRecipe, recipeSource: "committed",
+      mainObservation: { accepted: { id: crypto.randomUUID(), commit: partialBefore, entry: { kind: "missing" } } },
+    } }).where(eq(repoSettings.repo, repo));
     const before = await row(repo);
     tip = partialAfter;
     await runner.repoPushed({ repo, files: [`${recipes.RECIPE_PATH}-other`] });
@@ -3380,6 +3384,182 @@ try {
       afterRemoval: "failed", brokenLink: true, afterRestoration: "rebuilding",
     },
   }, "a build uses main after watching newly resolved paths, including directories a symlink leaves through ..");
+
+  {
+    const target = "config/legacy-setup.json";
+    const link = { kind: "symlink" as const, target: `../${target}` };
+    const linkedRecipe = (text: string) => recipeTree(link, { [target]: gitFile(text) });
+    installationTokens.get = async () => "legacy-watch-fixture-token";
+    runner.onboardingRuntime.committedRecipe = readGitHubMain;
+    try {
+      for (const source of ["committed", "agent"] as const) {
+        const repo = `${NS}/legacy-watch-${source}`;
+        const unrelated = { repo, files: ["src/unrelated.ts"] };
+        const targetPush = { repo, files: [target] };
+        const cached = source === "committed" ? priorWatchRecipe : { ...priorWatchRecipe, setup: ["echo from agent"] };
+        let tip = beforeMove;
+        const refs: string[] = [];
+        stubMainTree(repo, () => tip, () => {
+          refs.push(tip);
+          return linkedRecipe(JSON.stringify(tip === beforeMove ? priorWatchRecipe : latestWatchRecipe));
+        });
+        await insert(repo, "ready", {
+          recipe: cached, recipeSource: source, image: { ...warmImage, recipeHash: recipeHash(cached) },
+          ...(source === "agent" && { recipePr: `https://github.com/${repo}/pull/7` }),
+        });
+        await writeRepository(db, { ...manual, repo, requiredReviewers: ["bugbot"] }, OWNER, sameStart);
+        const before = await row(repo);
+        const created = fake.created;
+        await runner.repoPushed(unrelated);
+        const watched = await row(repo);
+        const observation = (await detail(repo)).mainObservation;
+        assert.ok(observation, `${source}: bootstrap records an observation`);
+        assert.equal(observation.accepted.commit, beforeMove, `${source}: bootstrap pins the observed head`);
+        assert.ok(observation.accepted.entry.kind === "symlink");
+        assert.deepEqual(observation.accepted.entry.paths, [target]);
+        assert.equal(observation.agentBaseline, undefined, "bootstrap is not an observation from the agent's start");
+        assert.deepEqual(watched, { ...before, onboarding_detail: { ...before.onboarding_detail, mainObservation: observation } });
+        assert.deepEqual(refs, [beforeMove, beforeMove], "registration reads main again after publication");
+        await runner.repoPushed(unrelated);
+        assert.deepEqual(await row(repo), watched, "an unrelated delivery does not bootstrap twice");
+        assert.deepEqual(refs, [beforeMove, beforeMove]);
+        await runner.repoPushed(targetPush);
+        assert.deepEqual([(await detail(repo)).recipe, (await detail(repo)).recipeSource, fake.created], [cached, source, created],
+          "an unchanged link target does not replace a cached recipe or start a build");
+
+        tip = afterMove;
+        await runner.repoPushed(targetPush);
+        const updated = await row(repo);
+        assert.deepEqual([updated.onboarding_detail?.recipe, updated.onboarding_detail?.recipeSource,
+          updated.onboarding_detail?.reviewerProbePolicy, updated.required_reviewers], [latestWatchRecipe, "committed", manuallyAccepted, ["bugbot"]]);
+        assert.equal(await buildUsesLatest(repo), true, "the newly watched target still hands over on a real change");
+        await finishWatchBuild(repo);
+      }
+
+      {
+        const repo = `${NS}/legacy-agent-late-target-push`;
+        globalThis.fetch = recipeGitFixture({
+          repo, head: () => currentTip, at: (ref) => {
+            assert.ok([beforeMove, afterMove, currentTip].includes(ref));
+            return linkedRecipe(JSON.stringify(ref === beforeMove ? staleWatchRecipe : latestWatchRecipe));
+          },
+        });
+        await insert(repo, "ready", { recipe: priorWatchRecipe, recipeSource: "agent",
+          image: { ...warmImage, recipeHash: recipeHash(priorWatchRecipe) } });
+        const created = fake.created;
+        await runner.repoPushed({ repo, files: ["src/unrelated.ts"] });
+        assert.equal((await detail(repo)).mainObservation?.accepted.commit, currentTip);
+        await runner.repoPushed({ repo, files: [target], before: afterMove, after: currentTip });
+        assert.deepEqual([(await detail(repo)).recipeSource, fake.created], ["agent", created],
+          "a delivery whose endpoints resolve to the same entry does not hand over");
+        await runner.repoPushed({ repo, files: [target], before: beforeMove, after: afterMove });
+        assert.equal(await buildUsesLatest(repo), true,
+          "a delayed delivery can prove that the entry already discovered by bootstrap really changed");
+        await finishWatchBuild(repo);
+      }
+
+      for (const phase of ["active-build", "new-generation"] as const) {
+        const repo = `${NS}/legacy-target-first-${phase}`;
+        let tip = beforeMove;
+        const refs: string[] = [];
+        stubMainTree(repo, () => tip, () => {
+          refs.push(tip);
+          return linkedRecipe(JSON.stringify(tip === beforeMove ? staleWatchRecipe : latestWatchRecipe));
+        });
+        await insert(repo, "ready", { recipe: priorWatchRecipe, recipeSource: "committed",
+          image: { ...warmImage, recipeHash: recipeHash(priorWatchRecipe) } });
+        if (phase === "active-build") await runner.requestRebuild(repo, ownerRebuild);
+        const running = (await detail(repo)).run;
+        let replacement: RepoRow | undefined;
+        await pauseAtTransaction("after", () => runner.repoPushed({ repo, files: [target] }), async () => {
+          const published = await detail(repo);
+          assert.deepEqual([published.mainWatch?.paths, published.mainObservation, published.recipe, published.run],
+            [[target], undefined, priorWatchRecipe, running], "the first target-only push publishes before choosing a recipe");
+          tip = afterMove;
+          if (phase === "new-generation") {
+            await actions.writeRepoRequest(db, "onboard_repo", repo, sameStart);
+            replacement = await row(repo);
+          }
+        });
+        assert.deepEqual(refs, [beforeMove, afterMove], "a head change while publishing cannot pin the stale result");
+        if (phase === "new-generation") {
+          assert.ok(replacement);
+          assert.deepEqual(await row(repo), replacement, "a late bootstrap leaves a newer onboarding generation untouched");
+        } else {
+          const queued = await detail(repo);
+          assert.equal(running?.kind, "build");
+          assert.deepEqual([queued.run, queued.recipe, queued.rebuild?.reason, queued.mainWatch],
+            [running, latestWatchRecipe, "the recipe changed on main", undefined]);
+          await finishWatchBuild(repo);
+          assert.equal(await buildUsesLatest(repo), true, "the existing build finishes before the newer recipe builds");
+          await finishWatchBuild(repo);
+        }
+      }
+
+      for (const initial of ["missing", "invalid"] as const) {
+        const repo = `${NS}/legacy-watch-${initial}`;
+        const unrelated = { repo, files: ["src/unrelated.ts"] };
+        let tip = beforeMove;
+        let reads = 0;
+        stubMainTree(repo, () => tip, () => {
+          reads++;
+          if (tip === afterMove) return linkedRecipe(JSON.stringify(latestWatchRecipe));
+          if (initial === "missing") return recipeTree();
+          return reads === 2 ? Response.json({}, { status: 503 }) : linkedRecipe("{");
+        });
+        await insert(repo, "ready", { recipe: priorWatchRecipe, recipeSource: "agent",
+          image: { ...warmImage, recipeHash: recipeHash(priorWatchRecipe) } });
+        const created = fake.created;
+        if (initial === "invalid") {
+          assert.equal(await pushOutcome(runner.repoPushed(unrelated)), 503);
+          assert.deepEqual((await detail(repo)).mainWatch?.paths, [target]);
+          await runner.advanceOnboarding({ only: [repo] });
+        } else {
+          await runner.repoPushed(unrelated);
+        }
+        const watched = await row(repo);
+        const d = onboarding.parseDetail(watched.onboarding_detail);
+        assert.deepEqual([watched.onboarding_state, d.recipeSource, d.recipe, d.failure, d.mainWatch,
+          d.mainObservation?.accepted.entry.kind, d.recheckMain, fake.created],
+        ["ready", "agent", priorWatchRecipe, undefined, undefined, initial === "missing" ? "missing" : "symlink", undefined, created],
+        "unknown or unusable main content does not replace the old recipe on an unrelated push");
+        await runner.repoPushed(unrelated);
+        assert.equal(reads, initial === "missing" ? 1 : 3, "an absent or invalid entry is still a settled observation");
+        tip = afterMove;
+        await runner.repoPushed({ repo, files: [initial === "missing" ? recipes.RECIPE_PATH : target] });
+        assert.equal(await buildUsesLatest(repo), true);
+        await finishWatchBuild(repo);
+      }
+
+      const runningRepo = `${NS}/legacy-target-during-agent`;
+      let agentTip = beforeMove;
+      globalThis.fetch = recipeGitFixture({
+        repo: runningRepo, head: () => agentTip, at: (ref) => {
+          assert.ok([beforeMove, currentTip, afterMove].includes(ref));
+          return linkedRecipe(ref === afterMove ? JSON.stringify(newRecipe) : "{");
+        },
+      });
+      await insert(runningRepo, "analyzing");
+      assert.deepEqual(await runner.onboardRepo(runningRepo), { repo: runningRepo, agent: "thread-onb" });
+      await restoreLegacyAgentRow(runningRepo);
+      const live = (await detail(runningRepo)).run;
+      await runner.repoPushed({ repo: runningRepo, files: ["src/unrelated.ts"], before: beforeMove, after: currentTip });
+      assert.deepEqual([(await detail(runningRepo)).run, (await detail(runningRepo)).recheckMain], [live, undefined]);
+      agentTip = afterMove;
+      await runner.repoPushed({ repo: runningRepo, files: [target], before: currentTip, after: afterMove });
+      assert.deepEqual([(await detail(runningRepo)).run, (await detail(runningRepo)).recheckMain], [live, true],
+        "a legacy agent keeps running while a real target update is deferred");
+      await completeAgent(runningRepo, { prUrl: `https://github.com/${runningRepo}/pull/7` });
+      await runner.advanceOnboarding({ only: [runningRepo] });
+      const settled = await detail(runningRepo);
+      assert.deepEqual([settled.recipe, settled.recipeSource, settled.recheckMain, settled.run],
+        [newRecipe, "committed", undefined, undefined]);
+    } finally {
+      globalThis.fetch = originalFetch;
+      installationTokens.get = originalGet;
+      runner.onboardingRuntime.committedRecipe = readCommitted;
+    }
+  }
 
   // A run that never gets recorded hands its lease back: here the sandbox cannot be created.
   const FLAKY = `${NS}/flaky`;
