@@ -29,6 +29,7 @@ export type MergeCandidate = {
 };
 export type RepoMerging = { method: MergeMethod; canPush: boolean };
 export type CommentWrite = "created" | "updated" | "unchanged";
+type FileShaLookup = { kind: "known"; sha: string | null } | { kind: "missing-commit"; error: GitHubError };
 
 const PULL_URL = /^https:\/\/github\.com\/([^/]+\/[^/]+)\/pull\/(\d+)(?:[/?#].*)?$/;
 
@@ -480,12 +481,19 @@ export function pullsClient({ api, tokens }: { api: string; tokens: TokenSource 
       return Buffer.from(z.object({ content: z.string() }).parse(json).content, "base64").toString("utf8");
     },
 
-    async fileShaAt(repo: RepoName, path: string, commit: string): Promise<string | null> {
+    async fileShaAt(repo: RepoName, path: string, commit: string): Promise<FileShaLookup> {
       const ref = encodeURIComponent(commit);
       const { status, json } = await request(repo, "GET", `/repos/${repo}/contents/${path}?ref=${ref}`, { allow: [404] });
-      if (status !== 404) return shaSchema.parse(json).sha;
-      shaSchema.parse((await request(repo, "GET", `/repos/${repo}/git/commits/${ref}`)).json);
-      return null;
+      if (status !== 404) return { kind: "known", sha: shaSchema.parse(json).sha };
+      const commitPath = `/repos/${repo}/git/commits/${ref}`;
+      const revision = await request(repo, "GET", commitPath, { allow: [404] });
+      if (revision.status === 404) {
+        const message = messageOf(revision.json);
+        const error = new GitHubError(`GitHub GET ${commitPath} answered 404${message ? `: ${message}` : ""}`, 404);
+        return { kind: "missing-commit", error };
+      }
+      shaSchema.parse(revision.json);
+      return { kind: "known", sha: null };
     },
 
     async pullFiles(url: string): Promise<ChangedFile[]> {
