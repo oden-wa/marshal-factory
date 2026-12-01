@@ -774,7 +774,7 @@ async function applyMainRead(observedRow: RepoSettingsRow, read: MainRecipeRead)
   const agentBaseline = matchesBaseline && acceptedAgentRecipe && result?.ok !== true ? baseline : undefined;
   const preservesAgentRecipe = agentBaseline !== undefined && (observed.recheckMain === true || result?.ok === false);
   const sameEntry = sameRecipeEntry(entry, mainObservation?.accepted.entry);
-  const unchangedMissing = result === null && sameEntry;
+  const unchangedMissing = observed.recipe !== undefined && result === null && sameEntry;
   const compareAgentWatch = !unchangedMissing && acceptedAgentRecipe && !baseline && !observed.failure && !observed.recheckMain;
   const agentWatchChange = compareAgentWatch && !watchOnly && (bootstrap || sameEntry)
     ? await observedPushRecipeChange(observedRow.repo, read) : "unknown";
