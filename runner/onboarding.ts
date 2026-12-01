@@ -105,7 +105,7 @@ type RecipeAcceptance =
   | { source: "agent"; request: OnboardingRequest & { agentSandboxId: string }; extra: Pick<OnboardingDetail, "recipePr" | "reviewerProbe" | "checks" | "summary"> };
 type RecipeChange = "equal" | "different" | "unknown";
 type MainRecipe = { observation: MainRecipeObservation; result: ReturnType<typeof parseRecipe> | null };
-type MainRecipeRead = MainRecipe & ({ kind: "push"; change: RecipeChange } | { kind: "recheck" });
+type MainRecipeRead = MainRecipe & { kind: "push" | "recheck" };
 type StartedRun = OnboardingRun & { sandboxId: string };
 const hasSandbox = (run: OnboardingRun): run is StartedRun => run.sandboxId !== undefined;
 const sameOnboarding = (row: RepoSettingsRow, request: OnboardingRequest) =>
@@ -613,46 +613,47 @@ async function readMainRecipe(repo: string): Promise<MainRecipe> {
 
 const invalidMainReason = (error: string) => `main's ${RECIPE_PATH} is not a valid recipe: ${error}`;
 
-function applyMainRead(observedRow: RepoSettingsRow, read: MainRecipeRead, reason: string) {
+async function applyMainRead(observedRow: RepoSettingsRow, read: MainRecipeRead, reason: string) {
   const { kind, observation, result } = read;
   const observed = parseDetail(observedRow.onboarding_detail);
-  const matchesObservedRecipe = kind === "push" && result?.ok === true && observed.recipeSource === "committed" &&
-    observed.recipe !== undefined && recipeHash(result.recipe) === recipeHash(observed.recipe);
-  return update(observedRow.repo, (row, current) => {
+  const matchesBaseline = isDeepStrictEqual(observation.entry, observed.mainObservation?.agentBaseline);
+  const returnedToBaseline = observed.recheckMain === true && matchesBaseline;
+  const invalid = !returnedToBaseline && result?.ok === false ? invalidMainReason(result.error) : undefined;
+  const updated = await update(observedRow.repo, (row, current) => {
     const unchanged = sameMainState(row, current, observedRow, observed);
     if (kind === "recheck") {
       if (!canRecheckMain(row, current) || !unchanged) return null;
     } else {
       if (current.run?.kind === "agent") {
-        const baseline = current.mainObservation?.agentBaseline;
-        const differs = baseline ? !isDeepStrictEqual(observation.entry, baseline) : read.change !== "equal";
-        return differs ? deferMainRecheck(current) : null;
+        return isDeepStrictEqual(observation.entry, current.mainObservation?.agentBaseline) ? null : deferMainRecheck(current);
       }
-      if (observed.run?.kind === "agent" && isDeepStrictEqual(observation.entry, observed.mainObservation?.agentBaseline)) return null;
       if (!unchanged) {
-        const keepsCurrentRecipe = matchesObservedRecipe && row.onboarding_state !== "failed" && observedRow.onboarding_state !== "failed" &&
-          isDeepStrictEqual(current.failure, observed.failure);
-        if (!keepsCurrentRecipe) throw retryMainRead("the push");
-        return sameMainObservation(current, observed) ? rebuildChange(row, current, reason) : null;
+        if (observed.run?.kind === "agent" && matchesBaseline && !current.recheckMain && sameMainObservation(current, observed)) return null;
+        throw retryMainRead("the push");
       }
     }
 
     const detail = { ...current, recheckMain: undefined, mainObservation: { accepted: observation } };
-    if (kind === "recheck" && isDeepStrictEqual(observation.entry, current.mainObservation?.agentBaseline)) return { detail };
+    if (returnedToBaseline) return { detail };
     if (result?.ok) {
+      const sameRecipe = kind === "push" && current.recipeSource === "committed" && current.recipe !== undefined &&
+        recipeHash(result.recipe) === recipeHash(current.recipe);
       return rebuildChange(row, {
         ...detail,
-        ...(!matchesObservedRecipe && { recipe: result.recipe, recipeSource: "committed" }),
+        ...(!sameRecipe && { recipe: result.recipe, recipeSource: "committed" }),
         failure: undefined,
         reviewerProbePolicy: reviewerPolicyAfterRecipe(detail),
-      }, matchesObservedRecipe ? reason : "the recipe changed on main");
+      }, sameRecipe ? reason : "the recipe changed on main");
     }
-    if (result) {
-      return failedChange(row.onboarding_state, kind === "recheck" ? { ...detail, rebuild: undefined } : detail, invalidMainReason(result.error));
+    if (invalid) {
+      return failedChange(row.onboarding_state, kind === "recheck" ? { ...detail, rebuild: undefined } : detail, invalid);
     }
     if (kind === "recheck") return { detail };
     return rebuildChange(row, detail, reason) ?? { detail };
   }, observedRow);
+  const failure = updated?.onboarding_state === "failed" && updated.onboarding_detail.run?.kind !== "agent" ? invalid : undefined;
+  if (failure) log("onboarding:failed", { repo: observedRow.repo, reason: failure });
+  return { updated, failure, returnedToBaseline };
 }
 
 async function pushRecipeChange(repo: string, { before, after }: RepoPushDetail): Promise<RecipeChange> {
@@ -684,10 +685,9 @@ export async function repoPushed(push: RepoPushDetail) {
     if (!detail.recipe || !warmKeyTouched(detail.recipe, push.files)) return { repo: row.repo, skipped: "nothing the warm image depends on changed" };
     return requestRebuild(row.repo, "dependencies changed on main");
   }
-  const knownAgent = detail.run?.kind === "agent" && detail.mainObservation?.agentBaseline !== undefined;
-  const change = knownAgent ? "unknown" : await pushRecipeChange(row.repo, push);
-  if (detail.run?.kind === "agent" && !knownAgent) {
-    if (change === "equal") return { repo: row.repo, skipped: "the onboarding agent is still running" };
+  const agentRunning = detail.run?.kind === "agent";
+  if (agentRunning && !detail.mainObservation?.agentBaseline) {
+    if (await pushRecipeChange(row.repo, push) === "equal") return { repo: row.repo, skipped: "the onboarding agent is still running" };
     const queued = await update(row.repo, (_row, current) => {
       if (current.run?.kind === "agent" && current.mainObservation?.agentBaseline) throw retryMainRead("the push");
       return deferMainRecheck(current);
@@ -697,29 +697,20 @@ export async function repoPushed(push: RepoPushDetail) {
   }
   const reason = push.truncated ? "a push to main changed more than the factory can list" : "the recipe changed on main";
   const main = await readMainRecipe(row.repo);
-  const updated = await applyMainRead(row, { ...main, kind: "push", change }, reason);
-  if (!updated) return { repo: row.repo, skipped: knownAgent ? "the onboarding agent is still running" : "the main recipe no longer applies" };
+  const { updated, failure } = await applyMainRead(row, { ...main, kind: "push" }, reason);
+  if (!updated) return { repo: row.repo, skipped: agentRunning ? "the onboarding agent is still running" : "the main recipe no longer applies" };
   if (updated.onboarding_detail.run?.kind === "agent") return { repo: row.repo, deferred: "main will be checked after the onboarding agent ends" };
-  if (main.result?.ok === false) {
-    const failure = invalidMainReason(main.result.error);
-    log("onboarding:failed", { repo: row.repo, reason: failure });
-    return { repo: row.repo, failed: failure };
-  }
+  if (failure) return { repo: row.repo, failed: failure };
   if (!updated.onboarding_detail.recipe) return { repo: row.repo, skipped: "no recipe yet" };
   return { repo: row.repo, state: updated.onboarding_state, builds: await startBuilds() };
 }
 
 async function recheckMainRecipe(row: RepoSettingsRow) {
   const main = await readMainRecipe(row.repo);
-  const updated = await applyMainRead(row, { ...main, kind: "recheck" }, "the recipe changed on main");
-  const { result } = main;
-  if (!result || isDeepStrictEqual(main.observation.entry, parseDetail(row.onboarding_detail).mainObservation?.agentBaseline)) return;
+  const { updated, failure, returnedToBaseline } = await applyMainRead(row, { ...main, kind: "recheck" }, "the recipe changed on main");
+  if (!main.result || returnedToBaseline) return;
   if (!updated) return { repo: row.repo, skipped: "the main recipe no longer applies" };
-  if (!result.ok) {
-    const failure = invalidMainReason(result.error);
-    log("onboarding:failed", { repo: row.repo, reason: failure });
-    return { repo: row.repo, failed: failure };
-  }
+  if (failure) return { repo: row.repo, failed: failure };
   return { repo: row.repo, state: updated.onboarding_state };
 }
 
