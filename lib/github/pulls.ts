@@ -96,6 +96,7 @@ const gitTreeSchema = z.object({
 const gitModeSchema = z.enum(["100644", "100755", "040000", "120000", "160000"]);
 const gitBlobSchema = z.object({ content: z.string(), encoding: z.literal("base64") });
 const LINUX_SYMLINK_HOPS = 40;
+const symlinkTargetDecoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
 const checkRunSchema = z.object({
   name: z.string(),
@@ -108,9 +109,14 @@ type CheckRun = z.infer<typeof checkRunSchema>;
 const checkRunsSchema = z.object({ total_count: z.number(), check_runs: z.array(checkRunSchema) });
 const pullBaseRepoSchema = z.object({ base: z.object({ repo: z.object({ id: z.int().positive() }) }) });
 const reviewerCheckRunsSchema = checkRunsSchema.extend({
+  total_count: z.int().nonnegative(),
   check_runs: z.array(checkRunSchema.extend({
     pull_requests: z.array(pullBaseRepoSchema.extend({ number: z.int().positive() })).optional(),
   })),
+});
+const checkSuiteCountSchema = z.object({
+  total_count: z.int().nonnegative(),
+  check_suites: z.array(z.object({ id: z.int().positive() })),
 });
 const combinedStatusSchema = z.object({ state: z.string(), total_count: z.number() });
 
@@ -342,6 +348,7 @@ const THREADS_QUERY = `query($owner: String!, $name: String!, $number: Int!) {
 
 const FILE_PAGES = 30;
 const CHECK_PAGES = 10;
+const COMMIT_CHECK_SUITE_LIMIT = 1000;
 
 export function pullsClient({ api, tokens }: { api: string; tokens: TokenSource }) {
   // A cached token GitHub stops accepting (revoked, or the installation changed) is dropped and
@@ -375,9 +382,24 @@ export function pullsClient({ api, tokens }: { api: string; tokens: TokenSource 
     return z.object({ commit: shaSchema }).parse(json).commit.sha;
   }
 
-  async function blobText(repo: RepoName, sha: string) {
+  async function blobBytes(repo: RepoName, sha: string) {
     const { json } = await request(repo, "GET", `/repos/${repo}/git/blobs/${sha}`);
-    return Buffer.from(gitBlobSchema.parse(json).content, "base64").toString("utf8");
+    return Buffer.from(gitBlobSchema.parse(json).content, "base64");
+  }
+
+  async function blobText(repo: RepoName, sha: string) {
+    return (await blobBytes(repo, sha)).toString("utf8");
+  }
+
+  async function symlinkTarget(repo: RepoName, sha: string) {
+    const bytes = await blobBytes(repo, sha);
+    try {
+      const target = symlinkTargetDecoder.decode(bytes);
+      return target.includes("\0") ? null : target;
+    } catch (error) {
+      if (error instanceof TypeError) return null;
+      throw error;
+    }
   }
 
   async function fileEntryAt(repo: RepoName, path: string, commit: string): Promise<FileEntryLookup> {
@@ -437,11 +459,10 @@ export function pullsClient({ api, tokens }: { api: string; tokens: TokenSource 
       if (item && mode === "120000") {
         watch(name);
         if (++hops > LINUX_SYMLINK_HOPS) return finish({ kind: "missing" });
-        const target = targets.get(item.sha) ?? await blobText(repo, item.sha);
+        const target = targets.get(item.sha) ?? await symlinkTarget(repo, item.sha);
+        link ??= { sha: item.sha, target };
+        if (!target || posix.isAbsolute(target)) return finish({ kind: "missing" });
         targets.set(item.sha, target);
-        const hasNul = target.includes("\0");
-        link ??= { sha: item.sha, target: hasNul ? null : target };
-        if (!target || hasNul || posix.isAbsolute(target)) return finish({ kind: "missing" });
         const tail = parts.slice(next);
         parts = [...target.split("/").map((part): (typeof parts)[number] => ({ part, origin: "link" })), ...tail];
         next = 0;
@@ -523,6 +544,14 @@ export function pullsClient({ api, tokens }: { api: string; tokens: TokenSource 
     return { runs: runs.items, status: { ...combined, statuses: statuses.items }, complete: runs.complete && statuses.complete };
   }
 
+  async function commitCheckSuiteCount(repo: RepoName, sha: string) {
+    const summary = await request(repo, "GET", `/repos/${repo}/commits/${sha}/check-suites?per_page=1`).then(
+      ({ json }) => checkSuiteCountSchema.safeParse(json).data,
+      () => undefined,
+    );
+    return summary && summary.check_suites.length === Math.min(summary.total_count, 1) ? summary.total_count : undefined;
+  }
+
   async function reviewersRan(url: string): Promise<ReviewerDetection>;
   async function reviewersRan(url: string, expectedHead: ExpectedPullHead): Promise<ReviewerDetection | undefined>;
   async function reviewersRan(url: string, expectedHead?: ExpectedPullHead) {
@@ -545,7 +574,11 @@ export function pullsClient({ api, tokens }: { api: string; tokens: TokenSource 
       !pull_requests?.length || pull_requests.some((pull) => pull.number === number && pull.base.repo.id === baseRepoId),
     );
     const ran = REVIEWERS.filter((reviewer) => pullRuns.some(RUNS[reviewer].is));
-    return { ran, complete };
+    const suiteCount = complete ? await commitCheckSuiteCount(repo, sha) : undefined;
+    return {
+      ran,
+      complete: suiteCount !== undefined && suiteCount <= COMMIT_CHECK_SUITE_LIMIT && (suiteCount > 0 || runs.length === 0),
+    };
   }
 
   /** The checks the base branch requires, or null when protection or rulesets cannot be read. */
