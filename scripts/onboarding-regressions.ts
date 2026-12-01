@@ -2933,6 +2933,70 @@ try {
           { ...missing, entry: "symlink", recipe: newRecipe }, { ...missing, recipe: newRecipe },
         ], `${name}: adding and removing the last sibling changes whether the parent link is broken`);
       }
+
+      const repo = `${NS}/parent-target-agent`;
+      const sibling = "config/README.md";
+      const dependency = "config/deps.lock";
+      const linkedTree = (files: FixtureSnapshot["entries"] = {}) => recipeTree(undefined, {
+        ".factory": { kind: "symlink", target: "config" }, ...files,
+      });
+      let revision = 1;
+      let tip = String(revision).repeat(40);
+      let tree = linkedTree({ [sibling]: gitFile("original") });
+      stubMainTree(repo, () => tip, () => tree);
+      const { commit, ...entry } = await readGitHubMain(repo);
+      assert.equal(entry.kind, "missing", "the parent link resolves but setup.json is absent");
+      const mainObservation = { accepted: { id: crypto.randomUUID(), commit, entry }, agentBaseline: entry };
+      const cached = { ...agentRecipe, warmKey: [dependency] };
+      await insert(repo, "ready", {
+        recipe: cached, recipeSource: "agent", recipePr: `https://github.com/${repo}/pull/7`,
+        image: { ...warmImage, recipeHash: recipeHash(cached) }, secretsSet: ["API_KEY"], missingSecrets: [], mainObservation,
+      });
+      const push = (files: string[], snapshot: FixtureSnapshot) => {
+        const before = tip;
+        tip = String(++revision).repeat(40);
+        tree = snapshot;
+        return runner.repoPushed({ repo, files, before, after: tip });
+      };
+      const finish = async () => {
+        await finishBuild(repo, 0);
+        await runner.advanceOnboarding({ only: [repo] });
+        assert.equal((await row(repo)).onboarding_state, "ready");
+      };
+      const beforeSibling = await row(repo);
+      const created = fake.created;
+      const edited = { [sibling]: gitFile("edited") };
+      const siblingPush = await push([sibling], linkedTree(edited));
+      const afterSibling = await row(repo);
+      assert.deepEqual([afterSibling.onboarding_state, fake.created - created], ["ready", 0], "an unrelated sibling must not rebuild the agent's image");
+      assert.deepEqual(siblingPush, { repo, skipped: "nothing the warm image depends on changed" });
+      const accepted = afterSibling.onboarding_detail?.mainObservation?.accepted;
+      assert.ok(accepted);
+      assert.deepEqual([accepted.commit, accepted.entry], [tip, entry]);
+      assert.notEqual(accepted.id, mainObservation.accepted.id);
+      assert.deepEqual(afterSibling, {
+        ...beforeSibling, onboarding_detail: { ...beforeSibling.onboarding_detail, mainObservation: { ...mainObservation, accepted } },
+      }, "the reread only replaces the accepted observation");
+
+      await push([dependency], linkedTree({ ...edited, [dependency]: gitFile("changed dependency") }));
+      const queued = await row(repo);
+      const build = onboarding.parseDetail(queued.onboarding_detail);
+      assert.deepEqual([queued.onboarding_state, build.run?.kind, build.run?.reason, build.recipe, fake.created - created],
+        ["rebuilding", "build", "dependencies changed on main", cached, 1], "a warmKey match still builds from the agent recipe");
+      assert.deepEqual([build.mainObservation?.accepted.commit, build.mainObservation?.accepted.entry], [tip, entry]);
+      await finish();
+
+      await push([sibling, dependency], linkedTree());
+      const broken = await row(repo);
+      assert.deepEqual([broken.onboarding_state, broken.onboarding_detail?.mainObservation?.accepted.entry.kind, fake.created - created],
+        ["failed", "symlink", 1], "removing the last children makes the parent link broken");
+      assert.match(broken.onboarding_detail?.failure?.reason ?? "", /symbolic link/);
+      await push([sibling], linkedTree(edited));
+      const recovered = await row(repo);
+      const saved = onboarding.parseDetail(recovered.onboarding_detail);
+      assert.deepEqual([recovered.onboarding_state, saved.mainObservation?.accepted.entry, saved.failure, saved.recipeSource, saved.recipe, fake.created - created],
+        ["rebuilding", entry, undefined, "agent", cached, 2], "restoring the directory clears the link failure and rebuilds from the saved recipe");
+      await finish();
     } finally {
       globalThis.fetch = originalFetch;
       installationTokens.get = originalGet;
@@ -4039,10 +4103,21 @@ try {
   }));
   const pullLookups = new Set<string>();
   const checkLookups = new Set<string>();
+  const retryProbeRepo = `${NS}/setup-source-malformed`;
+  let retryPullReads = 0;
+  let retryCheckReads = 0;
   const setupApi = await serve(0, async (request) => {
     const { pathname } = new URL(request.url);
     const [, , owner, name] = pathname.split("/");
     const repo = `${owner}/${name}`;
+    if (repo === retryProbeRepo && pathname === `/repos/${repo}/pulls/7`) {
+      const pull = { state: "open", merged_at: null, head: { sha: setupCommit, ref: "factory/onboarding", repo: { full_name: repo } } };
+      return Response.json(++retryPullReads === 1 ? pull : { ...pull, closed_at: null });
+    }
+    if (repo === retryProbeRepo && pathname === `/repos/${repo}/commits/${setupCommit}/check-runs`) {
+      retryCheckReads++;
+      return Response.json({ total_count: 1, check_runs: [kodyCheck] });
+    }
     const fixture = setupFixtures.get(repo);
     if (fixture && pathname === `/repos/${repo}/pulls/${fixture.legacy ? 5 : 7}`) {
       pullLookups.add(repo);
@@ -4084,6 +4159,20 @@ try {
         pending: onboarding.parseDetail(settings.onboarding_detail).reviewerProbe?.pending,
       });
     }
+    const probe = {
+      pr: `https://github.com/${retryProbeRepo}/pull/7`, since: probeStartedAt.toISOString(), headSha: setupCommit, pending: ["bugbot", "kody"],
+    } satisfies NonNullable<OnboardingDetail["reviewerProbe"]>;
+    await insert(retryProbeRepo, "needs_input", { reviewerProbe: probe });
+    await db.update(repoSettings).set({ required_reviewers: ["retired-bot", "bugbot"] }).where(eq(repoSettings.repo, retryProbeRepo));
+    const before = await row(retryProbeRepo);
+    runner.onboardingRuntime.now = () => new Date(Date.parse(probe.since) + config.factory.noCiGraceMinutes * 60_000);
+    const malformed = await runner.advanceOnboarding({ only: [retryProbeRepo] });
+    assert.deepEqual([await row(retryProbeRepo), retryPullReads, retryCheckReads], [before, 1, 0],
+      "a malformed HTTP 200 pull does not consume the persisted probe or change reviewer settings");
+    assert.match(JSON.stringify(malformed.advanced ?? []), /invalid pull request response/i, "the tick reports an acquisition error");
+    await runner.advanceOnboarding({ only: [retryProbeRepo] });
+    await checkProbe(retryProbeRepo, ["retired-bot", "kody"]);
+    assert.deepEqual([retryPullReads, retryCheckReads], [2, 1], "the next tick retries the pull and settles the original probe");
   } finally {
     runner.onboardingRuntime.now = realNow;
     runner.onboardingRuntime.reviewersRan = readReviewers;
