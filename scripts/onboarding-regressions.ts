@@ -453,6 +453,7 @@ try {
           resultB: expectedBuild("B", second, nextBase.builtAt), prevStopped: true, state: "ready",
           nextReason: "the recipe changed on main", queuedRecipe: second, snappedA: !legacy,
         }, "an image and its checks belong to the recipe executed in its sandbox, not the latest linked recipe");
+        await db.update(repoSettings).set({ enabled: false }).where(eq(repoSettings.repo, repo));
       }
     } finally {
       globalThis.fetch = savedFetch;
