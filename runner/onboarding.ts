@@ -892,6 +892,7 @@ function mainRecipePaths(entry: MainRecipeEntry | undefined) {
 function sameRecipeEntry(left: MainRecipeEntry, right: MainRecipeEntry | undefined) {
   if (left.kind !== "symlink" || right?.kind !== "symlink") return isDeepStrictEqual(left, right);
   return left.sha === right.sha && left.target === right.target && left.resolvedSha === right.resolvedSha &&
+    isDeepStrictEqual(left.nestedLinkShas, right.nestedLinkShas) &&
     isDeepStrictEqual(mainRecipePaths(left), mainRecipePaths(right));
 }
 

@@ -2760,8 +2760,8 @@ try {
       await insert(repo, "analyzing");
       assert.deepEqual(await runner.onboardRepo(repo), { repo, agent: "thread-onb" }, `${variant}: an invalid link starts a repair agent`);
       const { mainObservation, run } = await detail(repo);
-      const observed = nested ? { ...outer, paths: [nestedPath] }
-        : { kind: "symlink", sha: invalid.sha, target: null, paths: [] };
+      const observed = nested ? { ...outer, paths: [nestedPath], nestedLinkShas: [invalid.sha] }
+        : { kind: "symlink", sha: invalid.sha, target: null, paths: [], nestedLinkShas: [] };
       assert.equal(mainObservation?.accepted.commit, partialBefore);
       assert.deepEqual(mainObservation?.accepted.entry, observed);
       assert.deepEqual(mainObservation?.agentBaseline, observed);
@@ -2789,6 +2789,7 @@ try {
       assert.equal(settled.mainObservation?.accepted.commit, currentTip);
       assert.deepEqual(settled.mainObservation?.accepted.entry, {
         ...(nested ? outer : repaired), paths: nested ? [nestedPath, recipePath] : [recipePath], resolvedSha: recipeBlob.sha,
+        nestedLinkShas: nested ? [repaired.sha] : [],
       });
     }
   };

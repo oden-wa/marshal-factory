@@ -90,6 +90,7 @@ const mainRecipeLinkSchema = z.object({
   sha: z.string().min(1),
   target: z.string().nullable(),
   paths: z.array(z.string().min(1)),
+  nestedLinkShas: z.array(setupHeadShaSchema).optional(),
 });
 
 const mainRecipeEntrySchema = z.discriminatedUnion("kind", [

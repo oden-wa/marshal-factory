@@ -430,8 +430,7 @@ export function pullsClient({ api, tokens }: { api: string; tokens: TokenSource 
     let parts: { part: string; origin: "request" | "link" }[] =
       path.split("/").map((part) => ({ part, origin: "request" }));
     let next = 0;
-    let link: Pick<SymlinkEntry, "sha" | "target"> | undefined;
-    let hops = 0;
+    let link: Required<Pick<SymlinkEntry, "sha" | "target" | "nestedLinkShas">> | undefined;
     const watch = (name: string) => {
       if (name && name !== path) paths.add(name);
     };
@@ -458,9 +457,10 @@ export function pullsClient({ api, tokens }: { api: string; tokens: TokenSource 
       const mode = item && gitModeSchema.parse(item.mode);
       if (item && mode === "120000") {
         watch(name);
-        if (++hops > LINUX_SYMLINK_HOPS) return finish({ kind: "missing" });
+        if (link?.nestedLinkShas.length === LINUX_SYMLINK_HOPS - 1) return finish({ kind: "missing" });
         const target = targets.get(item.sha) ?? await symlinkTarget(repo, item.sha);
-        link ??= { sha: item.sha, target };
+        if (link) link.nestedLinkShas.push(item.sha);
+        else link = { sha: item.sha, target, nestedLinkShas: [] };
         if (!target || posix.isAbsolute(target)) return finish({ kind: "missing" });
         targets.set(item.sha, target);
         const tail = parts.slice(next);

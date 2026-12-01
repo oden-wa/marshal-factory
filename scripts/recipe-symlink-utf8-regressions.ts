@@ -47,29 +47,29 @@ try {
   });
   const read = () => client.defaultBranchFile(repo, path);
 
-  assert.deepEqual(await read(), { kind: "symlink", sha: broken.sha, target: null, paths: [], commit },
+  assert.deepEqual(await read(), { kind: "symlink", sha: broken.sha, target: null, paths: [], nestedLinkShas: [], commit },
     "invalid target bytes must not resolve to the replacement-character filename");
   entries = { [path]: outer, [nestedPath]: broken, [alias]: recipe };
-  assert.deepEqual(await read(), { ...outer, paths: [nestedPath], commit },
+  assert.deepEqual(await read(), { ...outer, paths: [nestedPath], nestedLinkShas: [broken.sha], commit },
     "an invalid nested link stays unresolved and is still watched");
 
   const target = `../${alias}`;
   const valid = { kind: "symlink", target, sha: blobSha(Buffer.from(target)) } satisfies FixtureEntry;
   entries = { [path]: valid, [alias]: recipe };
-  assert.deepEqual(await read(), { ...valid, paths: [alias], resolvedSha: recipe.sha, text, commit },
+  assert.deepEqual(await read(), { ...valid, paths: [alias], nestedLinkShas: [], resolvedSha: recipe.sha, text, commit },
     "a real U+FFFD in a valid target and replacement decoding of recipe text are preserved");
 
   const bomTarget = "\ufeffrecipe.json";
   const bomPath = `.factory/${bomTarget}`;
   const bom = { kind: "symlink", target: bomTarget, sha: blobSha(Buffer.from(bomTarget)) } satisfies FixtureEntry;
   entries = { [path]: bom, [bomPath]: recipe };
-  assert.deepEqual(await read(), { ...bom, paths: [bomPath], resolvedSha: recipe.sha, text, commit },
+  assert.deepEqual(await read(), { ...bom, paths: [bomPath], nestedLinkShas: [], resolvedSha: recipe.sha, text, commit },
     "a leading UTF-8 BOM is a filename character, not a marker to strip");
 
   const nulTarget = `${target}\0ignored`;
   const nul = { kind: "symlink", target: nulTarget, sha: blobSha(Buffer.from(nulTarget)) } satisfies FixtureEntry;
   entries = { [path]: nul, [alias]: recipe };
-  assert.deepEqual(await read(), { kind: "symlink", sha: nul.sha, target: null, paths: [], commit }, "NUL still prevents resolution");
+  assert.deepEqual(await read(), { kind: "symlink", sha: nul.sha, target: null, paths: [], nestedLinkShas: [], commit }, "NUL still prevents resolution");
 
   entries = { [path]: recipe };
   assert.deepEqual(await read(), { kind: "file", sha: recipe.sha, text, commit }, "regular recipe blobs keep their existing UTF-8 decoding");
