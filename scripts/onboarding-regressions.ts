@@ -4,6 +4,7 @@ import { execFileSync, spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import { eq, inArray, like, sql } from "drizzle-orm";
 import { installationTokens } from "../lib/github/app";
@@ -2983,6 +2984,110 @@ try {
     ["resolved", "needs_input", newRecipe.setup, "failed", true],
     ["checkout", true, true, "{"],
   ], "recipe identity, body, and agent worktree are pinned to the same Git observation");
+
+  const pinRecoveryRoot = mkdtempSync(join(tmpdir(), "onb-pin-recovery-"));
+  const pinRecoveryAnswer = fake.answer;
+  const pinRecoveryRead = runner.onboardingRuntime.committedRecipe;
+  const pinGit = (...args: string[]) => {
+    const result = spawnSync("git", args, { encoding: "utf8", env: { ...process.env, LC_ALL: "C", GIT_ALLOW_PROTOCOL: "file" } });
+    if (result.error) throw result.error;
+    assert.notEqual(result.status, null, `git was killed: ${args.join(" ")}`);
+    return { code: result.status ?? 1, stdout: result.stdout, stderr: result.stderr };
+  };
+  const pinGitOk = (...args: string[]) => {
+    const result = pinGit(...args);
+    assert.equal(result.code, 0, result.stderr);
+    return result.stdout.trim();
+  };
+  const pinCommit = (upstream: string, text: string) => {
+    mkdirSync(join(upstream, ".factory"), { recursive: true });
+    writeFileSync(join(upstream, pinnedPath), text);
+    pinGitOk("-C", upstream, "add", pinnedPath);
+    pinGitOk("-C", upstream, "-c", "user.name=recipe fixture", "-c", "user.email=recipe-fixture@example.invalid", "commit", "-qm", text);
+    return { kind: "file" as const, commit: pinGitOk("-C", upstream, "rev-parse", "HEAD"), sha: pinGitOk("-C", upstream, "rev-parse", `HEAD:${pinnedPath}`), text };
+  };
+  try {
+    const retained = join(pinRecoveryRoot, "retained");
+    const replaced = join(pinRecoveryRoot, "replaced");
+    pinGitOk("init", "-q", "-b", "main", retained);
+    const old = pinCommit(retained, "{");
+    pinGitOk("-C", retained, "branch", "-m", "archived");
+    pinGitOk("-C", retained, "switch", "-q", "--orphan", "main");
+    pinCommit(retained, "{}");
+    pinGitOk("-C", retained, "update-ref", "-d", "refs/heads/archived", old.commit);
+    pinGitOk("-C", retained, "config", "uploadpack.allowAnySHA1InWant", "true");
+    pinGitOk("init", "-q", "-b", "main", replaced);
+    const fresh = pinCommit(replaced, "{}");
+    const manualPolicy = { phase: "pending", manual: true } as const;
+    const outcomes = [];
+    for (const scenario of ["fetch", "reobserve", "transport", "superseded", "exhausted"]) {
+      const repo = `${NS}/pin-${scenario}`;
+      const githubUrl = `https://github.com/${repo}.git`;
+      const upstream = pathToFileURL(scenario === "fetch" ? retained : replaced).href;
+      const retryAt = new Date();
+      const reads: string[] = [];
+      const worktrees: string[][] = [];
+      const checkouts = new Map<FakeSandbox, string>();
+      const held = async () => (await leases()).filter(([, , holder]) => holder === repo).length;
+      runner.onboardingRuntime.committedRecipe = async (reading) => {
+        if (reading !== repo) return pinRecoveryRead(reading);
+        if (reads.length > 0) {
+          assert.equal(await held(), 0, "release the old lease before re-observing main");
+          assert.ok([...checkouts.keys()].every((sandbox) => sandbox.terminated), "terminate the old sandbox before re-observing main");
+        }
+        const observation = reads.length === 1 && scenario === "reobserve" ? fresh : old;
+        reads.push(observation.commit);
+        return observation;
+      };
+      fake.answer = async (sandbox, argv) => {
+        const gitAt = argv[0] === "env" ? argv.indexOf("git") : argv[0] === "git" ? 0 : -1;
+        const args = gitAt < 0 ? [] : argv.slice(gitAt + 1);
+        if (args[0] === "clone" && args.includes(githubUrl)) {
+          const checkout = join(pinRecoveryRoot, `${scenario}-${checkouts.size}`);
+          pinGitOk(...args.map((arg) => arg === githubUrl ? upstream : arg === REPO_DIR ? checkout : arg));
+          checkouts.set(sandbox, checkout);
+          assert.notEqual(pinGit("-C", checkout, "cat-file", "-t", old.commit).code, 0, "the clone omits the old commit");
+          if (scenario === "transport") pinGitOk("-C", checkout, "remote", "set-url", "origin", pathToFileURL(join(pinRecoveryRoot, "absent")).href);
+          if (scenario === "superseded") await actions.writeRepoRequest(db, "onboard_repo", repo, retryAt);
+          return {};
+        }
+        const checkout = checkouts.get(sandbox);
+        if (checkout && args[0] === "-C" && args[1] === REPO_DIR) return pinGit("-C", checkout, ...args.slice(2));
+        if (checkout && argv.slice(0, 3).join(" ") === "t3 thread start") {
+          const base = argv[argv.indexOf("--worktree") + 1];
+          const branch = argv[argv.indexOf("--branch") + 1];
+          const worktree = `${checkout}-thread`;
+          assert.ok(base && branch);
+          pinGitOk("-C", checkout, "worktree", "add", "--quiet", "-b", branch, worktree, base);
+          worktrees.push([pinGitOk("-C", worktree, "rev-parse", "HEAD"), readFileSync(join(worktree, pinnedPath), "utf8")]);
+        }
+        return pinRecoveryAnswer(sandbox, argv);
+      };
+      await insert(repo, "analyzing", { reviewerProbePolicy: manualPolicy });
+      const started = await runner.onboardRepo(repo);
+      const saved = await row(repo);
+      const { mainObservation, reviewerProbePolicy, run } = onboarding.parseDetail(saved.onboarding_detail);
+      const outcome = "agent" in started ? started.agent : "failed" in started ? "failed" : "skipped" in started ? started.skipped : started;
+      outcomes.push([scenario, outcome, reads, worktrees, mainObservation?.accepted.commit,
+        mainObservation?.agentBaseline, [...checkouts.keys()].map((sandbox) => sandbox.terminated),
+        await held(), saved.onboarding_state, reviewerProbePolicy, run?.threadId,
+        saved.onboarding_started_at?.getTime() === retryAt.getTime()]);
+      if ("agent" in started) await completeAgent(repo, { failed: "fixture completed" });
+    }
+    assert.deepEqual(outcomes, [
+      ["fetch", "thread-onb", [old.commit], [[old.commit, old.text]], old.commit,
+        { kind: "file", sha: old.sha }, [false], 1, "analyzing", manualPolicy, "thread-onb", false],
+      ["reobserve", "thread-onb", [old.commit, fresh.commit], [[fresh.commit, fresh.text]], fresh.commit,
+        { kind: "file", sha: fresh.sha }, [true, false], 1, "analyzing", manualPolicy, "thread-onb", false],
+      ["transport", "failed", [old.commit], [], old.commit, undefined, [true], 0, "failed", manualPolicy, undefined, false],
+      ["superseded", "a newer onboarding was requested", [old.commit], [], undefined, undefined, [true], 0, "analyzing", manualPolicy, undefined, true],
+      ["exhausted", "failed", [old.commit, old.commit], [], old.commit, undefined, [true, true], 0, "failed", manualPolicy, undefined, false],
+    ], "onboarding starts from the observed commit or re-observes once after a missing pin, keeping retry and cleanup scoped to its run");
+  } finally {
+    fake.answer = pinRecoveryAnswer;
+    runner.onboardingRuntime.committedRecipe = pinRecoveryRead;
+    rmSync(pinRecoveryRoot, { recursive: true, force: true });
+  }
 
   const watchRaces = [];
   const watchRecipe = (command: string) => ({ ...valid, setup: [command], warmKey: ["locks/**"] });
