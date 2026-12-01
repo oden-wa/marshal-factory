@@ -564,6 +564,121 @@ try {
       await running;
     }
   };
+  {
+    const name = "unborn-default-branch";
+    const repo: `${string}/${string}` = `${NS}/${name}`;
+    const repoPath = `/repos/${repo}`;
+    const commit = "9".repeat(40);
+    let branch = "main";
+    let branchStatus = 404;
+    const empty = () => Response.json({ data: { repository: { isEmpty: true } } });
+    let confirm = empty;
+    const queries: unknown[] = [];
+    const git = recipeGitFixture({ repo, at: (ref) => {
+      assert.equal(ref, commit);
+      return { entries: { "README.md": { kind: "file", text: "First commit" } } };
+    } });
+    const stub = await serve(0, async (request) => {
+      const { pathname } = new URL(request.url);
+      if (pathname === repoPath) return Response.json({ default_branch: branch, size: 0 });
+      if (pathname === `${repoPath}/branches/${encodeURIComponent(branch)}`) {
+        return branchStatus === 200 ? Response.json({ commit: { sha: commit } }) : new Response(null, { status: branchStatus });
+      }
+      if (pathname === "/graphql" && request.method === "POST") {
+        queries.push(await request.json());
+        return confirm();
+      }
+      return git(request);
+    });
+    const api = `http://localhost:${stub.port}`;
+    const client = pullsClient({ api, tokens: { get: async () => "stub-token", evict: () => undefined } });
+    const readCommitted = runner.onboardingRuntime.committedRecipe;
+    runner.onboardingRuntime.committedRecipe = (requested) => {
+      assert.equal(requested, repo);
+      return client.defaultBranchFile(repo, recipes.RECIPE_PATH);
+    };
+    const retry = (at: Date) => actions.retryOnboarding({
+      user: async () => owner,
+      registry: async () => [await row(repo)],
+      request: (kind, requested) => actions.writeRepoRequest(db, kind, requested, at),
+    }, { repo });
+    try {
+      await insert(repo, "analyzing");
+      await writeRepository(db, { ...manual, repo, requiredReviewers: [] }, OWNER, new Date());
+      await runner.onboardRepo(repo);
+      const failed = await row(repo);
+      assert.equal(failed.onboarding_state, "failed");
+      assert.equal(onboarding.stateLine("failed", await detail(repo)),
+        "This repository has no commits. Add an initial commit to the default branch, then click Retry onboarding.");
+      assert.deepEqual([failed.required_reviewers, failed.onboarding_detail?.reviewerProbePolicy, failed.onboarding_detail?.run],
+        [[], { phase: "pending", manual: true }, undefined]);
+      assert.equal(queries.length, 1);
+      const [query] = queries;
+      assert.ok(query && typeof query === "object" && "query" in query && typeof query.query === "string" && "variables" in query);
+      assert.match(query.query, /\bisEmpty\b/);
+      assert.deepEqual(query.variables, { owner: NS, name });
+
+      assert.deepEqual(await retry(new Date(stamp + 1)), { ok: true });
+      const analyzing = await row(repo);
+      assert.equal(analyzing.onboarding_state, "analyzing");
+      assert.equal(analyzing.onboarding_detail?.failure, undefined);
+      const unchanged = async () => assert.deepEqual(await row(repo), analyzing);
+      confirm = () => Response.json({ data: { repository: { isEmpty: false } } });
+      await assert.rejects(runner.onboardRepo(repo), { status: 404 });
+      await unchanged();
+
+      const beforeHttpErrors = queries.length;
+      confirm = empty;
+      for (branchStatus of [401, 403, 429, 503]) {
+        await assert.rejects(runner.onboardRepo(repo), { status: branchStatus });
+        await unchanged();
+      }
+      assert.equal(queries.length, beforeHttpErrors);
+      branchStatus = 404;
+      for (const status of [401, 403, 429, 503]) {
+        confirm = () => new Response(null, { status });
+        await assert.rejects(runner.onboardRepo(repo), { status });
+        await unchanged();
+      }
+      confirm = () => Response.json({ data: { repository: { isEmpty: true } }, errors: [{ message: "Rate limited" }] });
+      await assert.rejects(runner.onboardRepo(repo));
+      await unchanged();
+      const fetchNotice = new TypeError("GitHub disconnected while confirming emptiness");
+      const fetch = globalThis.fetch;
+      try {
+        globalThis.fetch = async (input, init) => {
+          if (input === `${api}/graphql`) throw fetchNotice;
+          return fetch(input, init);
+        };
+        await assert.rejects(runner.onboardRepo(repo), (error) => error === fetchNotice);
+        await unchanged();
+      } finally {
+        globalThis.fetch = fetch;
+      }
+
+      confirm = empty;
+      await pauseAtTransaction("before", async () => {
+        assert.deepEqual(await runner.onboardRepo(repo), { repo, skipped: "a newer onboarding was requested" });
+      }, async () => {
+        branch = "release/stable";
+        branchStatus = 200;
+        assert.deepEqual(await retry(new Date(stamp + 2)), { ok: true });
+      });
+      assert.equal((await row(repo)).onboarding_state, "analyzing");
+      const beforeSuccess = queries.length;
+      assert.deepEqual(await runner.onboardRepo(repo), { repo, agent: "thread-onb" });
+      const started = await detail(repo);
+      assert.equal(onboarding.stateLine("analyzing", started), "An agent is writing the setup recipe");
+      assert.equal(started.failure, undefined);
+      assert.deepEqual([started.mainObservation?.accepted.commit, started.mainObservation?.accepted.entry], [commit, { kind: "missing" }]);
+      assert.equal(queries.length, beforeSuccess);
+      await completeAgent(repo, { prUrl: `https://github.com/${repo}/pull/7` });
+      assert.deepEqual((await row(repo)).required_reviewers, []);
+    } finally {
+      runner.onboardingRuntime.committedRecipe = readCommitted;
+      await stub.close();
+    }
+  }
   const racedReviewers: Record<string, string[]> = {};
   for (const order of ["before", "after"] as const) {
     for (const save of ["before-main", "after-main"]) {
