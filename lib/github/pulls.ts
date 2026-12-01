@@ -106,6 +106,12 @@ const checkRunSchema = z.object({
 });
 type CheckRun = z.infer<typeof checkRunSchema>;
 const checkRunsSchema = z.object({ total_count: z.number(), check_runs: z.array(checkRunSchema) });
+const pullBaseRepoSchema = z.object({ base: z.object({ repo: z.object({ id: z.int().positive() }) }) });
+const reviewerCheckRunsSchema = checkRunsSchema.extend({
+  check_runs: z.array(checkRunSchema.extend({
+    pull_requests: z.array(pullBaseRepoSchema.extend({ number: z.int().positive() })).optional(),
+  })),
+});
 const combinedStatusSchema = z.object({ state: z.string(), total_count: z.number() });
 
 const PASSING = new Set(["success", "neutral", "skipped"]);
@@ -493,9 +499,11 @@ export function pullsClient({ api, tokens }: { api: string; tokens: TokenSource 
     return events.findLast((e) => e.event === "merged")?.commit_id ?? null;
   }
 
-  function commitCheckRuns(repo: RepoName, sha: string) {
+  function commitCheckRuns<T extends CheckRun>(
+    repo: RepoName, sha: string, schema: z.ZodType<{ total_count: number; check_runs: T[] }>,
+  ) {
     return pages(repo, `/repos/${repo}/commits/${sha}/check-runs`, (json) => {
-      const { total_count, check_runs } = checkRunsSchema.parse(json);
+      const { total_count, check_runs } = schema.parse(json);
       return { total: total_count, items: check_runs };
     });
   }
@@ -504,7 +512,7 @@ export function pullsClient({ api, tokens }: { api: string; tokens: TokenSource 
   async function commitReport(repo: RepoName, sha: string) {
     let combined: z.infer<typeof statusesSchema> = { state: "pending", total_count: 0, statuses: [] };
     const [runs, statuses] = await Promise.all([
-      commitCheckRuns(repo, sha),
+      commitCheckRuns(repo, sha, checkRunsSchema),
       pages(repo, `/repos/${repo}/commits/${sha}/status`, (json) => {
         combined = statusesSchema.parse(json);
         return { total: combined.total_count, items: combined.statuses };
@@ -529,8 +537,12 @@ export function pullsClient({ api, tokens }: { api: string; tokens: TokenSource 
     } else {
       sha = pullSchema.parse(json).head.sha;
     }
-    const { items: runs, complete } = await commitCheckRuns(repo, sha);
-    const ran = REVIEWERS.filter((reviewer) => runs.some(RUNS[reviewer].is));
+    const { items: runs, complete } = await commitCheckRuns(repo, sha, reviewerCheckRunsSchema);
+    const baseRepoId = runs.some((run) => run.pull_requests?.length) ? pullBaseRepoSchema.parse(json).base.repo.id : undefined;
+    const pullRuns = runs.filter(({ pull_requests }) =>
+      !pull_requests?.length || pull_requests.some((pull) => pull.number === number && pull.base.repo.id === baseRepoId),
+    );
+    const ran = REVIEWERS.filter((reviewer) => pullRuns.some(RUNS[reviewer].is));
     return { ran, complete };
   }
 
