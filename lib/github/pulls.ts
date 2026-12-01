@@ -426,8 +426,9 @@ export function pullsClient({ api, tokens }: { api: string; tokens: TokenSource 
         if (++hops > LINUX_SYMLINK_HOPS) return finish({ kind: "missing" });
         const target = targets.get(item.sha) ?? await blobText(repo, item.sha);
         targets.set(item.sha, target);
-        link ??= { sha: item.sha, target };
-        if (!target || target.includes("\0") || posix.isAbsolute(target)) return finish({ kind: "missing" });
+        const hasNul = target.includes("\0");
+        link ??= { sha: item.sha, target: hasNul ? null : target };
+        if (!target || hasNul || posix.isAbsolute(target)) return finish({ kind: "missing" });
         parts = [...target.split("/"), ...parts.slice(next)];
         next = 0;
         continue;

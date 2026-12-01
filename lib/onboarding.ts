@@ -90,7 +90,7 @@ const mainRecipeEntrySchema = z.discriminatedUnion("kind", [
   z.object({
     kind: z.literal("symlink"),
     sha: z.string().min(1),
-    target: z.string(),
+    target: z.string().nullable(),
     resolvedSha: z.string().min(1).optional(),
     paths: z.array(z.string().min(1)).optional(),
   }),
