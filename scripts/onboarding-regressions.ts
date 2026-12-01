@@ -186,6 +186,7 @@ Object.assign(sandboxRuntime, {
 const committed: Record<string, string | null> = {};
 const readGitHubMain = runner.onboardingRuntime.committedRecipe;
 const fixtureCommit = "e".repeat(40);
+const setupCommit = "a".repeat(40);
 const recipeFile = (text: string | null): Awaited<ReturnType<typeof readGitHubMain>> =>
   text === null ? { kind: "missing", commit: fixtureCommit } : { kind: "file", sha: sha256(text), text, commit: fixtureCommit };
 runner.onboardingRuntime.committedRecipe = async (repo) => recipeFile(committed[repo] ?? null);
@@ -200,6 +201,7 @@ fake.answer = (sandbox, argv) => {
     return {};
   }
   if (line.startsWith("t3 thread start")) return { stdout: '{"threadId":"thread-onb"}' };
+  if (line === `git -C ${REPO_DIR} rev-parse --verify refs/heads/factory/onboarding`) return { stdout: `${setupCommit}\n` };
   if (line === `git -C ${REPO_DIR} rev-parse HEAD`) return { stdout: "abc1234def\n" };
   if (line === `git -C ${REPO_DIR} ls-files`) return { stdout: "bun.lock\npackage.json\nsrc/a.ts\n" };
   if (argv[0] === "sha256sum") return { stdout: argv.slice(2).map((f) => `aa  ${f}`).join("\n") };
@@ -3769,6 +3771,136 @@ try {
   await runner.onboardRepo(BROKEN);
   assert.match((await detail(BROKEN)).failure!.reason, /^The onboarding cloud sandbox cannot start: no sandbox image is built/);
   sandboxRuntime.image = () => baseImage;
+
+  const setupSources = ["setup", "other-branch", "fork", "missing-head-repo", "previous-commit", "legacy-setup", "legacy-other-branch"] as const;
+  const setupFixtures = new Map(setupSources.map((source) => {
+    const repo = `${NS}/setup-source-${source}`;
+    const legacy = source.startsWith("legacy-");
+    return [repo, {
+      source,
+      legacy,
+      head: {
+        sha: source === "previous-commit" ? "b".repeat(40) : setupCommit,
+        ref: source.endsWith("other-branch") ? "feature/other" : "factory/onboarding",
+        repo: source === "missing-head-repo" ? null : { full_name: source === "fork" ? `fork/${repo.split("/")[1]}` : repo.toUpperCase() },
+      },
+    }];
+  }));
+  const pullLookups = new Set<string>();
+  const checkLookups = new Set<string>();
+  const setupApi = await serve(0, async (request) => {
+    const { pathname } = new URL(request.url);
+    const [, , owner, name] = pathname.split("/");
+    const repo = `${owner}/${name}`;
+    const fixture = setupFixtures.get(repo);
+    if (fixture && pathname === `/repos/${repo}/pulls/${fixture.legacy ? 5 : 7}`) {
+      pullLookups.add(repo);
+      return Response.json({ state: "open", merged_at: null, closed_at: null, head: fixture.head });
+    }
+    if (fixture && pathname === `/repos/${repo}/commits/${fixture.head.sha}/check-runs`) {
+      checkLookups.add(repo);
+      const runs = fixture.source === "legacy-setup" ? [kodyCheck, { name: "Cursor Bugbot", status: "queued", conclusion: null }] : [kodyCheck];
+      return Response.json({ total_count: runs.length, check_runs: runs });
+    }
+    if (fixture && pathname === `/repos/${repo}/commits/${fixture.head.sha}/status`) {
+      return Response.json({ state: "pending", total_count: 0, statuses: [] });
+    }
+    return new Response(null, { status: 404 });
+  });
+  const setupDecisions = [];
+  try {
+    runner.onboardingRuntime.reviewersRan = pullsClient({
+      api: `http://localhost:${setupApi.port}`,
+      tokens: { get: async () => "stub-token", evict: () => undefined },
+    }).reviewersRan;
+    for (const [repo, { source, legacy }] of setupFixtures) {
+      if (legacy) {
+        await writeLegacyProbe(repo);
+      } else {
+        await actions.writeNewRepository(db, repo, OWNER, new Date());
+        assert.deepEqual(await runner.onboardRepo(repo), { repo, agent: "thread-onb" });
+        await completeAgent(repo, { prUrl: `https://github.com/${repo}/pull/7` });
+      }
+      if (source !== "legacy-setup") await db.update(repoSettings).set({ required_reviewers: ["retired-bot", "bugbot"] }).where(eq(repoSettings.repo, repo));
+      const probe = (await detail(repo)).reviewerProbe;
+      assert.ok(probe, `watch the reported ${source} PR before detecting reviewers`);
+      runner.onboardingRuntime.now = () => new Date(Date.parse(probe.since) + config.factory.noCiGraceMinutes * 60_000);
+      await runner.advanceOnboarding({ only: [repo] });
+      runner.onboardingRuntime.now = realNow;
+      const settings = await row(repo);
+      setupDecisions.push({
+        source, pullRead: pullLookups.has(repo), checksRead: checkLookups.has(repo), required: settings.required_reviewers,
+        pending: onboarding.parseDetail(settings.onboarding_detail).reviewerProbe?.pending,
+      });
+    }
+  } finally {
+    runner.onboardingRuntime.now = realNow;
+    runner.onboardingRuntime.reviewersRan = readReviewers;
+    await setupApi.close();
+  }
+
+  const requestRaces = [];
+  const requestTime = new Date();
+  const requestIdOf = ({ onboarding_detail: value }: RepoRow) =>
+    value && "requestId" in value && typeof value.requestId === "string" ? value.requestId : undefined;
+  for (const scenario of ["initial-read", "retry-claim", "retry-watch"]) {
+    const repo = `${NS}/same-millisecond-${scenario}`;
+    if (scenario === "initial-read") {
+      await actions.writeNewRepository(db, repo, OWNER, requestTime);
+    } else {
+      await insert(repo, "failed");
+      await actions.writeRepoRequest(db, "onboard_repo", repo, requestTime);
+    }
+    const first = await row(repo);
+    let replacement: RepoRow | undefined;
+    if (scenario === "initial-read") committed[repo] = JSON.stringify(oldRecipe);
+    if (scenario === "retry-watch") runner.onboardingRuntime.committedRecipe = async (name) => name === repo
+      ? { kind: "symlink", commit: fixtureCommit, sha: "setup-link", target: "setup.json", resolvedSha: "old-recipe", paths: ["setup.json"], text: JSON.stringify(oldRecipe) }
+      : readCommitted(name);
+    try {
+      await pauseAtTransaction("before", () => runner.onboardRepo(repo), async () => {
+        await actions.writeRepoRequest(db, "onboard_repo", repo, requestTime);
+        replacement = await row(repo);
+        runner.onboardingRuntime.committedRecipe = readCommitted;
+        committed[repo] = JSON.stringify(newRecipe);
+      });
+    } finally {
+      runner.onboardingRuntime.committedRecipe = readCommitted;
+    }
+    assert.ok(replacement);
+    const settled = await row(repo);
+    const oldLease = (await leases()).some(([, , holder]) => holder === repo);
+    if (settled.onboarding_detail?.run?.kind === "agent") await completeAgent(repo, { failed: "obsolete setup" });
+    const next = await runner.onboardRepo(repo);
+    requestRaces.push({
+      scenario, sameTime: first.onboarding_started_at?.getTime() === replacement.onboarding_started_at?.getTime(),
+      distinctIds: Boolean(requestIdOf(first) && requestIdOf(replacement) && requestIdOf(first) !== requestIdOf(replacement)),
+      untouched: isDeepStrictEqual(settled, replacement), oldLease,
+      nextRecipe: "recipe" in next ? next.recipe : undefined, setup: (await detail(repo)).recipe?.setup,
+    });
+  }
+
+  const legacyWatch = `${NS}/legacy-request-watch`;
+  await insert(legacyWatch, "needs_input", {
+    recipe: oldRecipe, recipeSource: "committed",
+    mainObservation: { accepted: { id: "f759e24e-a61b-4ea7-945e-8908e66aba8c", entry: { kind: "file", sha: "legacy-setup" } } },
+    mainWatch: { generation: requestTime.getTime(), paths: ["setup.json"] },
+  });
+  await db.update(repoSettings).set({ onboarding_started_at: requestTime }).where(eq(repoSettings.repo, legacyWatch));
+  committed[legacyWatch] = JSON.stringify(newRecipe);
+  await runner.repoPushed({ repo: legacyWatch, files: ["setup.json"] });
+  const watchedLegacy = await detail(legacyWatch);
+
+  assert.deepEqual({ setupDecisions, requestRaces, legacyWatch: [watchedLegacy.recipe?.setup, watchedLegacy.mainWatch] }, {
+    setupDecisions: setupSources.map((source) => ({
+      source, pullRead: true, checksRead: source === "setup" || source === "legacy-setup",
+      required: ["retired-bot", source === "setup" ? "kody" : "bugbot"], pending: undefined,
+    })),
+    requestRaces: ["initial-read", "retry-claim", "retry-watch"].map((scenario) => ({
+      scenario, sameTime: true, distinctIds: true, untouched: true, oldLease: false, nextRecipe: "committed", setup: newRecipe.setup,
+    })),
+    legacyWatch: [newRecipe.setup, undefined],
+  }, "only the setup head changes reviewer settings, and only the current request can publish a main read or claim a slot");
 
   // Launch: a ready repo starts from its warm image, refreshed instead of cloned; outdated falls back; not onboarded waits.
   const launchImage = { ...warmImage, id: "im-warm-launch" };
