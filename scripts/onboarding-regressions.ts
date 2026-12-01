@@ -2984,6 +2984,183 @@ try {
     ["checkout", true, true, "{"],
   ], "recipe identity, body, and agent worktree are pinned to the same Git observation");
 
+  const watchRaces = [];
+  const watchRecipe = (command: string) => ({ ...valid, setup: [command], warmKey: ["locks/**"] });
+  const priorWatchRecipe = watchRecipe("echo prior");
+  const staleWatchRecipe = watchRecipe("echo stale");
+  const latestWatchRecipe = watchRecipe("echo latest");
+  const buildUsesLatest = async (repo: string) => {
+    const { run } = await detail(repo);
+    if (run?.kind !== "build") return false;
+    const latest = Buffer.from(latestWatchRecipe.setup[0] ?? "").toString("base64");
+    return sandboxOf(run.sandboxId).files.get(BUILD_FILES.script)?.includes(latest) ?? false;
+  };
+  const finishWatchBuild = async (repo: string) => {
+    if ((await detail(repo)).run?.kind !== "build") return;
+    await finishBuild(repo, 0);
+    await runner.advanceOnboarding({ only: [repo] });
+  };
+  let parentTraversal;
+  let lateBuildClaim;
+  installationTokens.get = async () => "recipe-watch-fixture-token";
+  runner.onboardingRuntime.committedRecipe = readGitHubMain;
+  try {
+    for (const phase of ["initial", "initial-dangling", "retarget", "active-build", "agent-recheck"]) {
+      const repo = `${NS}/watch-registration-${phase}`;
+      const from = "config/previous.json";
+      const to = "config/next.json";
+      const { RECIPE_PATH } = recipes;
+      const linkPush = { repo, files: [RECIPE_PATH] };
+      const targetPush = { repo, files: [to] };
+      const snapshot = (target: string, recipe?: typeof priorWatchRecipe) =>
+        recipeTree({ kind: "symlink", target: `../${target}` }, recipe ? { [target]: gitFile(JSON.stringify(recipe)) } : {});
+      const initial = phase === "initial" || phase === "initial-dangling";
+      let tip = beforeMove;
+      let tree = initial ? snapshot(to, phase === "initial" ? staleWatchRecipe : undefined)
+        : snapshot(from, phase === "agent-recheck" ? undefined : priorWatchRecipe);
+      let reads = 0;
+      stubMainTree(repo, () => tip, () => {
+        reads++;
+        return tree;
+      });
+      await insert(repo, "analyzing");
+      if (!initial) {
+        await runner.onboardRepo(repo);
+        await finishWatchBuild(repo);
+        if (phase === "active-build") await runner.requestRebuild(repo, "the owner asked for a rebuild");
+        tip = afterMove;
+        tree = snapshot(to, staleWatchRecipe);
+        if (phase === "agent-recheck") {
+          const agent = (await detail(repo)).run;
+          await runner.repoPushed(linkPush);
+          assert.deepEqual((await detail(repo)).run, agent, "a retarget does not evict the running agent");
+          await completeAgent(repo, { failed: "no recipe" });
+        }
+      }
+      const earlierBuild = phase === "active-build" ? (await detail(repo)).run?.sandboxId : undefined;
+      await pauseAtTransaction("before", () => initial ? runner.onboardRepo(repo)
+        : phase === "agent-recheck" ? runner.advanceOnboarding({ only: [repo] }) : runner.repoPushed(linkPush), async () => {
+        tip = "c".repeat(40);
+        tree = snapshot(to, latestWatchRecipe);
+        await runner.repoPushed(targetPush);
+      });
+      const afterRace = await detail(repo);
+      const keptBuild = !earlierBuild || afterRace.run?.sandboxId === earlierBuild;
+      if (earlierBuild) await finishWatchBuild(repo);
+      const latestStarted = await buildUsesLatest(repo);
+      if (afterRace.run?.kind === "agent") await completeAgent(repo, { failed: "no recipe" });
+      await finishWatchBuild(repo);
+      const latestImage = (await detail(repo)).image?.recipeHash === recipeHash(latestWatchRecipe);
+      const beforeRepeat = { sandboxCount: fake.created, reads };
+      await runner.advanceOnboarding({ only: [repo] });
+      const idleTimer = reads === beforeRepeat.reads;
+      await runner.repoPushed(targetPush);
+      await runner.advanceOnboarding({ only: [repo] });
+      const noDuplicateBuild = fake.created === beforeRepeat.sandboxCount;
+      await finishWatchBuild(repo);
+      watchRaces.push({ phase, keptBuild, latestStarted, latestImage, idleTimer, noDuplicateBuild });
+    }
+
+    const claimRepo = `${NS}/watch-registration-build-claim`;
+    const claimTarget = "config/selected.json";
+    const currentTarget = "config/updated.json";
+    let claimTip = beforeMove;
+    stubMainTree(claimRepo, () => claimTip, () => {
+      const selected = claimTip === beforeMove;
+      const target = selected ? claimTarget : currentTarget;
+      return recipeTree({ kind: "symlink", target: `../${target}` }, {
+        [target]: gitFile(JSON.stringify(selected ? priorWatchRecipe : latestWatchRecipe)),
+      });
+    });
+    await insert(claimRepo, "analyzing");
+    await runner.onboardRepo(claimRepo);
+    await finishWatchBuild(claimRepo);
+    await db.update(repoSettings).set({ onboarding_state: "rebuilding" }).where(eq(repoSettings.repo, claimRepo));
+    const creating = Promise.withResolvers<void>();
+    const resumeBuild = Promise.withResolvers<void>();
+    const originalImage = sandboxRuntime.image;
+    modal.api = { ...fakeModal, create: async (spec) => {
+      creating.resolve();
+      await resumeBuild.promise;
+      return fakeModal.create(spec);
+    } };
+    const selectedBuild = runner.startBuilds({ only: [claimRepo] });
+    try {
+      await Promise.race([creating.promise, selectedBuild.then(() => assert.fail("the selected build did not create a sandbox"))]);
+      claimTip = afterMove;
+      sandboxRuntime.image = () => null;
+      await runner.repoPushed({ repo: claimRepo, files: [recipes.RECIPE_PATH] });
+    } finally {
+      sandboxRuntime.image = originalImage;
+      modal.api = fakeModal;
+      resumeBuild.resolve();
+      await selectedBuild;
+    }
+    const claimedAfterUpdate = (await detail(claimRepo)).run?.kind === "build";
+    if (claimedAfterUpdate) await finishWatchBuild(claimRepo);
+    await runner.advanceOnboarding({ only: [claimRepo] });
+    lateBuildClaim = { claimedAfterUpdate, latestStarted: await buildUsesLatest(claimRepo) };
+    await finishWatchBuild(claimRepo);
+
+    const repo = `${NS}/parent-traversal-watch`;
+    const bodyPath = "recipe.json";
+    const assetPath = "assets/item";
+    const snapshots = [true, true, false, true].map((hasAsset, index) =>
+      recipeTree({ kind: "symlink", target: "../aliases/route/current.json" }, {
+        "aliases/route": { kind: "symlink", target: "../layout/deep" },
+        "layout/deep/current.json": { kind: "symlink", target: "../../assets/../recipe.json" },
+        [bodyPath]: gitFile(JSON.stringify(index === 0 ? priorWatchRecipe : latestWatchRecipe)),
+        ...(hasAsset && { [assetPath]: gitFile("only child") }),
+      }));
+    let revision = 0;
+    let traversalReads = 0;
+    stubMainTree(repo, () => String(revision + 1).repeat(40), () => {
+      traversalReads++;
+      return snapshots[revision] ?? assert.fail("unexpected traversal revision");
+    });
+    await insert(repo, "analyzing");
+    await runner.onboardRepo(repo);
+    await finishWatchBuild(repo);
+    const beforeSibling = traversalReads;
+    await runner.repoPushed({ repo, files: ["assets-backup/item", `${recipes.RECIPE_PATH}-other`] });
+    const skippedSiblings = traversalReads === beforeSibling;
+    const beforeSameDirectory = fake.created;
+    await runner.repoPushed({ repo, files: [assetPath] });
+    const noDirectoryRebuild = fake.created === beforeSameDirectory;
+    await finishWatchBuild(repo);
+    revision = 1;
+    await runner.repoPushed({ repo, files: [bodyPath] });
+    const finalPathStillWatched = await buildUsesLatest(repo);
+    await finishWatchBuild(repo);
+    revision = 2;
+    await runner.repoPushed({ repo, files: [assetPath] });
+    const broken = await row(repo);
+    revision = 3;
+    await runner.repoPushed({ repo, files: [assetPath] });
+    const recovered = await row(repo);
+    await finishWatchBuild(repo);
+    parentTraversal = {
+      skippedSiblings, noDirectoryRebuild, finalPathStillWatched,
+      afterRemoval: broken.onboarding_state,
+      brokenLink: /symbolic link/.test(broken.onboarding_detail?.failure?.reason ?? ""),
+      afterRestoration: recovered.onboarding_state,
+    };
+  } finally {
+    globalThis.fetch = originalFetch;
+    installationTokens.get = originalGet;
+    runner.onboardingRuntime.committedRecipe = readCommitted;
+  }
+  assert.deepEqual({ watchRaces, lateBuildClaim, parentTraversal }, {
+    watchRaces: ["initial", "initial-dangling", "retarget", "active-build", "agent-recheck"].map((phase) => ({
+      phase, keptBuild: true, latestStarted: true, latestImage: true, idleTimer: true, noDuplicateBuild: true,
+    })),
+    lateBuildClaim: { claimedAfterUpdate: false, latestStarted: true },
+    parentTraversal: {
+      skippedSiblings: true, noDirectoryRebuild: true, finalPathStillWatched: true,
+      afterRemoval: "failed", brokenLink: true, afterRestoration: "rebuilding",
+    },
+  }, "a build uses main after watching newly resolved paths, including directories a symlink leaves through ..");
+
   // A run that never gets recorded hands its lease back: here the sandbox cannot be created.
   const FLAKY = `${NS}/flaky`;
   await insert(FLAKY, "analyzing");
