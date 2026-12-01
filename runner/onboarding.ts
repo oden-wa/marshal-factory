@@ -773,9 +773,13 @@ async function applyMainRead(observedRow: RepoSettingsRow, read: MainRecipeRead)
     observedRow.onboarding_state !== "analyzing" && observed.reviewerProbePolicy?.phase !== "pending";
   const agentBaseline = matchesBaseline && acceptedAgentRecipe && result?.ok !== true ? baseline : undefined;
   const preservesAgentRecipe = agentBaseline !== undefined && (observed.recheckMain === true || result?.ok === false);
-  const sameEntry = sameRecipeEntry(entry, mainObservation?.accepted.entry);
+  const accepted = mainObservation?.accepted.entry;
+  const sameEntry = sameRecipeEntry(entry, accepted);
   const missingWithRecipe = observed.recipe !== undefined && result === null;
   const recoverMissing = missingWithRecipe && observed.failure?.reason.startsWith(invalidMainPrefix) === true;
+  const lostWatchedFile = missingWithRecipe && mainWatchPaths(observedRow, observed) !== undefined &&
+    (accepted?.kind === "file" || (accepted?.kind === "symlink" && accepted.resolvedSha !== undefined));
+  const rebuildForMissing = kind === "push" || recoverMissing || lostWatchedFile;
   const unchangedMissing = missingWithRecipe && sameEntry;
   const compareAgentWatch = !unchangedMissing && acceptedAgentRecipe && !baseline && !observed.failure && !observed.recheckMain;
   const agentWatchChange = compareAgentWatch && !watchOnly && (bootstrap || sameEntry)
@@ -822,7 +826,7 @@ async function applyMainRead(observedRow: RepoSettingsRow, read: MainRecipeRead)
     if (invalid) {
       return failedChange(row.onboarding_state, kind === "recheck" ? { ...detail, rebuild: undefined } : detail, invalid);
     }
-    if (kind === "recheck" && !recoverMissing) return { detail };
+    if (!rebuildForMissing) return { detail };
     const fallback = detail.failure?.reason.startsWith(invalidMainPrefix) ? { ...detail, failure: undefined } : detail;
     return rebuildChange(row, fallback, reason) ?? { detail: fallback };
   }, observedRow);
