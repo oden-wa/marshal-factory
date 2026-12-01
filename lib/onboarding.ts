@@ -117,6 +117,7 @@ const onboardingDetailSchema = z.object({
   image: repoImageSchema.optional(),
   run: runSchema.optional(),
   mainObservation: z.object({ accepted: mainRecipeObservationSchema, agentBaseline: mainRecipeEntrySchema.optional() }).optional(),
+  mainWatch: z.object({ generation: z.number().int().nullable(), paths: z.array(z.string().min(1)).min(1) }).optional(),
   recheckMain: z.literal(true).optional(),
   /** Why another build is wanted once the current one finishes. */
   rebuild: z.object({ reason: z.string(), at: z.string() }).optional(),

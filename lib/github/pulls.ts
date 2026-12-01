@@ -392,6 +392,7 @@ export function pullsClient({ api, tokens }: { api: string; tokens: TokenSource 
       if (part === "..") {
         const parent = parents.pop();
         if (!parent) return finish({ kind: "missing" });
+        if (![path, ...paths].some((dependency) => dependency.startsWith(`${dir.path}/`))) watch(dir.path);
         dir = parent;
         continue;
       }
