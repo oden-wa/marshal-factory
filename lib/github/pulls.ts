@@ -483,14 +483,18 @@ export function pullsClient({ api, tokens }: { api: string; tokens: TokenSource 
     return events.findLast((e) => e.event === "merged")?.commit_id ?? null;
   }
 
+  function commitCheckRuns(repo: RepoName, sha: string) {
+    return pages(repo, `/repos/${repo}/commits/${sha}/check-runs`, (json) => {
+      const { total_count, check_runs } = checkRunsSchema.parse(json);
+      return { total: total_count, items: check_runs };
+    });
+  }
+
   /** Every check run and commit status on a commit, all pages. */
   async function commitReport(repo: RepoName, sha: string) {
     let combined: z.infer<typeof statusesSchema> = { state: "pending", total_count: 0, statuses: [] };
     const [runs, statuses] = await Promise.all([
-      pages(repo, `/repos/${repo}/commits/${sha}/check-runs`, (json) => {
-        const { total_count, check_runs } = checkRunsSchema.parse(json);
-        return { total: total_count, items: check_runs };
-      }),
+      commitCheckRuns(repo, sha),
       pages(repo, `/repos/${repo}/commits/${sha}/status`, (json) => {
         combined = statusesSchema.parse(json);
         return { total: combined.total_count, items: combined.statuses };
@@ -513,7 +517,7 @@ export function pullsClient({ api, tokens }: { api: string; tokens: TokenSource 
     } else {
       sha = pullSchema.parse(json).head.sha;
     }
-    const { runs, complete } = await commitReport(repo, sha);
+    const { items: runs, complete } = await commitCheckRuns(repo, sha);
     const ran = REVIEWERS.filter((reviewer) => runs.some(RUNS[reviewer].is));
     return { ran, complete };
   }

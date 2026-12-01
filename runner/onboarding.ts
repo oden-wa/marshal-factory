@@ -73,6 +73,7 @@ const AGENT_GIVE_UP_MS = 90 * 60_000;
 /** An agent run on another machine still without a sandbox after this died before creating it. */
 const LEASING_GIVE_UP_MS = 30 * 60_000;
 const BUILD_GIVE_UP_MS = 45 * 60_000;
+const SETUP_HEAD_LOOKUP_MS = 15_000;
 const PLAYBOOK = join(import.meta.dirname, "../playbooks/onboarding.md");
 
 const log = (event: string, detail: Record<string, unknown>) => sandboxRuntime.log(event, detail);
@@ -457,6 +458,26 @@ async function refreshToken(request: OnboardingRequest, run: StartedRun, host: J
 
 const overdue = (run: OnboardingRun, limitMs: number) => Date.now() - Date.parse(run.startedAt) > limitMs;
 
+async function setupHeadSha(host: JobHost) {
+  const ref = `refs/heads/${ONBOARDING_BRANCH}`;
+  const args = ["-C", REPO_DIR, "for-each-ref", "--count=1", "--format=%(refname) %(objecttype) %(objectname)", ref];
+  for (let attempt = 0; attempt < 2; attempt++) {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const deadline = new Promise<void>((resolve) => { timer = setTimeout(resolve, SETUP_HEAD_LOOKUP_MS); });
+    try {
+      const read = await Promise.race([host.run("git", args, { timeoutMs: SETUP_HEAD_LOOKUP_MS }), deadline]);
+      if (!read) continue;
+      const [name, type, sha, extra] = read.stdout.trim().split(" ");
+      return name === ref && type === "commit" && extra === undefined ? setupHeadShaSchema.safeParse(sha).data : undefined;
+    } catch (error) {
+      if (error instanceof HostGoneError) return undefined;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  return undefined;
+}
+
 async function advanceAgent(row: RepoSettingsRow, run: StartedRun) {
   const request = { ...row, agentSandboxId: run.sandboxId };
   const failAgent = (reason: string, logText?: string) => fail(row.repo, reason, logText, request);
@@ -488,10 +509,7 @@ async function advanceAgent(row: RepoSettingsRow, run: StartedRun) {
   const result = resultSchema.safeParse(json);
   const reportedPr = result.success && "recipe" in result.data ? result.data.prUrl : undefined;
   const prUrl = reportedPr && isRepoPull(reportedPr, row.repo) ? reportedPr : undefined;
-  const headSha = prUrl ? await host.run("git", ["-C", REPO_DIR, "rev-parse", "--verify", `refs/heads/${ONBOARDING_BRANCH}`], { timeoutMs: 30_000 }).then(
-    ({ stdout }) => setupHeadShaSchema.safeParse(stdout.trim()).data,
-    () => undefined,
-  ) : undefined;
+  const headSha = prUrl ? await setupHeadSha(host) : undefined;
   await stopSandbox(row.repo, run);
   if (text === null) return failAgent("The onboarding agent ended without writing its result.", said);
   if (!result.success) return failAgent(`The onboarding agent's result has no valid recipe: ${result.error.issues[0]?.path.join(".")} ${result.error.issues[0]?.message}`, said);

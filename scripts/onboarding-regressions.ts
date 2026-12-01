@@ -202,7 +202,7 @@ fake.answer = (sandbox, argv) => {
     return {};
   }
   if (line.startsWith("t3 thread start")) return { stdout: '{"threadId":"thread-onb"}' };
-  if (line === `git -C ${REPO_DIR} rev-parse --verify refs/heads/factory/onboarding`) return { stdout: `${setupCommit}\n` };
+  if (line === `git -C ${REPO_DIR} for-each-ref --count=1 --format=%(refname) %(objecttype) %(objectname) ${setupRef}`) return { stdout: `${setupRef} commit ${setupCommit}\n` };
   if (line === `git -C ${REPO_DIR} rev-parse HEAD`) return { stdout: "abc1234def\n" };
   if (line === `git -C ${REPO_DIR} ls-files`) return { stdout: "bun.lock\npackage.json\nsrc/a.ts\n" };
   if (argv[0] === "sha256sum") return { stdout: argv.slice(2).map((f) => `aa  ${f}`).join("\n") };
