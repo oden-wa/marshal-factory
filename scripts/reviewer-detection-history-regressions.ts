@@ -33,6 +33,8 @@ const stub = await serve(0, async (request) => {
       const perPage = Number(url.searchParams.get("per_page") ?? 30);
       return Response.json({ total_count: all ? historyTotal : latest.length, check_runs: runs.slice((page - 1) * perPage, page * perPage) });
     }
+    case `/repos/o/r/commits/${sha}/check-suites`:
+      return Response.json({ total_count: 1, check_suites: [{ id: 1 }] });
     case `/repos/o/r/commits/${sha}/status`:
       return Response.json({ state: "pending", total_count: 0, statuses: [] });
     default:

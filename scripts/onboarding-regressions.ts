@@ -1155,6 +1155,8 @@ try {
           total_count: Number(report.kody) + Number(!report.complete),
           check_runs: report.kody && url.searchParams.get("page") === "1" ? [kodyCheck] : [],
         });
+      case `/repos/${INCOMPLETE}/commits/recipe-head/check-suites`:
+        return Response.json({ total_count: Number(report.kody), check_suites: report.kody ? [{ id: 1 }] : [] });
       case `/repos/${INCOMPLETE}/commits/recipe-head/status`:
         return Response.json({ state: "pending", total_count: 0, statuses: [] });
       default:
@@ -4365,6 +4367,9 @@ try {
       checkLookups.add(repo);
       const runs = fixture.source === "legacy-setup" ? [kodyCheck, { name: "Cursor Bugbot", status: "queued", conclusion: null }] : [kodyCheck];
       return Response.json({ total_count: runs.length, check_runs: runs });
+    }
+    if ((fixture || repo === retryProbeRepo) && pathname === `/repos/${repo}/commits/${fixture?.head.sha ?? setupCommit}/check-suites`) {
+      return Response.json({ total_count: 1, check_suites: [{ id: 1 }] });
     }
     if (fixture && pathname === `/repos/${repo}/commits/${fixture.head.sha}/status`) {
       return Response.json({ state: "pending", total_count: 0, statuses: [] });

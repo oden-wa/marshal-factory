@@ -32,6 +32,8 @@ const stub = await serve(0, async (request) => {
       return Response.json({ ...other, ...state });
     case `/repos/o/r/commits/${sha}/check-runs`:
       return Response.json({ total_count: reportedTotal ?? pages.flat().length, check_runs: pages[Number(url.searchParams.get("page")) - 1] ?? [] });
+    case `/repos/o/r/commits/${sha}/check-suites`:
+      return Response.json({ total_count: 1, check_suites: [{ id: 1 }] });
     case `/repos/o/r/commits/${sha}/status`:
       return Response.json({ state: "pending", total_count: 0, statuses: [] });
     default:

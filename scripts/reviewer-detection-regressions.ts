@@ -16,6 +16,8 @@ const stub = await serve(0, async (request) => {
       return Response.json({ state: "open", merged_at: null, closed_at: null, head: { sha: "recipe-head" } });
     case "/repos/o/r/commits/recipe-head/check-runs":
       return Response.json({ total_count: reportedTotal ?? runs.length, check_runs: url.searchParams.get("page") === "1" ? runs : [] });
+    case "/repos/o/r/commits/recipe-head/check-suites":
+      return Response.json({ total_count: 1, check_suites: [{ id: 1 }] });
     case "/repos/o/r/commits/recipe-head/status":
       if (unrelatedStatus) {
         unrelatedStatusRequests++;
