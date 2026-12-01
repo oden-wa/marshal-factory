@@ -1984,6 +1984,151 @@ try {
     ],
   }, "main acceptance uses the observed row, failed partial rebuilds validate main, and an unreachable before commit is not known absence");
 
+  type PushEndpoint = "same" | "changed" | "missing-file" | "missing-commit";
+  const currentTip = "5".repeat(40);
+  const pushTransportError = new TypeError("branch lookup disconnected");
+  const installPushFixture = ({ repo, old = "same", next = "same", head = currentTip }: {
+    repo: string; old?: PushEndpoint; next?: PushEndpoint; head?: string | number;
+  }) => {
+    const path = `/repos/${repo}`;
+    const branch = "release/stable";
+    globalThis.fetch = async (input) => {
+      const url = fetchUrl(input);
+      if (url.pathname === path) return Response.json({ default_branch: branch });
+      if (url.pathname === `${path}/branches/${encodeURIComponent(branch)}`) {
+        if (head === "transport") throw pushTransportError;
+        if (typeof head === "number") return Response.json({}, { status: head });
+        return Response.json({ commit: { sha: head } });
+      }
+      for (const [ref, endpoint] of [[partialBefore, old], [partialAfter, next]]) {
+        if (url.pathname === `${path}/git/commits/${ref}`) {
+          return endpoint === "missing-commit" ? Response.json({}, { status: 404 }) : Response.json({ sha: ref });
+        }
+        if (url.pathname !== `${path}/contents/${recipes.RECIPE_PATH}` || url.searchParams.get("ref") !== ref) continue;
+        if (endpoint === "same" || endpoint === "changed") return Response.json({ sha: (endpoint === "same" ? "a" : "b").repeat(40) });
+        return Response.json({}, { status: 404 });
+      }
+      assert.fail(`unexpected GitHub request: ${url.pathname}${url.search}`);
+    };
+  };
+  const pushOutcome = (pushed: Promise<unknown>) => pushed.then(() => "applied", (error: unknown) => {
+    if (error === pushTransportError) return "transport";
+    if (error instanceof Error && "status" in error && typeof error.status === "number") return error.status;
+    if (error instanceof Error && /changed while reading main/.test(error.message)) return "retry";
+    throw error;
+  });
+  const agentScenarios = [
+    { name: "explicit-reverted", listed: true, deferred: false },
+    { name: "partial-reverted", listed: true, partial: true, deferred: false },
+    { name: "explicit-changed", listed: true, next: "changed", deferred: true },
+    { name: "missing-before", listed: true, old: "missing-commit", deferred: true },
+    { name: "obsolete-after", listed: false, partial: true, next: "missing-commit", deferred: true },
+    { name: "legacy-listed", listed: true, legacy: true, deferred: true },
+  ] satisfies { name: string; listed: boolean; partial?: boolean; legacy?: boolean; old?: PushEndpoint; next?: PushEndpoint; deferred: boolean }[];
+  const tipScenarios = [
+    { name: "current", head: partialAfter, expected: 404 },
+    { name: "forbidden", head: 403, expected: 403 },
+    { name: "branch-not-found", head: 404, expected: 404 },
+    { name: "outage", head: 503, expected: 503 },
+    { name: "disconnected", head: "transport", expected: "transport" },
+    { name: "obsolete", head: currentTip, expected: "applied" },
+  ];
+  const precedingSetup = "round10-previous-setup";
+  const latestSetup = "round10-current-setup";
+  const rebuildScenarios = [
+    { name: "stale-cache", stored: precedingSetup, main: latestSetup, expects: latestSetup },
+    { name: "fresh-cache", stored: latestSetup, main: latestSetup, expects: latestSetup },
+    { name: "null-main", stored: precedingSetup, main: null, expects: precedingSetup },
+    { name: "invalid-main", stored: precedingSetup, main: "{", expects: undefined },
+  ];
+  const agentPushes = [];
+  const afterLookups = [];
+  const observedBuilds = [];
+  const partialRaces = [];
+  installationTokens.get = async () => "recipe-blob-stub-token";
+  try {
+    for (const scenario of agentScenarios) {
+      const repo = `${NS}/push-boundary-${scenario.name}`;
+      const prUrl = `https://github.com/${repo}/pull/7`;
+      await insert(repo, "analyzing", { secretsSet: ["API_KEY"] });
+      committed[repo] = "{";
+      assert.deepEqual(await runner.onboardRepo(repo), { repo, agent: "thread-onb" });
+      if (scenario.next === "changed") committed[repo] = "]";
+      installPushFixture({ repo, old: scenario.old, next: scenario.next });
+      const files = scenario.listed ? [recipes.RECIPE_PATH, "bun.lock"] : ["src/x.ts"];
+      const intent = githubPushIntent("push", {
+        ref: "refs/heads/main", repository: { default_branch: "main", full_name: repo },
+        ...(!scenario.legacy && { before: partialBefore, after: partialAfter }),
+        commits: [{ modified: files }, { modified: files }], ...(scenario.partial && { size: 40 }),
+      });
+      assert.ok(intent?.detail);
+      const outcome = await pushOutcome(runner.repoPushed(repoPushDetailSchema.parse(JSON.parse(intent.detail))));
+      const pending = (await detail(repo)).recheckMain;
+      await completeAgent(repo, { prUrl });
+      await runner.advanceOnboarding({ only: [repo] });
+      const { onboarding_state: state } = await row(repo);
+      const d = await detail(repo);
+      agentPushes.push({ name: scenario.name, outcome, pending, state, pr: d.recipePr, run: d.run?.kind, failure: d.failure?.reason });
+      if (d.run?.kind === "build") {
+        await finishBuild(repo, 0);
+        await runner.advanceOnboarding({ only: [repo] });
+      }
+    }
+
+    const afterRepo = `${NS}/unreachable-after`;
+    await insert(afterRepo, "needs_input", { recipe: oldRecipe, recipeSource: "committed" });
+    committed[afterRepo] = JSON.stringify(newRecipe);
+    for (const { name, head } of tipScenarios) {
+      installPushFixture({ repo: afterRepo, next: "missing-commit", head });
+      const outcome = await pushOutcome(runner.repoPushed(forcePush(afterRepo)));
+      afterLookups.push({ name, outcome, setup: (await detail(afterRepo)).recipe?.setup });
+    }
+
+    for (const { name, stored, main } of rebuildScenarios) {
+      const repo = `${NS}/partial-build-${name}`;
+      await insert(repo, "needs_input", { recipe: { ...valid, setup: [stored] }, recipeSource: main === null ? "agent" : "committed" });
+      committed[repo] = main === null || main === "{" ? main : JSON.stringify({ ...valid, setup: [main] });
+      installPushFixture({ repo, ...(main === null && { old: "missing-file", next: "missing-file" }) });
+      await runner.repoPushed(forcePush(repo));
+      const { onboarding_state: state } = await row(repo);
+      const d = await detail(repo);
+      const script = d.run?.kind === "build" && sandboxOf(d.run.sandboxId).files.get(BUILD_FILES.script);
+      const setup = [precedingSetup, latestSetup].filter((command) => script && script.includes(Buffer.from(command).toString("base64")));
+      observedBuilds.push({ name, state, source: d.recipeSource, setup, failure: d.failure?.reason });
+      if (d.run?.kind === "build") {
+        await finishBuild(repo, 0);
+        await runner.advanceOnboarding({ only: [repo] });
+      }
+    }
+
+    for (const matchesStored of [false, true]) {
+      const repo = `${NS}/partial-main-race-${matchesStored}`;
+      await insert(repo, "needs_input", { recipe: oldRecipe, recipeSource: "committed" });
+      committed[repo] = JSON.stringify(matchesStored ? oldRecipe : delayedMain);
+      installPushFixture({ repo });
+      const outcome = await pushOutcome(pauseAtTransaction("before", () => runner.repoPushed(forcePush(repo)), async () => {
+        committed[repo] = JSON.stringify(newRecipe);
+        await runner.repoPushed({ repo, files: [recipes.RECIPE_PATH] });
+      }));
+      partialRaces.push({ matchesStored, outcome, recipe: (await detail(repo)).recipe });
+    }
+  } finally {
+    globalThis.fetch = originalFetch;
+    installationTokens.get = originalGet;
+  }
+  assert.deepEqual({ agentPushes, afterLookups, observedBuilds, partialRaces }, {
+    agentPushes: agentScenarios.map(({ name, deferred }) => ({
+      name, outcome: "applied", pending: deferred ? true : undefined, state: deferred ? "failed" : "building",
+      pr: `https://github.com/${NS}/push-boundary-${name}/pull/7`, run: deferred ? undefined : "build", failure: deferred ? invalidMainReason : undefined,
+    })),
+    afterLookups: tipScenarios.map(({ name, expected }) => ({ name, outcome: expected, setup: name === "obsolete" ? newRecipe.setup : oldRecipe.setup })),
+    observedBuilds: rebuildScenarios.map(({ name, main, expects }) => ({
+      name, state: expects ? "building" : "failed", source: main === null ? "agent" : "committed",
+      setup: expects ? [expects] : [], failure: expects ? undefined : invalidMainReason,
+    })),
+    partialRaces: [false, true].map((matchesStored) => ({ matchesStored, outcome: matchesStored ? "applied" : "retry", recipe: newRecipe })),
+  }, "a push's net change governs agent rechecks, but partial rebuilds validate the current default recipe");
+
   // A run that never gets recorded hands its lease back: here the sandbox cannot be created.
   const FLAKY = `${NS}/flaky`;
   await insert(FLAKY, "analyzing");
