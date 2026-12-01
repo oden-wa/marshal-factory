@@ -501,8 +501,10 @@ export function pullsClient({ api, tokens }: { api: string; tokens: TokenSource 
 
   function commitCheckRuns<T extends CheckRun>(
     repo: RepoName, sha: string, schema: z.ZodType<{ total_count: number; check_runs: T[] }>,
+    { filter }: { filter?: "all" } = {},
   ) {
-    return pages(repo, `/repos/${repo}/commits/${sha}/check-runs`, (json) => {
+    const path = `/repos/${repo}/commits/${sha}/check-runs`;
+    return pages(repo, filter ? `${path}?filter=${filter}` : path, (json) => {
       const { total_count, check_runs } = schema.parse(json);
       return { total: total_count, items: check_runs };
     });
@@ -537,7 +539,7 @@ export function pullsClient({ api, tokens }: { api: string; tokens: TokenSource 
     } else {
       sha = pullSchema.parse(json).head.sha;
     }
-    const { items: runs, complete } = await commitCheckRuns(repo, sha, reviewerCheckRunsSchema);
+    const { items: runs, complete } = await commitCheckRuns(repo, sha, reviewerCheckRunsSchema, { filter: "all" });
     const baseRepoId = runs.some((run) => run.pull_requests?.length) ? pullBaseRepoSchema.parse(json).base.repo.id : undefined;
     const pullRuns = runs.filter(({ pull_requests }) =>
       !pull_requests?.length || pull_requests.some((pull) => pull.number === number && pull.base.repo.id === baseRepoId),
