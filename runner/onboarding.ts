@@ -764,7 +764,7 @@ async function applyMainRead(observedRow: RepoSettingsRow, read: MainRecipeRead)
   const paths = unregisteredPaths(observedRow, observed, entry);
   const bootstrap = needsMainBootstrap(observedRow, observed);
   const watchOnly = bootstrap && (kind === "push"
-    ? !pushTouchesMain(read.push, [RECIPE_PATH, ...(entry.kind === "symlink" ? symlinkPaths(entry) : [])])
+    ? !pushTouchesMain(read.push, [RECIPE_PATH, ...mainRecipePaths(entry)])
     : !observed.recheckMain);
   const { mainObservation } = observed;
   const baseline = mainObservation?.agentBaseline;
@@ -871,7 +871,9 @@ async function pushRecipeChange(repo: string, { before, after }: RepoPushDetail)
   return sameRecipeEntry(oldEntry, newEntry) ? "equal" : "different";
 }
 
-function symlinkPaths(entry: Extract<MainRecipeEntry, { kind: "symlink" }>) {
+function mainRecipePaths(entry: MainRecipeEntry | undefined) {
+  if (entry?.kind === "missing") return entry.link?.paths ?? [];
+  if (entry?.kind !== "symlink") return [];
   if (entry.paths) return entry.paths;
   if (!entry.target || entry.target.includes("\0") || posix.isAbsolute(entry.target)) return [];
   const path = posix.join(posix.dirname(RECIPE_PATH), entry.target).replace(/\/$/, "");
@@ -881,7 +883,7 @@ function symlinkPaths(entry: Extract<MainRecipeEntry, { kind: "symlink" }>) {
 function sameRecipeEntry(left: MainRecipeEntry, right: MainRecipeEntry | undefined) {
   if (left.kind !== "symlink" || right?.kind !== "symlink") return isDeepStrictEqual(left, right);
   return left.sha === right.sha && left.target === right.target && left.resolvedSha === right.resolvedSha &&
-    isDeepStrictEqual(symlinkPaths(left), symlinkPaths(right));
+    isDeepStrictEqual(mainRecipePaths(left), mainRecipePaths(right));
 }
 
 const pathsTouch = (path: string, file: string) =>
@@ -894,15 +896,16 @@ function observedRecipePaths(row: RepoSettingsRow, detail: OnboardingDetail) {
   const { mainObservation } = detail;
   const paths = [RECIPE_PATH, ...(mainWatchPaths(row, detail) ?? [])];
   for (const entry of [mainObservation?.accepted.entry, mainObservation?.agentBaseline]) {
-    if (entry?.kind === "symlink") paths.push(...symlinkPaths(entry));
+    paths.push(...mainRecipePaths(entry));
   }
   return paths;
 }
 
 function unregisteredPaths(row: RepoSettingsRow, detail: OnboardingDetail, entry: MainRecipeEntry) {
-  if (entry.kind !== "symlink") return [];
+  const paths = mainRecipePaths(entry);
+  if (!paths.length) return paths;
   const known = new Set(observedRecipePaths(row, detail));
-  return symlinkPaths(entry).filter((path) => !known.has(path));
+  return paths.filter((path) => !known.has(path));
 }
 
 function publishMainWatch(row: RepoSettingsRow, detail: OnboardingDetail, paths: string[]): Change {

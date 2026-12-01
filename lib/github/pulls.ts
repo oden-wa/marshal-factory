@@ -399,7 +399,7 @@ export function pullsClient({ api, tokens }: { api: string; tokens: TokenSource 
     const parents: (typeof dir)[] = [];
     const targets = new Map<string, string>();
     const paths = new Set<string>();
-    let parts = path.split("/");
+    let parts = path.split("/").map((part) => ({ part, fromLink: false }));
     let next = 0;
     let link: Pick<SymlinkEntry, "sha" | "target"> | undefined;
     let hops = 0;
@@ -415,7 +415,7 @@ export function pullsClient({ api, tokens }: { api: string; tokens: TokenSource 
       };
     }
     while (next < parts.length) {
-      const part = parts[next++];
+      const { part, fromLink } = parts[next++];
       if (!part || part === ".") continue;
       if (part === "..") {
         const parent = parents.pop();
@@ -435,7 +435,7 @@ export function pullsClient({ api, tokens }: { api: string; tokens: TokenSource 
         const hasNul = target.includes("\0");
         link ??= { sha: item.sha, target: hasNul ? null : target };
         if (!target || hasNul || posix.isAbsolute(target)) return finish({ kind: "missing" });
-        parts = [...target.split("/"), ...parts.slice(next)];
+        parts = [...target.split("/").map((part) => ({ part, fromLink: true })), ...parts.slice(next)];
         next = 0;
         continue;
       }
@@ -446,7 +446,11 @@ export function pullsClient({ api, tokens }: { api: string; tokens: TokenSource 
       }
       if (item && mode === "160000") return finish({ kind: "submodule", sha: item.sha }, name);
       if (item && next === parts.length) return finish({ kind: "file", sha: item.sha }, name);
-      const rest = parts.slice(next);
+      if (!item && link && !fromLink && next === parts.length) {
+        watch(name);
+        return { kind: "missing", link: { ...link, paths: [...paths] } };
+      }
+      const rest = parts.slice(next).map(({ part }) => part);
       const dependency = rest.includes("..") ? name : posix.normalize([name, ...rest].join("/")).replace(/\/$/, "");
       return finish({ kind: "missing" }, dependency);
     }

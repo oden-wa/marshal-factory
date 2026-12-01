@@ -86,17 +86,21 @@ const reviewerProbeSchema = z.object({
   headSha: setupHeadShaSchema.optional(),
 });
 
+const mainRecipeLinkSchema = z.object({
+  sha: z.string().min(1),
+  target: z.string().nullable(),
+  paths: z.array(z.string().min(1)),
+});
+
 const mainRecipeEntrySchema = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("file"), sha: z.string().min(1) }),
   z.object({ kind: z.literal("directory") }),
-  z.object({ kind: z.literal("missing") }),
+  z.object({ kind: z.literal("missing"), link: mainRecipeLinkSchema.optional() }),
   z.object({ kind: z.literal("submodule"), sha: z.string().min(1) }),
-  z.object({
+  mainRecipeLinkSchema.extend({
     kind: z.literal("symlink"),
-    sha: z.string().min(1),
-    target: z.string().nullable(),
     resolvedSha: z.string().min(1).optional(),
-    paths: z.array(z.string().min(1)).optional(),
+    paths: mainRecipeLinkSchema.shape.paths.optional(),
   }),
 ]);
 export type MainRecipeEntry = z.infer<typeof mainRecipeEntrySchema>;

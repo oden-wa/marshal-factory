@@ -28,14 +28,23 @@ const { parseRecipe, BUILD_EXIT, RECIPE_PATH, redact } = await import("../lib/re
 const { imageProblem, REPO_DIR } = await import("../lib/sandbox");
 const { config } = await import("../runner/config");
 const { sandboxRuntime, writeGithubToken } = await import("../runner/sandbox");
-const { fileOnDefaultBranch } = await import("../lib/github/installation");
+const { github } = await import("../lib/github/pulls");
 const { startImageBuild, imageBuildStatus, finishImageBuild } = await import("../runner/onboarding");
 
 const t0 = Date.now();
 const log = (text: string) => console.log(`[${((Date.now() - t0) / 1000).toFixed(1)}s] ${text}`);
 
-const text = values.recipe ? readFileSync(values.recipe, "utf8") : await fileOnDefaultBranch(repo, RECIPE_PATH);
-if (text === null) throw new Error(`${repo} has no recipe on main; pass --recipe`);
+let text: string;
+if (values.recipe) {
+  text = readFileSync(values.recipe, "utf8");
+} else {
+  const entry = await github.defaultBranchFile(repo, RECIPE_PATH);
+  if (entry.kind === "missing") throw new Error(`${repo} has no recipe on main; pass --recipe`);
+  if (!("text" in entry) || entry.text === undefined) {
+    throw new Error(`${repo}'s ${RECIPE_PATH} on main does not resolve to a regular file; pass --recipe`);
+  }
+  text = entry.text;
+}
 const parsed = parseRecipe(text);
 if (!parsed.ok) throw new Error(parsed.error);
 const recipe = parsed.recipe;
