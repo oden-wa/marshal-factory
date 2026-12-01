@@ -481,6 +481,13 @@ export function pullsClient({ api, tokens }: { api: string; tokens: TokenSource 
       return Buffer.from(z.object({ content: z.string() }).parse(json).content, "base64").toString("utf8");
     },
 
+    async defaultBranchHead(repo: RepoName): Promise<string> {
+      const { json: metadata } = await request(repo, "GET", `/repos/${repo}`);
+      const { default_branch: branch } = z.object({ default_branch: z.string().min(1) }).parse(metadata);
+      const { json } = await request(repo, "GET", `/repos/${repo}/branches/${encodeURIComponent(branch)}`);
+      return z.object({ commit: shaSchema }).parse(json).commit.sha;
+    },
+
     async fileShaAt(repo: RepoName, path: string, commit: string): Promise<FileShaLookup> {
       const ref = encodeURIComponent(commit);
       const { status, json } = await request(repo, "GET", `/repos/${repo}/contents/${path}?ref=${ref}`, { allow: [404] });

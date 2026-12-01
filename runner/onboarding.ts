@@ -548,11 +548,8 @@ async function advanceBuild(row: RepoSettingsRow, run: StartedRun) {
 }
 
 /** A rebuild of the repo's image from the recipe on its row, wanted by the owner or by a change. */
-export async function requestRebuild(repo: string, reason: string, unchangedPartialPush?: OnboardingRequest) {
-  const updated = await update(repo, (row, detail) => {
-    if (unchangedPartialPush && row.onboarding_state === "failed") throw retryMainRead("the push");
-    return rebuildChange(row, detail, reason);
-  }, unchangedPartialPush);
+export async function requestRebuild(repo: string, reason: string) {
+  const updated = await update(repo, (row, detail) => rebuildChange(row, detail, reason));
   if (!updated) return { repo, skipped: "no recipe" };
   return { repo, state: updated.onboarding_state, builds: await startBuilds() };
 }
@@ -590,7 +587,7 @@ async function readMainRecipe(repo: string): Promise<MainRecipe> {
 function applyMainRead(observedRow: RepoSettingsRow, read: MainRecipeRead, reason: string) {
   const { kind, result } = read;
   const observed = parseDetail(observedRow.onboarding_detail);
-  const sameContentPush = kind === "push" && result?.ok === true && observed.recipeSource === "committed" &&
+  const matchesObservedRecipe = kind === "push" && result?.ok === true && observed.recipeSource === "committed" &&
     observed.recipe !== undefined && recipeHash(result.recipe) === recipeHash(observed.recipe);
   return update(observedRow.repo, (row, current) => {
     const unchanged = sameMainState(row, current, observedRow, observed);
@@ -598,18 +595,19 @@ function applyMainRead(observedRow: RepoSettingsRow, read: MainRecipeRead, reaso
       if (!canRecheckMain(row, current) || !unchanged) return null;
     } else {
       if (current.run?.kind === "agent") return read.change === "equal" ? null : deferMainRecheck(current);
-      const applies = sameContentPush && read.change !== "equal" ? isDeepStrictEqual(current.failure, observed.failure) : unchanged;
-      if (!applies) throw retryMainRead("the push");
+      const keepsCurrentRecipe = matchesObservedRecipe && row.onboarding_state !== "failed" && observedRow.onboarding_state !== "failed" &&
+        isDeepStrictEqual(current.failure, observed.failure);
+      if (!unchanged && !keepsCurrentRecipe) throw retryMainRead("the push");
     }
 
     const detail = unchanged ? { ...current, recheckMain: undefined } : current;
     if (result?.ok) {
       return rebuildChange(row, {
         ...detail,
-        ...(!sameContentPush && { recipe: result.recipe, recipeSource: "committed" }),
+        ...(!matchesObservedRecipe && { recipe: result.recipe, recipeSource: "committed" }),
         failure: undefined,
         reviewerProbePolicy: reviewerPolicyAfterRecipe(detail),
-      }, sameContentPush ? reason : "the recipe changed on main");
+      }, matchesObservedRecipe ? reason : "the recipe changed on main");
     }
     if (result) {
       return failedChange(row.onboarding_state, kind === "recheck" ? { ...detail, rebuild: undefined } : detail, result.error);
@@ -621,16 +619,17 @@ function applyMainRead(observedRow: RepoSettingsRow, read: MainRecipeRead, reaso
 
 const githubRepoNameSchema = z.templateLiteral([z.string(), "/", z.string()]);
 
-async function pushRecipeChange(repo: string, { files, truncated, before, after }: RepoPushDetail): Promise<RecipeChange> {
-  if (files.includes(RECIPE_PATH)) return "different";
-  if (!truncated) return "equal";
+async function pushRecipeChange(repo: string, { before, after }: RepoPushDetail): Promise<RecipeChange> {
   if (!before || !after) return "unknown";
   if (before === after) return "equal";
   const name = githubRepoNameSchema.parse(repo);
   const blobAt = async (commit: string): ReturnType<typeof github.fileShaAt> =>
     /^0+$/.test(commit) ? { kind: "known", sha: null } : github.fileShaAt(name, RECIPE_PATH, commit);
   const [oldBlob, newBlob] = await Promise.all([blobAt(before), blobAt(after)]);
-  if (newBlob.kind === "missing-commit") throw newBlob.error;
+  if (newBlob.kind === "missing-commit") {
+    if (await github.defaultBranchHead(name) === after) throw newBlob.error;
+    return "unknown";
+  }
   if (oldBlob.kind === "missing-commit") return "unknown";
   return oldBlob.sha === newBlob.sha ? "equal" : "different";
 }
@@ -643,23 +642,22 @@ export async function repoPushed(push: RepoPushDetail) {
   const [row] = await db.select().from(repoSettings).where(sql`lower(${repoSettings.repo}) = lower(${push.repo})`);
   if (!row?.onboarding_state) return { repo: push.repo, skipped: "not onboarded" };
   const detail = parseDetail(row.onboarding_detail);
-  const change = await pushRecipeChange(row.repo, push);
+  const needsMainCheck = push.truncated || push.files.includes(RECIPE_PATH);
+  const change = needsMainCheck ? await pushRecipeChange(row.repo, push) : "equal";
   if (detail.run?.kind === "agent") {
     if (change === "equal") return { repo: row.repo, skipped: "the onboarding agent is still running" };
     const queued = await update(row.repo, (_row, current) => deferMainRecheck(current), row);
     return queued ? { repo: row.repo, deferred: "main will be checked after the onboarding agent ends" }
       : { repo: row.repo, skipped: "a newer onboarding was requested" };
   }
-  const partialReason = push.truncated ? "a push to main changed more than the factory can list" : undefined;
-  if (change === "equal") {
-    if (!detail.recipe || (!push.truncated && !warmKeyTouched(detail.recipe, push.files))) return { repo: row.repo, skipped: "nothing the warm image depends on changed" };
-    if (!push.truncated || row.onboarding_state !== "failed") {
-      return requestRebuild(row.repo, partialReason ?? "dependencies changed on main", push.truncated ? row : undefined);
-    }
+  if (!needsMainCheck) {
+    if (!detail.recipe || !warmKeyTouched(detail.recipe, push.files)) return { repo: row.repo, skipped: "nothing the warm image depends on changed" };
+    return requestRebuild(row.repo, "dependencies changed on main");
   }
 
+  const reason = push.truncated ? "a push to main changed more than the factory can list" : "the recipe changed on main";
   const result = await readMainRecipe(row.repo);
-  const updated = await applyMainRead(row, { kind: "push", change, result }, partialReason ?? "the recipe changed on main");
+  const updated = await applyMainRead(row, { kind: "push", change, result }, reason);
   if (!updated) return { repo: row.repo, skipped: result === null && !detail.recipe ? "no recipe yet" : "the main recipe no longer applies" };
   if (updated.onboarding_detail.run?.kind === "agent") return { repo: row.repo, deferred: "main will be checked after the onboarding agent ends" };
   if (result?.ok === false) {

@@ -1700,11 +1700,14 @@ try {
       await insert(repo, "analyzing", { secretsSet: ["API_KEY"] });
       committed[repo] = "{";
       assert.deepEqual(await runner.onboardRepo(repo), { repo, agent: "thread-onb" });
-      committed[repo] = scenario === "deleted" ? null : scenario === "changed" ? "]" : "{";
+      const changesBlob = scenario === "changed" || scenario === "listed";
+      committed[repo] = scenario === "deleted" ? null : changesBlob ? "]" : "{";
       const refs = new Set<string>();
       let outage: number | undefined;
       globalThis.fetch = async (input) => {
         const url = new URL(typeof input === "string" ? input : input instanceof URL ? input.href : input.url);
+        if (outage === 404 && url.pathname === `/repos/${repo}`) return Response.json({ default_branch: "main" });
+        if (outage === 404 && url.pathname === `/repos/${repo}/branches/main`) return Response.json({ commit: { sha: after } });
         if (url.pathname === `/repos/${repo}/git/commits/${after}`) {
           return outage === 404 ? Response.json({}, { status: 404 }) : Response.json({ sha: after });
         }
@@ -1713,7 +1716,7 @@ try {
         assert.ok(ref === before || ref === after);
         refs.add(ref);
         if (ref === after && (outage || scenario === "deleted")) return Response.json({}, { status: outage ?? 404 });
-        const changed = ref === after && scenario === "changed";
+        const changed = ref === after && changesBlob;
         return Response.json({
           sha: (changed ? "b" : "a").repeat(40), encoding: "base64",
           content: Buffer.from(changed ? "]" : "{").toString("base64"),
@@ -1790,7 +1793,7 @@ try {
       { scenario: "changed", pinnedRefs: 2, unavailable: [503, 404].map((status) => ({ status, rejected: true, pending: undefined })),
         pending: true, state: "failed", prPreserved: true, run: undefined, failure: invalidMainReason },
       { scenario: "deleted", pinnedRefs: 2, unavailable: [], pending: true, state: "building", prPreserved: true, run: "build", failure: undefined },
-      { scenario: "listed", pinnedRefs: 0, unavailable: [], pending: true, state: "failed", prPreserved: true, run: undefined, failure: invalidMainReason },
+      { scenario: "listed", pinnedRefs: 2, unavailable: [], pending: true, state: "failed", prPreserved: true, run: undefined, failure: invalidMainReason },
     ],
     legacyFailedSaves: Object.keys(failedRetryCases).map((scenario) => ({
       scenario, savedPolicy: { phase: scenario === "failed-with-explicit-pending" ? "pending" : "completed", manual: true },
