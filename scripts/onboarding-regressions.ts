@@ -208,7 +208,7 @@ const detail = async (repo: string) => onboarding.parseDetail((await row(repo)).
 const sandboxOf = (id: string | undefined) => sandboxes.get(id!) as FakeSandbox;
 const insert = (repo: string, state: RepoRow["onboarding_state"], d: OnboardingDetail = {}) =>
   db.insert(repoSettings).values({ repo, enabled: true, onboarding_state: state, onboarding_detail: d, onboarding_at: new Date(), updated_at: new Date(), updated_by: "test" });
-const useLegacyAgentRow = (repo: string) => db.update(repoSettings)
+const restoreLegacyAgentRow = (repo: string) => db.update(repoSettings)
   .set({ onboarding_detail: sql`${repoSettings.onboarding_detail} - 'mainObservation'` })
   .where(eq(repoSettings.repo, repo));
 const finishBuild = (repo: string, code: number, log = "") =>
@@ -1707,7 +1707,7 @@ try {
       await insert(repo, "analyzing", { secretsSet: ["API_KEY"] });
       committed[repo] = "{";
       assert.deepEqual(await runner.onboardRepo(repo), { repo, agent: "thread-onb" });
-      await useLegacyAgentRow(repo);
+      await restoreLegacyAgentRow(repo);
       const changesBlob = scenario === "changed" || scenario === "listed";
       committed[repo] = scenario === "deleted" ? null : changesBlob ? "]" : "{";
       const refs = new Set<string>();
@@ -1930,7 +1930,7 @@ try {
       await insert(repo, "needs_input", { recipe: oldRecipe, recipeSource: "committed" });
       if (scenario !== "current-main") {
         assert.deepEqual(await runner.onboardRepo(repo), { repo, agent: "thread-onb" });
-        await useLegacyAgentRow(repo);
+        await restoreLegacyAgentRow(repo);
       }
       committed[repo] = scenario === "current-main" ? JSON.stringify(newRecipe) : "{";
       const partial = forcePush(repo);
@@ -2067,7 +2067,7 @@ try {
       await insert(repo, "analyzing", { secretsSet: ["API_KEY"] });
       committed[repo] = "{";
       assert.deepEqual(await runner.onboardRepo(repo), { repo, agent: "thread-onb" });
-      if (scenario.old === "missing-commit" || scenario.next === "missing-commit" || scenario.legacy) await useLegacyAgentRow(repo);
+      if (scenario.old === "missing-commit" || scenario.next === "missing-commit" || scenario.legacy) await restoreLegacyAgentRow(repo);
       if (scenario.next === "changed") committed[repo] = "]";
       installPushFixture({ repo, old: scenario.old, next: scenario.next });
       const files = scenario.listed ? [recipes.RECIPE_PATH, "bun.lock"] : ["src/x.ts"];
