@@ -29,7 +29,7 @@ export type MergeCandidate = {
 };
 export type RepoMerging = { method: MergeMethod; canPush: boolean };
 export type CommentWrite = "created" | "updated" | "unchanged";
-type NonFileEntry = { kind: "directory" } | { kind: "missing" };
+type NonFileEntry = { kind: "directory" } | { kind: "missing" } | { kind: "symlink"; sha: string; target: string };
 type FileEntry = { kind: "file"; sha: string };
 type FileEntryLookup = FileEntry | NonFileEntry | { kind: "missing-commit"; error: GitHubError };
 
@@ -67,6 +67,7 @@ const shaSchema = z.object({ sha: z.string().min(1) });
 const contentsEntrySchema = z.union([
   z.array(shaSchema.extend({ name: z.string().min(1), type: z.string().min(1) })),
   shaSchema.extend({ type: z.literal("file").optional() }),
+  shaSchema.extend({ type: z.literal("symlink"), target: z.string().min(1) }),
 ]);
 const fileBodySchema = z.object({ content: z.string(), encoding: z.literal("base64") });
 
@@ -336,7 +337,9 @@ export function pullsClient({ api, tokens }: { api: string; tokens: TokenSource 
     const { status, json } = await request(repo, "GET", `/repos/${repo}/contents/${path}?ref=${ref}`, { allow: [404] });
     if (status !== 404) {
       const entry = contentsEntrySchema.parse(json);
-      return Array.isArray(entry) ? { kind: "directory" } : { kind: "file", sha: entry.sha, json };
+      if (Array.isArray(entry)) return { kind: "directory" };
+      if (entry.type === "symlink") return { kind: "symlink", sha: entry.sha, target: entry.target };
+      return { kind: "file", sha: entry.sha, json };
     }
     const commitPath = `/repos/${repo}/git/commits/${ref}`;
     const revision = await request(repo, "GET", commitPath, { allow: [404] });

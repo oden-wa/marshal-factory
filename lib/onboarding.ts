@@ -86,6 +86,7 @@ const mainRecipeEntrySchema = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("file"), sha: z.string().min(1) }),
   z.object({ kind: z.literal("directory") }),
   z.object({ kind: z.literal("missing") }),
+  z.object({ kind: z.literal("symlink"), sha: z.string().min(1), target: z.string().min(1) }),
 ]);
 
 const mainRecipeObservationSchema = z.object({ id: z.uuid(), entry: mainRecipeEntrySchema });
