@@ -206,6 +206,8 @@ Then restart the runner so it loads the new repo: `bun scripts/install-runner.ts
 
 The factory can work in several repos. **Repositories** in the panel shows each repo's open jobs, last job, where jobs can run, and merging mode. Open a repo to change its display name, make it the default, disable it, or set its default harness and execution location. The same form has the merging mode and the list of required reviewers. Use **Require Bugbot review** and **Require Kody review** to choose which reviews the factory waits for. [Required reviewers](docs/operations.md#required-reviewers) explains the defaults and how onboarding detects reviewers.
 
+Before choosing **Merge when confident**, use **Trial** and confirm that GitHub enforces required checks and their expected sources for the factory's GitHub App. See the [GitHub check preflight](docs/operations.md#github-check-preflight).
+
 An issue picks its repo with a child of the **Repository** label group in Linear, named by the repo's display name (`factory-demo` for `ski043/factory-demo` unless you rename it). An issue without one goes to the default repo. A label that names an unknown or disabled repo also goes to the default, and the issue gets one comment saying so. **New job** has a Repository select and always files the issue with its Repository label.
 
 Per repo, a default harness and place apply when the ticket has no Harness or Runs on label: the ticket's label beats the repo default, which beats Settings. A local run needs the runner's checkout of the repo; without one the job runs in a Modal sandbox when Modal is ready, and otherwise stays queued.
@@ -291,6 +293,8 @@ Optional. With Slack connected, the runner messages you when a job needs you or 
 [docs/operations.md](docs/operations.md#slack-notifications) has the details.
 
 ## Updating
+
+For the required-reviewer upgrade, [stop all old runners before merging](docs/operations.md#stop-all-old-runners-before-merging). The rollout command handles only the host you run it on.
 
 After a merge to `main`, update the live checkout with:
 
