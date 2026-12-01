@@ -15,9 +15,9 @@ const pull = (number: number, ref: string, baseRepo = repo) => ({
 const setup = pull(7, "factory/onboarding");
 const other = pull(8, "topic");
 const elsewhere = pull(7, "topic", { id: 456, name: "r", full_name: "another/r", url: "https://api.github.com/repos/another/r" });
-const kody = { name: "Kody Code Review", status: "completed", conclusion: "skipped", app: { slug: "kody-ai" } };
-const bugbot = { name: "Cursor Bugbot", status: "queued", conclusion: null };
-const otherRun = { ...kody, pull_requests: [other] };
+const kody = { id: 1, name: "Kody Code Review", status: "completed", conclusion: "skipped", app: { slug: "kody-ai" } };
+const bugbot = { id: 2, name: "Cursor Bugbot", status: "queued", conclusion: null };
+const otherRun = { ...kody, id: 3, pull_requests: [other] };
 let pages: unknown[][] = [[otherRun]];
 let reportedTotal: number | undefined;
 let setupBase: unknown = setup.base;
@@ -52,12 +52,12 @@ try {
   assert.deepEqual(await detect(other), { ran: ["kody"], complete: true }, "a skipped Kody check counts for the PR it lists");
   assert.deepEqual(await detect(), { ran: [], complete: true }, "Kody on a different PR with the same SHA does not count for the setup PR");
 
-  pages = [[{ ...kody, pull_requests: [elsewhere] }, { ...bugbot, pull_requests: [other] }]];
+  pages = [[{ ...kody, id: 4, pull_requests: [elsewhere] }, { ...bugbot, pull_requests: [other] }]];
   assert.deepEqual(await detect(), { ran: [], complete: true }, "neither a matching PR number in another repository nor Bugbot on another PR counts");
 
   pages = [
     [otherRun],
-    [{ ...bugbot, pull_requests: [setup] }, { ...kody, conclusion: "neutral", pull_requests: [other, setup] }],
+    [{ ...bugbot, pull_requests: [setup] }, { ...kody, id: 5, conclusion: "neutral", pull_requests: [other, setup] }],
   ];
   assert.deepEqual(await detect(), { ran: ["bugbot", "kody"], complete: true }, "matching checks on a later page count even if they also list another PR");
   reportedTotal = 4;
