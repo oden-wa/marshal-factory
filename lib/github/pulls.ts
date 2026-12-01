@@ -111,6 +111,7 @@ const pullBaseRepoSchema = z.object({ base: z.object({ repo: z.object({ id: z.in
 const reviewerCheckRunsSchema = checkRunsSchema.extend({
   total_count: z.int().nonnegative(),
   check_runs: z.array(checkRunSchema.extend({
+    id: z.int().positive().nullable().catch(null),
     pull_requests: z.array(pullBaseRepoSchema.extend({ number: z.int().positive() })).optional(),
   })),
 });
@@ -574,7 +575,8 @@ export function pullsClient({ api, tokens }: { api: string; tokens: TokenSource 
       !pull_requests?.length || pull_requests.some((pull) => pull.number === number && pull.base.repo.id === baseRepoId),
     );
     const ran = REVIEWERS.filter((reviewer) => pullRuns.some(RUNS[reviewer].is));
-    const suiteCount = complete ? await commitCheckSuiteCount(repo, sha) : undefined;
+    const runIds = new Set(runs.map(({ id }) => id));
+    const suiteCount = complete && !runIds.has(null) && runIds.size === runs.length ? await commitCheckSuiteCount(repo, sha) : undefined;
     return {
       ran,
       complete: suiteCount !== undefined && suiteCount <= COMMIT_CHECK_SUITE_LIMIT && (suiteCount > 0 || runs.length === 0),
