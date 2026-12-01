@@ -2633,6 +2633,219 @@ try {
   await checkRepeatedAgentBaseline("timer");
   await checkAgentBaselineAfterRetry();
 
+  const checkAgentDependencyRebuilds = async () => {
+    const cases = [
+      { name: "partial-listed", files: ["apps/web/bun.lock"], truncated: true },
+      { name: "partial-unlisted", files: ["src/a.ts"], truncated: true },
+      { name: "full-listed", files: [recipes.RECIPE_PATH, "apps/web/bun.lock"] },
+      { name: "active-build", files: [recipes.RECIPE_PATH, "apps/web/bun.lock"] },
+      { name: "missing-secret", files: [recipes.RECIPE_PATH, "apps/web/bun.lock"] },
+    ];
+    const outcomes = [];
+    for (const { name, ...push } of cases) {
+      const repo = `${NS}/agent-deps-${name}`;
+      const prUrl = `https://github.com/${repo}/pull/7`;
+      const blocked = name === "missing-secret";
+      const image = { ...warmImage, recipeHash: recipeHash(agentRecipe) };
+      const entry = { kind: "file", sha: sha256("{") } as const;
+      committed[repo] = "{";
+      await insert(repo, blocked ? "needs_input" : "ready", {
+        recipe: agentRecipe, recipeSource: "agent", recipePr: prUrl, image,
+        mainObservation: { accepted: { id: crypto.randomUUID(), entry }, agentBaseline: entry },
+        ...(blocked ? { missingSecrets: ["API_KEY"] } : { secretsSet: ["API_KEY"], missingSecrets: [] }),
+      });
+      await writeRepository(db, { ...manual, repo, requiredReviewers: [] }, OWNER, sameStart);
+      if (name === "active-build") await runner.requestRebuild(repo, "the owner asked for a rebuild");
+      const before = await detail(repo);
+      await runner.repoPushed({ repo, ...push });
+      if (name === "active-build") await runner.repoPushed({ repo, ...push });
+      const queued = await row(repo);
+      const d = onboarding.parseDetail(queued.onboarding_detail);
+      await runner.repoPushed({ repo, files: [recipes.RECIPE_PATH] });
+      const repeated = await detail(repo);
+      let followup;
+      if (d.run?.kind === "build") {
+        await finishBuild(repo, 0);
+        await runner.advanceOnboarding({ only: [repo] });
+        followup = (await detail(repo)).run;
+        if (followup?.kind === "build") {
+          await finishBuild(repo, 0);
+          await runner.advanceOnboarding({ only: [repo] });
+        }
+      }
+      outcomes.push({
+        name, state: queued.onboarding_state, build: d.run?.kind, reason: d.rebuild?.reason ?? d.run?.reason,
+        missing: d.missingSecrets, failure: d.failure, followup: followup?.reason, remaining: (await detail(repo)).run?.kind,
+        preserves: isDeepStrictEqual([d.recipe, d.recipeSource, d.recipePr, d.image, d.mainObservation?.agentBaseline,
+          d.reviewerProbePolicy, queued.required_reviewers], [agentRecipe, "agent", prUrl, image, entry, manuallyAccepted, []]),
+        sameBuild: before.run === undefined || isDeepStrictEqual(d.run, before.run),
+        sameQueue: isDeepStrictEqual([repeated.run, repeated.rebuild], [d.run, d.rebuild]),
+      });
+    }
+    return outcomes;
+  };
+
+  const checkSymlinkTargetPushes = async () => {
+    const outcomes = [];
+    installationTokens.get = async () => "recipe-contents-stub-token";
+    runner.onboardingRuntime.committedRecipe = readGitHubMain;
+    try {
+      for (const scenario of [
+        { name: "added", target: "../config/setup.json", file: "config/setup.json" },
+        { name: "deleted", target: "recipe.json", file: ".factory/recipe.json" },
+        { name: "directory-child", target: "recipes/", file: ".factory/recipes/entry.json", sibling: ".factory/recipes-backup/entry.json" },
+        { name: "absolute", target: "/config/setup.json", file: "config/setup.json" },
+        { name: "outside", target: "../../config/setup.json", file: "config/setup.json" },
+        { name: "regular-file", target: null, file: ".factory/recipe.json" },
+      ]) {
+        const { name, target, file } = scenario;
+        const repo = `${NS}/symlink-target-${name}`;
+        const link = { type: "symlink", sha: "a".repeat(40), target };
+        let tip = partialBefore;
+        let contents = target === null ? contentsFile(JSON.stringify(oldRecipe)) : link;
+        const refs: string[] = [];
+        stubMainContents(repo, () => tip, () => {
+          refs.push(tip);
+          return Response.json(contents);
+        });
+        await insert(repo, "analyzing");
+        if (name === "deleted") {
+          await pauseAtTransaction("before", () => runner.onboardRepo(repo), async () => {
+            tip = partialAfter;
+            contents = contentsFile(JSON.stringify(oldRecipe));
+            await runner.repoPushed({ repo, files: [recipes.RECIPE_PATH] });
+          });
+        } else {
+          await runner.onboardRepo(repo);
+        }
+        const run = (await detail(repo)).run;
+        if (run && name !== "added" && name !== "deleted") await completeAgent(repo, { failed: "no recipe" });
+
+        tip = currentTip;
+        contents = name === "added" ? contentsFile(JSON.stringify(oldRecipe)) : contents;
+        if (name === "deleted") contents = link;
+        const reads = refs.length;
+        await runner.repoPushed({ repo, files: [scenario.sibling ?? `${file}-backup`] });
+        const sibling = refs.length - reads;
+        await runner.repoPushed({ repo, files: [file], after: partialAfter });
+        const waiting = await detail(repo);
+        const pushRefs = refs.slice(reads);
+
+        if (name === "added") {
+          tip = "6".repeat(40);
+          contents = contentsFile(JSON.stringify(newRecipe));
+          await completeAgent(repo, { failed: "no recipe" });
+          await runner.advanceOnboarding({ only: [repo] });
+        } else if (name === "deleted") {
+          await completeAgent(repo, { prUrl: `https://github.com/${repo}/pull/7` });
+          await runner.advanceOnboarding({ only: [repo] });
+        }
+        const settled = await row(repo);
+        outcomes.push({
+          name, sibling, pushRefs, pending: waiting.recheckMain,
+          state: settled.onboarding_state, source: settled.onboarding_detail?.recipeSource,
+          setup: settled.onboarding_detail?.recipe?.setup, rechecked: refs.slice(reads + pushRefs.length),
+        });
+      }
+    } finally {
+      globalThis.fetch = originalFetch;
+      installationTokens.get = originalGet;
+      runner.onboardingRuntime.committedRecipe = readCommitted;
+    }
+    return outcomes;
+  };
+
+  const checkAnalyzingConflicts = async () => {
+    const outcomes = [];
+    for (const name of ["agent", "accepted", "build"]) {
+      const repo = `${NS}/analyzing-conflict-${name}`;
+      const freshRecipe = { ...newRecipe, setup: ["fresh-main"] };
+      await insert(repo, name === "agent" ? "failed" : name === "build" ? "ready" : "needs_input", {
+        recipe: oldRecipe, recipeSource: "committed",
+        ...(name === "agent" && { failure: { reason: "earlier error", at: sameStart.toISOString() } }),
+        ...(name === "build" && { image: warmImage, secretsSet: ["API_KEY"] }),
+      });
+      await db.update(repoSettings).set({ onboarding_started_at: sameStart }).where(eq(repoSettings.repo, repo));
+      let concurrent: RepoRow | undefined;
+      const outcome = await pauseAtTransaction("before", () => runner.onboardRepo(repo), async () => {
+        if (name === "agent") {
+          committed[repo] = "{";
+          assert.deepEqual(await runner.onboardRepo(repo), { repo, agent: "thread-onb" });
+        } else if (name === "accepted") {
+          committed[repo] = JSON.stringify(newRecipe);
+          await runner.repoPushed({ repo, files: [recipes.RECIPE_PATH] });
+        } else {
+          await runner.requestRebuild(repo, "dependencies changed on main");
+        }
+        concurrent = await row(repo);
+        committed[repo] = JSON.stringify(freshRecipe);
+      }).then(() => "applied", (error: unknown) => {
+        if (error instanceof Error && /changed while reading main/.test(error.message)) return "retry";
+        throw error;
+      });
+      const waiting = await row(repo);
+      const current = onboarding.parseDetail(waiting.onboarding_detail);
+      const sandboxId = concurrent?.onboarding_detail?.run?.sandboxId;
+      const box = sandboxId ? sandboxOf(sandboxId) : undefined;
+      const live = box && !box.terminated;
+      if (name === "agent") {
+        await completeAgent(repo, { prUrl: `https://github.com/${repo}/pull/7` });
+        await runner.advanceOnboarding({ only: [repo] });
+      } else if (name === "build") {
+        await finishBuild(repo, 0);
+        await runner.advanceOnboarding({ only: [repo] });
+      } else if (outcome === "retry") {
+        await runner.onboardRepo(repo);
+      }
+      const settled = await detail(repo);
+      outcomes.push({
+        name, outcome, sameStart: waiting.onboarding_started_at?.getTime() === sameStart.getTime(),
+        preserved: isDeepStrictEqual({ ...waiting, onboarding_detail: { ...current, recheckMain: undefined } }, {
+          ...concurrent, onboarding_detail: { ...onboarding.parseDetail(concurrent?.onboarding_detail), recheckMain: undefined },
+        }),
+        pending: current.recheckMain, live, terminated: box?.terminated, source: settled.recipeSource, setup: settled.recipe?.setup,
+      });
+    }
+    return outcomes;
+  };
+
+  const dependencyReason = "dependencies changed on main";
+  const partialReason = "a push to main changed more than the factory can list";
+  assert.deepEqual({
+    dependencyRebuilds: await checkAgentDependencyRebuilds(),
+    symlinkTargets: await checkSymlinkTargetPushes(),
+    analyzingConflicts: await checkAnalyzingConflicts(),
+  }, {
+    dependencyRebuilds: [
+      { name: "partial-listed", reason: partialReason },
+      { name: "partial-unlisted", reason: partialReason },
+      { name: "full-listed", reason: dependencyReason },
+      { name: "active-build", reason: dependencyReason, followup: dependencyReason },
+      { name: "missing-secret", reason: dependencyReason },
+    ].map((outcome) => ({
+      state: outcome.name === "missing-secret" ? "needs_input" : "rebuilding",
+      build: outcome.name === "missing-secret" ? undefined : "build", missing: outcome.name === "missing-secret" ? ["API_KEY"] : [],
+      failure: undefined, followup: undefined, remaining: undefined, preserves: true, sameBuild: true, sameQueue: true, ...outcome,
+    })),
+    symlinkTargets: [
+      { name: "added", pushRefs: [currentTip], pending: true, state: "needs_input", source: "committed", setup: newRecipe.setup, rechecked: ["6".repeat(40)] },
+      { name: "deleted", pushRefs: [currentTip], pending: true, state: "needs_input", source: "agent", setup: agentRecipe.setup, rechecked: [currentTip] },
+      { name: "directory-child", pushRefs: [currentTip] },
+      { name: "absolute" },
+      { name: "outside" },
+      { name: "regular-file", state: "needs_input", source: "committed", setup: oldRecipe.setup },
+    ].map((outcome) => ({
+      sibling: 0, pushRefs: [], pending: undefined, state: "failed", source: undefined, setup: undefined, rechecked: [], ...outcome,
+    })),
+    analyzingConflicts: [
+      { name: "agent", outcome: "applied", pending: true, live: true, terminated: true, setup: ["fresh-main"] },
+      { name: "accepted", outcome: "retry", setup: ["fresh-main"] },
+      { name: "build", outcome: "retry", live: true, terminated: true, setup: oldRecipe.setup },
+    ].map((outcome) => ({
+      sameStart: true, preserved: true, pending: undefined, live: undefined, terminated: undefined, source: "committed", ...outcome,
+    })),
+  });
+
   // A run that never gets recorded hands its lease back: here the sandbox cannot be created.
   const FLAKY = `${NS}/flaky`;
   await insert(FLAKY, "analyzing");
