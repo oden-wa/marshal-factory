@@ -187,6 +187,7 @@ const committed: Record<string, string | null> = {};
 const readGitHubMain = runner.onboardingRuntime.committedRecipe;
 const fixtureCommit = "e".repeat(40);
 const setupCommit = "a".repeat(40);
+const setupRef = "refs/heads/factory/onboarding";
 const recipeFile = (text: string | null): Awaited<ReturnType<typeof readGitHubMain>> =>
   text === null ? { kind: "missing", commit: fixtureCommit } : { kind: "file", sha: sha256(text), text, commit: fixtureCommit };
 runner.onboardingRuntime.committedRecipe = async (repo) => recipeFile(committed[repo] ?? null);
@@ -3901,6 +3902,65 @@ try {
     })),
     legacyWatch: [newRecipe.setup, undefined],
   }, "only the setup head changes reviewer settings, and only the current request can publish a main read or claim a slot");
+
+  {
+    const checkout = mkdtempSync(join(tmpdir(), "onb-setup-head-"));
+    const answer = fake.answer;
+    try {
+      pinGitOk("init", "-q", "-b", "main", checkout);
+      pinGitOk("-C", checkout, "-c", "user.name=recipe fixture", "-c", "user.email=recipe-fixture@example.invalid", "commit", "--allow-empty", "-qm", "setup fixture");
+      const head = pinGitOk("-C", checkout, "rev-parse", "HEAD");
+      pinGitOk("-C", checkout, "update-ref", setupRef, head);
+      for (const { name, attempts } of [
+        { name: "recovers", attempts: 2 }, { name: "unavailable", attempts: 2 }, { name: "gone", attempts: 1 },
+        { name: "superseded", attempts: 2 }, { name: "missing", attempts: 1 }, { name: "descendant", attempts: 1 },
+      ]) {
+        if (name === "missing") pinGitOk("-C", checkout, "update-ref", "-d", setupRef);
+        if (name === "descendant") pinGitOk("-C", checkout, "update-ref", `${setupRef}/child`, head);
+        const repo = `${NS}/setup-head-${name}`;
+        const prUrl = `https://github.com/${repo}/pull/7`;
+        const at = new Date();
+        const required = ["retired-bot", "bugbot"];
+        await actions.writeNewRepository(db, repo, OWNER, at);
+        assert.deepEqual(await runner.onboardRepo(repo), { repo, agent: "thread-onb" });
+        await db.update(repoSettings).set({ required_reviewers: required }).where(eq(repoSettings.repo, repo));
+        const before = await detail(repo);
+        const box = sandboxOf(before.run?.sandboxId);
+        let reads = 0;
+        fake.answer = async (sandbox, argv) => {
+          if (sandbox !== box || argv[0] !== "git" || argv[2] !== REPO_DIR) return answer(sandbox, argv);
+          reads++;
+          if (name === "gone") throw Object.assign(new Error("sandbox not found"), { name: "ClientError", code: 5 });
+          if (name === "unavailable") throw Object.assign(new Error("sandbox exec unavailable"), { name: "ClientError", code: 14 });
+          if (reads === 1 && (name === "recovers" || name === "superseded")) {
+            throw Object.assign(new Error("sandbox exec deadline exceeded"), { name: "ClientError", code: 4 });
+          }
+          if (name === "superseded") await actions.writeRepoRequest(db, "onboard_repo", repo, at);
+          return pinGit("-C", checkout, ...argv.slice(3));
+        };
+        await completeAgent(repo, { prUrl });
+        const saved = await row(repo);
+        const finished = onboarding.parseDetail(saved.onboarding_detail);
+        const replaced = name === "superseded";
+        if (name === "recovers") {
+          assert.deepEqual([finished.reviewerProbe?.pr, finished.reviewerProbe?.headSha, finished.reviewerProbe?.pending], [prUrl, head, ["bugbot", "kody"]], "a retry records the verified setup head");
+        } else {
+          assert.equal(finished.reviewerProbe, undefined, `no unverified or superseded probe for ${name}`);
+        }
+        assert.deepEqual([saved.onboarding_state, finished.recipePr, finished.run], [replaced ? "analyzing" : "needs_input", replaced ? undefined : prUrl, undefined], name);
+        assert.equal(finished.requestId === before.requestId, !replaced, name);
+        assert.equal(saved.onboarding_started_at?.getTime(), at.getTime(), name);
+        assert.equal(reads, attempts, `bounded SHA reads for ${name}`);
+        await runner.advanceOnboarding({ only: [repo] });
+        assert.deepEqual((await row(repo)).required_reviewers, name === "recovers" ? [...required, "kody"] : required, name);
+        assert.equal(fake.ops.filter((op) => op === `${box.sandboxId}: terminated`).length, 1, name);
+        assert.deepEqual(await leases(), [], name);
+      }
+    } finally {
+      fake.answer = answer;
+      rmSync(checkout, { recursive: true, force: true });
+    }
+  }
 
   // Launch: a ready repo starts from its warm image, refreshed instead of cloned; outdated falls back; not onboarded waits.
   const launchImage = { ...warmImage, id: "im-warm-launch" };

@@ -7,6 +7,8 @@ const bugbot = { name: "Cursor Bugbot", status: "queued", conclusion: null };
 const kody = { name: "Kody Code Review", status: "completed", conclusion: "skipped", app: { slug: "kody-ai" } };
 let runs: unknown[] = [];
 let reportedTotal: number | undefined;
+let unrelatedStatus: (() => Response) | undefined;
+let unrelatedStatusRequests = 0;
 const stub = await serve(0, async (request) => {
   const url = new URL(request.url);
   switch (url.pathname) {
@@ -15,6 +17,10 @@ const stub = await serve(0, async (request) => {
     case "/repos/o/r/commits/recipe-head/check-runs":
       return Response.json({ total_count: reportedTotal ?? runs.length, check_runs: url.searchParams.get("page") === "1" ? runs : [] });
     case "/repos/o/r/commits/recipe-head/status":
+      if (unrelatedStatus) {
+        unrelatedStatusRequests++;
+        return unrelatedStatus();
+      }
       return Response.json({ state: "pending", total_count: 0, statuses: [] });
     default:
       return new Response(null, { status: 404 });
@@ -43,6 +49,22 @@ try {
   assert.deepEqual(await client.reviewersRan("https://github.com/o/r/pull/7"), { ran: ["bugbot"], complete: false }, "an incomplete check list still reports the reviewer it found");
   reportedTotal = undefined;
   assert.deepEqual(await client.reviewersRan("https://github.com/o/r/pull/7"), { ran: ["bugbot"], complete: true }, "the same detected reviewer can come from a complete list");
+
+  const paginatedStatus = () => Response.json({ state: "success", total_count: 1_000_000, statuses: [{ context: "unrelated CI", state: "success" }] });
+  for (const status of [paginatedStatus, () => new Response(null, { status: 503 })]) {
+    unrelatedStatus = status;
+    runs = [kody];
+    reportedTotal = undefined;
+    assert.deepEqual(await client.reviewersRan("https://github.com/o/r/pull/7"), { ran: ["kody"], complete: true }, "unrelated statuses do not affect a complete check run list");
+    reportedTotal = 2;
+    assert.deepEqual(await client.reviewersRan("https://github.com/o/r/pull/7"), { ran: ["kody"], complete: false }, "unrelated statuses cannot make an incomplete check run list complete");
+  }
+  assert.equal(unrelatedStatusRequests, 0, "reviewer detection never reads commit statuses");
+
+  unrelatedStatus = paginatedStatus;
+  reportedTotal = undefined;
+  assert.deepEqual(await client.commitChecks("o/r", "recipe-head"), { checks: "pending", failed: [] }, "CI still waits when commit statuses are incomplete");
+  assert.ok(unrelatedStatusRequests > 1, "CI still pages commit statuses");
 } finally {
   await stub.close();
 }
