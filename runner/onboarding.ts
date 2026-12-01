@@ -746,7 +746,7 @@ async function readOnboardingMain(initial: RepoSettingsRow) {
   }
 }
 
-const invalidMainReason = (error: string) => `main's ${RECIPE_PATH} is not a valid recipe: ${error}`;
+const invalidMainPrefix = `main's ${RECIPE_PATH} is not a valid recipe: `;
 const recipeChangeReason = "the recipe changed on main";
 const truncatedPushReason = "a push to main changed more than the factory can list";
 
@@ -784,7 +784,7 @@ async function applyMainRead(observedRow: RepoSettingsRow, read: MainRecipeRead)
     (bootstrap || sameEntry) &&
     (kind === "push" ? !read.push.files.some((file) => pathsTouch(RECIPE_PATH, file)) : !observed.recheckMain);
   const keepRecipe = watchOnly || unchangedAgentWatch || preservesAgentRecipe;
-  const invalid = !keepRecipe && result?.ok === false ? invalidMainReason(result.error) : undefined;
+  const invalid = !keepRecipe && result?.ok === false ? `${invalidMainPrefix}${result.error}` : undefined;
   const updated = await update(observedRow.repo, (row, current) => {
     const unchanged = sameMainState(row, current, observedRow, observed);
     if (kind === "recheck") {
@@ -820,7 +820,8 @@ async function applyMainRead(observedRow: RepoSettingsRow, read: MainRecipeRead)
       return failedChange(row.onboarding_state, kind === "recheck" ? { ...detail, rebuild: undefined } : detail, invalid);
     }
     if (kind === "recheck") return { detail };
-    return rebuildChange(row, detail, reason) ?? { detail };
+    const fallback = detail.failure?.reason.startsWith(invalidMainPrefix) ? { ...detail, failure: undefined } : detail;
+    return rebuildChange(row, fallback, reason) ?? { detail: fallback };
   }, observedRow);
   if (paths.length && updated && updated.onboarding_detail.run?.kind !== "agent") {
     return { kind: "published" as const, row: updated };

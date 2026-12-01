@@ -399,7 +399,8 @@ export function pullsClient({ api, tokens }: { api: string; tokens: TokenSource 
     const parents: (typeof dir)[] = [];
     const targets = new Map<string, string>();
     const paths = new Set<string>();
-    let parts = path.split("/").map((part) => ({ part, fromLink: false }));
+    let parts: { part: string; origin: "request" | "link" | "parent-link" }[] =
+      path.split("/").map((part) => ({ part, origin: "request" }));
     let next = 0;
     let link: Pick<SymlinkEntry, "sha" | "target"> | undefined;
     let hops = 0;
@@ -415,7 +416,7 @@ export function pullsClient({ api, tokens }: { api: string; tokens: TokenSource 
       };
     }
     while (next < parts.length) {
-      const { part, fromLink } = parts[next++];
+      const { part, origin } = parts[next++];
       if (!part || part === ".") continue;
       if (part === "..") {
         const parent = parents.pop();
@@ -425,6 +426,7 @@ export function pullsClient({ api, tokens }: { api: string; tokens: TokenSource 
         continue;
       }
       const name = dir.path ? `${dir.path}/${part}` : part;
+      if (origin === "parent-link") watch(name);
       const item = (await treeAt(dir.sha)).find((entry) => entry.path === part);
       const mode = item && gitModeSchema.parse(item.mode);
       if (item && mode === "120000") {
@@ -435,7 +437,9 @@ export function pullsClient({ api, tokens }: { api: string; tokens: TokenSource 
         const hasNul = target.includes("\0");
         link ??= { sha: item.sha, target: hasNul ? null : target };
         if (!target || hasNul || posix.isAbsolute(target)) return finish({ kind: "missing" });
-        parts = [...target.split("/").map((part) => ({ part, fromLink: true })), ...parts.slice(next)];
+        const tail = parts.slice(next);
+        const targetOrigin = tail.length > 0 ? "parent-link" : "link";
+        parts = [...target.split("/").map((part) => ({ part, origin: targetOrigin })), ...tail];
         next = 0;
         continue;
       }
@@ -446,7 +450,7 @@ export function pullsClient({ api, tokens }: { api: string; tokens: TokenSource 
       }
       if (item && mode === "160000") return finish({ kind: "submodule", sha: item.sha }, name);
       if (item && next === parts.length) return finish({ kind: "file", sha: item.sha }, name);
-      if (!item && link && !fromLink && next === parts.length) {
+      if (!item && link && origin === "request" && next === parts.length) {
         watch(name);
         return { kind: "missing", link: { ...link, paths: [...paths] } };
       }
