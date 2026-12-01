@@ -99,6 +99,12 @@ export class CodexLoginError extends Error {
   }
 }
 
+export class PinnedCommitUnavailableError extends Error {
+  constructor(commit: string, cause: unknown) {
+    super(`Pinned commit ${commit} is unavailable from origin.`, { cause });
+  }
+}
+
 /**
  * The sandbox has one Claude Code and one Codex instance, so a harness maps by driver. A Claude
  * Code job on a runner without a Claude token, or one on any other driver, falls back to Codex.
@@ -228,6 +234,37 @@ async function refreshWarmCheckout(host: JobHost, repo: string, setup: readonly 
   }
 }
 
+function gitExit(error: unknown) {
+  if (error instanceof Error && !("killed" in error && error.killed) &&
+    "code" in error && typeof error.code === "number" && "stderr" in error && typeof error.stderr === "string") {
+    return { code: error.code, stderr: error.stderr };
+  }
+}
+
+async function checkoutPinnedCommit(host: JobHost, { commit, branch }: NonNullable<SandboxSetup["checkout"]>) {
+  const present = await host.run("git", ["-C", REPO_DIR, "rev-parse", "--verify", "--quiet", "--end-of-options", `${commit}^{commit}`], { timeoutMs: 30_000 })
+    .then(() => true, (error: unknown) => {
+      const exit = gitExit(error);
+      if (exit?.code === 1 && !exit.stderr.trim()) return false;
+      throw error;
+    });
+  if (!present) {
+    try {
+      await host.run("env", ["LC_ALL=C", "git", "-C", REPO_DIR, "fetch", "--quiet", "--no-tags", "--", "origin", commit], { timeoutMs: 120_000 });
+    } catch (error) {
+      const exit = gitExit(error);
+      const lines = exit?.stderr.split(/\r?\n/) ?? [];
+      if ((exit?.code === 128 && (lines.includes(`fatal: remote error: upload-pack: not our ref ${commit}`) ||
+        lines.includes(`fatal: couldn't find remote ref ${commit}`))) ||
+        (exit?.code === 1 && lines.includes(`error: Server does not allow request for unadvertised object ${commit}`))) {
+        throw new PinnedCommitUnavailableError(commit, error);
+      }
+      throw error;
+    }
+  }
+  await host.run("git", ["-C", REPO_DIR, "checkout", "--quiet", "--no-track", "-b", branch, commit], { timeoutMs: 60_000 });
+}
+
 /**
  * Every step before the thread: logins, T3 and Codex settings, the clone, the wiring, a serving T3.
  * Files go through the host's file API, so no secret ever appears in a command line. A Claude Code
@@ -257,7 +294,7 @@ export async function setupSandbox(host: JobHost, setup: SandboxSetup, codexMode
   else {
     const { checkout } = setup;
     await host.run("git", ["clone", "--quiet", ...(checkout ? ["--no-checkout"] : []), `https://github.com/${setup.repo}.git`, REPO_DIR], { timeoutMs: 300_000 });
-    if (checkout) await host.run("git", ["-C", REPO_DIR, "checkout", "--quiet", "--no-track", "-b", checkout.branch, checkout.commit], { timeoutMs: 60_000 });
+    if (checkout) await checkoutPinnedCommit(host, checkout);
   }
   await wire(host);
   if (!(await pstackEnabled(host))) sandboxRuntime.log("sandbox:no-pstack", { repo: setup.repo, plugin: PSTACK_PLUGIN });

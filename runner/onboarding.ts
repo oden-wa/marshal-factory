@@ -47,7 +47,7 @@ import { thisMachine } from "./heartbeat";
 import { startThread } from "./launch";
 import { launchSettings } from "./ops";
 import { leasedSlots, loginFailed, TOKEN_REFRESH_MS, uniqueViolation, writeBackLogin } from "./lifecycle";
-import { CodexLoginError, sandboxHarness, sandboxRuntime, sandboxSecrets, setupSandbox, usableSlots, writeGithubToken } from "./sandbox";
+import { CodexLoginError, PinnedCommitUnavailableError, sandboxHarness, sandboxRuntime, sandboxSecrets, setupSandbox, usableSlots, writeGithubToken } from "./sandbox";
 import { threads } from "./threads";
 
 // Runs a repo's onboarding on Modal, tracked on its registry row rather than as a job. Each step is
@@ -333,6 +333,20 @@ export async function onboardRepo(repo: string) {
     if (analyzing.onboarding_detail.run?.kind === "agent") return { repo, deferred: mainRecheckDeferred };
     observed = analyzing;
   }
+  const started = await startFromMain(observed);
+  if (!("missingPin" in started && started.missingPin)) return started;
+  const cleared = await update(repo, (_row, detail) => ({
+    detail: { ...detail, run: undefined, mainObservation: withoutAgentBaseline(detail.mainObservation) },
+  }), started.missingPin.request);
+  if (!cleared) return { repo, skipped: "a newer onboarding was requested" };
+  const retried = await startFromMain(cleared);
+  return "missingPin" in retried && retried.missingPin
+    ? fail(repo, retried.missingPin.reason, undefined, retried.missingPin.request)
+    : retried;
+}
+
+async function startFromMain(observed: RepoSettingsRow) {
+  const { repo } = observed;
   const main = await readOnboardingMain(observed);
   if (!main) return { repo, deferred: mainRecheckDeferred };
   const { row: published, observation, result } = main;
@@ -408,7 +422,10 @@ async function runAgent(request: OnboardingRequest, run: StartedRun, host: JobHo
   } catch (error) {
     if (error instanceof CodexLoginError) await loginFailed(`onboard:${repo}`, error.slot);
     await stopSandbox(repo, run);
-    return fail(repo, `The onboarding sandbox could not start its agent: ${message(error)}`, undefined, { ...request, agentSandboxId: run.sandboxId });
+    const active = { ...request, agentSandboxId: run.sandboxId };
+    const reason = `The onboarding sandbox could not start its agent: ${message(error)}`;
+    if (error instanceof PinnedCommitUnavailableError) return { missingPin: { request: active, reason } };
+    return fail(repo, reason, undefined, active);
   }
 }
 
