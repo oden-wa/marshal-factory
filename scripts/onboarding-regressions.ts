@@ -350,6 +350,118 @@ try {
   sandboxRuntime.image = () => baseImage;
   await db.update(repoSettings).set({ enabled: false }).where(eq(repoSettings.repo, COMMITTED));
 
+  {
+    const target = "config/image-setup.json";
+    const artifact = "image-build-proof";
+    const linkedRecipe = (name: string, file: string) => ({
+      setup: [`echo ${name}-setup > ${artifact}`],
+      checks: { test: `echo ${name}-check >> ${artifact}` },
+      warmKey: [file],
+    });
+    const first = linkedRecipe("A", "bun.lock");
+    const second = linkedRecipe("B", "package.json");
+    const runBuildScript = (box: FakeSandbox) => {
+      const root = mkdtempSync(join(tmpdir(), "onb-image-recipe-"));
+      try {
+        const script = box.files.get(BUILD_FILES.script);
+        assert.ok(script, "the build was started in this sandbox");
+        const checksPath = join(root, "checks.tsv");
+        const checkout = join(root, "checkout");
+        mkdirSync(checkout);
+        writeFileSync(checksPath, "");
+        const log = execFileSync("bash", ["-c", script.replaceAll(REPO_DIR, '"$ONB_FIXTURE_REPO"').replaceAll(BUILD_FILES.checks, '"$ONB_FIXTURE_CHECKS"')], {
+          encoding: "utf8",
+          env: { ...process.env, ONB_FIXTURE_REPO: checkout, ONB_FIXTURE_CHECKS: checksPath },
+        });
+        box.files.set(`${REPO_DIR}/${artifact}`, readFileSync(join(checkout, artifact), "utf8"));
+        const checks = readFileSync(checksPath, "utf8");
+        if (checks) box.files.set(BUILD_FILES.checks, checks);
+        box.files.set(BUILD_FILES.log, log);
+        box.files.set(BUILD_FILES.code, "0\n");
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    };
+    const savedBuild = (d: OnboardingDetail) => ({
+      image: d.image && {
+        artifact: fake.images.get(d.image.id)?.get(`${REPO_DIR}/${artifact}`),
+        recipeHash: d.image.recipeHash,
+        warmKeyHash: d.image.warmKeyHash,
+        baseBuiltAt: d.image.base.builtAt,
+      },
+      checks: d.checks,
+    });
+    const expectedBuild = (name: string, selected: typeof first, baseBuiltAt: string) => ({
+      image: {
+        artifact: `${name}-setup\n${name}-check\n`,
+        recipeHash: recipeHash(selected),
+        warmKeyHash: sha256(selected.warmKey.map((file) => `aa  ${file}`).join("\n")),
+        baseBuiltAt,
+      },
+      checks: [{ name: "test", command: selected.checks.test, ok: true }],
+    });
+    const nextBase = { ...baseImage, imageId: "im-next-base", builtAt: "2026-10-29T00:00:00.000Z" };
+    const savedFetch = globalThis.fetch;
+    const savedToken = installationTokens.get;
+    const savedRead = runner.onboardingRuntime.committedRecipe;
+    const savedBase = sandboxRuntime.image;
+    installationTokens.get = async () => "recipe-image-fixture-token";
+    runner.onboardingRuntime.committedRecipe = readGitHubMain;
+    try {
+      for (const legacy of [false, true]) {
+        const repo = `${NS}/image-recipe-${legacy ? "legacy" : "pinned"}`;
+        const before = "a".repeat(40);
+        const after = "b".repeat(40);
+        let tip = before;
+        globalThis.fetch = recipeGitFixture({ repo, head: () => tip, at: (rev) => ({ entries: {
+          [recipes.RECIPE_PATH]: { kind: "symlink", target: `../${target}` },
+          [target]: { kind: "file", text: JSON.stringify(rev === before ? first : second) },
+        } }) });
+        sandboxRuntime.image = savedBase;
+        await insert(repo, "analyzing");
+        await runner.onboardRepo(repo);
+        const boxA = sandboxOf((await detail(repo)).run?.sandboxId);
+        assert.equal(boxA.spec?.imageId, baseImage.imageId);
+        tip = after;
+        await runner.repoPushed({ repo, files: [target], before, after });
+        const queued = await detail(repo);
+        const { run } = queued;
+        assert.ok(run?.sandboxId);
+        assert.deepEqual([queued.recipe, run.sandboxId, queued.rebuild?.reason], [second, boxA.sandboxId, "the recipe changed on main"]);
+        if (legacy) {
+          const { kind, machine, sandboxId, startedAt, tokenAt, checks } = run;
+          await db.update(repoSettings).set({ onboarding_detail: { ...queued, run: { kind, machine, sandboxId, startedAt, tokenAt, checks } } })
+            .where(eq(repoSettings.repo, repo));
+        }
+        sandboxRuntime.image = () => nextBase;
+        runBuildScript(boxA);
+        await runner.advanceOnboarding({ only: [repo] });
+        const next = await detail(repo);
+        const resultA = savedBuild(next);
+        const boxB = sandboxOf(next.run?.sandboxId);
+        assert.notEqual(boxB.sandboxId, boxA.sandboxId);
+        assert.equal(boxB.spec?.imageId, nextBase.imageId);
+        runBuildScript(boxB);
+        await runner.advanceOnboarding({ only: [repo] });
+        const settled = await row(repo);
+        const final = onboarding.parseDetail(settled.onboarding_detail);
+        assert.deepEqual({
+          resultA, resultB: savedBuild(final), prevStopped: boxA.terminated, state: settled.onboarding_state,
+          nextReason: next.run?.reason, queuedRecipe: final.recipe, snappedA: fake.snapshots.some((s) => s.sandboxId === boxA.sandboxId),
+        }, {
+          resultA: legacy ? { image: undefined, checks: undefined } : expectedBuild("A", first, baseImage.builtAt),
+          resultB: expectedBuild("B", second, nextBase.builtAt), prevStopped: true, state: "ready",
+          nextReason: "the recipe changed on main", queuedRecipe: second, snappedA: !legacy,
+        }, "an image and its checks belong to the recipe executed in its sandbox, not the latest linked recipe");
+      }
+    } finally {
+      globalThis.fetch = savedFetch;
+      installationTokens.get = savedToken;
+      runner.onboardingRuntime.committedRecipe = savedRead;
+      sandboxRuntime.image = savedBase;
+    }
+  }
+
   // No recipe on main: one agent thread writes it, the result comes back, the sandbox goes.
   // The slot is leased before the sandbox exists: a job leasing while it is created cannot take it.
   const { leaseSlot } = await import("../runner/lifecycle");
