@@ -86,10 +86,18 @@ const mainRecipeEntrySchema = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("file"), sha: z.string().min(1) }),
   z.object({ kind: z.literal("directory") }),
   z.object({ kind: z.literal("missing") }),
-  z.object({ kind: z.literal("symlink"), sha: z.string().min(1), target: z.string().min(1) }),
+  z.object({ kind: z.literal("submodule"), sha: z.string().min(1) }),
+  z.object({
+    kind: z.literal("symlink"),
+    sha: z.string().min(1),
+    target: z.string(),
+    resolvedSha: z.string().min(1).optional(),
+    paths: z.array(z.string().min(1)).optional(),
+  }),
 ]);
+export type MainRecipeEntry = z.infer<typeof mainRecipeEntrySchema>;
 
-const mainRecipeObservationSchema = z.object({ id: z.uuid(), entry: mainRecipeEntrySchema });
+const mainRecipeObservationSchema = z.object({ id: z.uuid(), commit: z.string().min(1).optional(), entry: mainRecipeEntrySchema });
 export type MainRecipeObservation = z.infer<typeof mainRecipeObservationSchema>;
 
 const onboardingDetailSchema = z.object({

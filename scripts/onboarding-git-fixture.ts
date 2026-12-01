@@ -5,9 +5,10 @@ export type FixtureEntry =
   | { kind: "file"; text: string; sha?: string }
   | { kind: "symlink"; target: string; sha?: string }
   | { kind: "submodule"; sha: string }
+  | { kind: "malformed"; sha: string }
   | { kind: "directory" };
 
-type Snapshot = {
+export type FixtureSnapshot = {
   entries: Readonly<Record<string, FixtureEntry>>;
   contents?: () => Response;
 };
@@ -17,7 +18,7 @@ export function recipeGitFixture({ repo, branch = "main", head, at }: {
   repo: string;
   branch?: string;
   head?: () => string | Response;
-  at: (commit: string) => Snapshot | Response | Promise<Snapshot | Response>;
+  at: (commit: string) => FixtureSnapshot | Response | Promise<FixtureSnapshot | Response>;
 }): typeof fetch {
   const base = `/repos/${repo}`;
   const objects = new Map<string, unknown>();
@@ -25,7 +26,7 @@ export function recipeGitFixture({ repo, branch = "main", head, at }: {
     objects.set(`${base}/git/${type}/${sha}`, json);
     return sha;
   };
-  const treeFor = (entries: Snapshot["entries"], prefix = ""): string => {
+  const treeFor = (entries: FixtureSnapshot["entries"], prefix = ""): string => {
     const names = new Map<string, FixtureEntry>();
     for (const [path, entry] of Object.entries(entries)) {
       if (!path.startsWith(prefix)) continue;
@@ -38,6 +39,7 @@ export function recipeGitFixture({ repo, branch = "main", head, at }: {
         return { path, mode: "040000", type: "tree", sha: treeFor(entries, `${prefix}${path}/`) };
       }
       if (entry.kind === "submodule") return { path, mode: "160000", type: "commit", sha: entry.sha };
+      if (entry.kind === "malformed") return { path, mode: "unknown", type: "unknown", sha: entry.sha };
       const bytes = Buffer.from(entry.kind === "symlink" ? entry.target : entry.text);
       const sha = entry.sha ?? createHash("sha1").update(`blob ${bytes.length}\0`).update(bytes).digest("hex");
       store("blobs", sha, { sha, encoding: "base64", content: bytes.toString("base64"), size: bytes.length });

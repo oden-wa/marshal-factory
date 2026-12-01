@@ -12,7 +12,7 @@ import type { OnboardingDetail } from "../lib/onboarding";
 import type { Reviewer } from "../lib/reviewers";
 import { repoPushDetailSchema } from "../lib/webhooks";
 import { fake, fakeModal, sandboxes, type FakeSandbox } from "./fake-modal";
-import { recipeGitFixture } from "./onboarding-git-fixture";
+import { recipeGitFixture, type FixtureEntry, type FixtureSnapshot } from "./onboarding-git-fixture";
 import { serve } from "./serve";
 
 const { db } = await import("../db/client");
@@ -184,8 +184,9 @@ Object.assign(sandboxRuntime, {
 });
 const committed: Record<string, string | null> = {};
 const readGitHubMain = runner.onboardingRuntime.committedRecipe;
+const fixtureCommit = "e".repeat(40);
 const recipeFile = (text: string | null): Awaited<ReturnType<typeof readGitHubMain>> =>
-  text === null ? { kind: "missing" } : { kind: "file", sha: sha256(text), text };
+  text === null ? { kind: "missing", commit: fixtureCommit } : { kind: "file", sha: sha256(text), text, commit: fixtureCommit };
 runner.onboardingRuntime.committedRecipe = async (repo) => recipeFile(committed[repo] ?? null);
 const reviewerRuns = new Map<string, Reviewer[]>();
 runner.onboardingRuntime.reviewersRan = async (prUrl) => ({ ran: reviewerRuns.get(prUrl) ?? [], complete: true });
@@ -1700,6 +1701,9 @@ try {
   }
 
   const truncatedPushes = [];
+  const gitFile = (text: string): FixtureEntry => ({ kind: "file", text });
+  const recipeTree = (entry?: FixtureEntry, otherEntries: FixtureSnapshot["entries"] = {}): FixtureSnapshot =>
+    ({ entries: { ...otherEntries, ...(entry && { [recipes.RECIPE_PATH]: entry }) } });
   const originalFetch = globalThis.fetch;
   const originalGet = installationTokens.get;
   installationTokens.get = async () => "recipe-blob-stub-token";
@@ -1717,24 +1721,19 @@ try {
       committed[repo] = scenario === "deleted" ? null : changesBlob ? "]" : "{";
       const refs = new Set<string>();
       let outage: number | undefined;
-      globalThis.fetch = async (input) => {
-        const url = new URL(typeof input === "string" ? input : input instanceof URL ? input.href : input.url);
-        if (outage === 404 && url.pathname === `/repos/${repo}`) return Response.json({ default_branch: "main" });
-        if (outage === 404 && url.pathname === `/repos/${repo}/branches/main`) return Response.json({ commit: { sha: after } });
-        if (url.pathname === `/repos/${repo}/git/commits/${after}`) {
-          return outage === 404 ? Response.json({}, { status: 404 }) : Response.json({ sha: after });
-        }
-        assert.equal(url.pathname, `/repos/${repo}/contents/${recipes.RECIPE_PATH}`);
-        const ref = url.searchParams.get("ref");
-        assert.ok(ref === before || ref === after);
-        refs.add(ref);
-        if (ref === after && (outage || scenario === "deleted")) return Response.json({}, { status: outage ?? 404 });
-        const changed = ref === after && changesBlob;
-        return Response.json({
-          sha: (changed ? "b" : "a").repeat(40), encoding: "base64",
-          content: Buffer.from(changed ? "]" : "{").toString("base64"),
-        });
-      };
+      globalThis.fetch = recipeGitFixture({
+        repo, head: () => {
+          assert.equal(outage, 404);
+          return after;
+        },
+        at: (ref) => {
+          assert.ok(ref === before || ref === after);
+          refs.add(ref);
+          if (ref === after && outage) return Response.json({}, { status: outage });
+          if (ref === after && scenario === "deleted") return recipeTree();
+          return recipeTree(gitFile(ref === after && changesBlob ? "]" : "{"));
+        },
+      });
       const intent = githubPushIntent("push", {
         ref: "refs/heads/main", before, after, repository: { default_branch: "main", full_name: repo },
         commits: [{ modified: [scenario === "listed" ? recipes.RECIPE_PATH : "src/x.ts"] }], size: 40,
@@ -1861,7 +1860,6 @@ try {
     assert.deepEqual([push.before, push.after, push.truncated], [partialBefore, partialAfter, true]);
     return push;
   };
-  const fetchUrl = (input: Parameters<typeof fetch>[0]) => new URL(typeof input === "string" ? input : input instanceof URL ? input.href : input.url);
   const contentsFile = (text: string) => ({ type: "file", sha: sha256(text).slice(0, 40), encoding: "base64", content: Buffer.from(text).toString("base64") });
   const partialRebuilds = [];
   const beforeLookups = [];
@@ -1881,12 +1879,12 @@ try {
       };
       if (scenario !== "raced-failure") await rejectMain();
       if (scenario === "missing") committed[repo] = null;
-      globalThis.fetch = async (input) => {
-        const url = fetchUrl(input);
-        assert.equal(url.pathname, `/repos/${repo}/contents/${recipes.RECIPE_PATH}`);
-        assert.ok([partialBefore, partialAfter].includes(url.searchParams.get("ref") ?? ""));
-        return Response.json({ sha: "a".repeat(40) });
-      };
+      globalThis.fetch = recipeGitFixture({
+        repo, at: (ref) => {
+          assert.ok([partialBefore, partialAfter].includes(ref));
+          return recipeTree(gitFile("{"));
+        },
+      });
       const buildsBefore = fake.created;
       let outcome = "applied";
       if (scenario === "raced-failure" || scenario === "raced-agent") {
@@ -1942,26 +1940,20 @@ try {
       const partial = forcePush(repo);
       const transportError = new TypeError("fetch disconnected");
       let outage: 403 | 503 | "transport" | undefined;
-      globalThis.fetch = async (input) => {
-        const url = fetchUrl(input);
-        if (scenario === "current-main") {
-          const tip = "f".repeat(40);
-          if (url.pathname === `/repos/${repo}`) return Response.json({ default_branch: "main" });
-          if (url.pathname === `/repos/${repo}/branches/main`) return Response.json({ commit: { sha: tip } });
-          assert.equal(url.pathname, `/repos/${repo}/contents/${recipes.RECIPE_PATH}`);
-          assert.equal(url.searchParams.get("ref"), tip, "a normal push reads only the current recipe");
-          if (outage === "transport") throw transportError;
-          return outage ? Response.json({}, { status: outage }) : Response.json(contentsFile(JSON.stringify(newRecipe)));
-        }
-        if (url.pathname === `/repos/${repo}/git/commits/${partialBefore}`) {
-          return scenario === "active-known-absence" ? Response.json({ sha: partialBefore }) : Response.json({}, { status: 404 });
-        }
-        if (url.pathname === `/repos/${repo}/git/commits/${partialAfter}`) return Response.json({ sha: partialAfter });
-        assert.equal(url.pathname, `/repos/${repo}/contents/${recipes.RECIPE_PATH}`);
-        const ref = url.searchParams.get("ref");
-        assert.ok(ref === partialBefore || ref === partialAfter);
-        return Response.json({}, { status: 404 });
-      };
+      const tip = "f".repeat(40);
+      globalThis.fetch = recipeGitFixture({
+        repo, ...(scenario === "current-main" && { head: () => tip }),
+        at: (ref) => {
+          if (scenario === "current-main") {
+            assert.equal(ref, tip, "a normal push reads only the current recipe");
+            if (outage === "transport") throw transportError;
+            return outage ? Response.json({}, { status: outage }) : recipeTree(gitFile(JSON.stringify(newRecipe)));
+          }
+          assert.ok(ref === partialBefore || ref === partialAfter);
+          return ref === partialBefore && scenario !== "active-known-absence"
+            ? Response.json({}, { status: 404 }) : recipeTree();
+        },
+      });
       let result;
       try {
         if (scenario === "current-main") {
@@ -2024,26 +2016,21 @@ try {
   const installPushFixture = ({ repo, old = "same", next = "same", head = currentTip }: {
     repo: string; old?: PushEndpoint; next?: PushEndpoint; head?: string | number;
   }) => {
-    const path = `/repos/${repo}`;
-    const branch = "release/stable";
-    globalThis.fetch = async (input) => {
-      const url = fetchUrl(input);
-      if (url.pathname === path) return Response.json({ default_branch: branch });
-      if (url.pathname === `${path}/branches/${encodeURIComponent(branch)}`) {
+    globalThis.fetch = recipeGitFixture({
+      repo, branch: "release/stable",
+      head: () => {
         if (head === "transport") throw pushTransportError;
         if (typeof head === "number") return Response.json({}, { status: head });
-        return Response.json({ commit: { sha: head } });
-      }
-      for (const [ref, endpoint] of [[partialBefore, old], [partialAfter, next]]) {
-        if (url.pathname === `${path}/git/commits/${ref}`) {
-          return endpoint === "missing-commit" ? Response.json({}, { status: 404 }) : Response.json({ sha: ref });
-        }
-        if (url.pathname !== `${path}/contents/${recipes.RECIPE_PATH}` || url.searchParams.get("ref") !== ref) continue;
-        if (endpoint === "same" || endpoint === "changed") return Response.json({ sha: (endpoint === "same" ? "a" : "b").repeat(40) });
-        return Response.json({}, { status: 404 });
-      }
-      assert.fail(`unexpected GitHub request: ${url.pathname}${url.search}`);
-    };
+        return head;
+      },
+      at: (ref) => {
+        assert.ok(ref === partialBefore || ref === partialAfter);
+        const endpoint = ref === partialBefore ? old : next;
+        if (endpoint === "missing-commit") return Response.json({}, { status: 404 });
+        if (endpoint === "missing-file") return recipeTree();
+        return recipeTree(gitFile(endpoint === "same" ? "{" : "]"));
+      },
+    });
   };
   const pushOutcome = (pushed: Promise<unknown>) => pushed.then(() => "applied", (error: unknown) => {
     if (error === pushTransportError) return "transport";
@@ -2176,7 +2163,6 @@ try {
   const directoryRepo = `${NS}/directory-recipe-replacement`;
   const directoryPush = { repo: directoryRepo, files: [recipes.RECIPE_PATH], before: partialBefore, after: partialAfter };
   await insert(directoryRepo, "analyzing");
-  const contentsDirectory = [{ type: "file", name: "unexpected.txt", sha: "a".repeat(40) }];
 
   const baselinePushes = [];
   let replacedDirectory;
@@ -2184,21 +2170,19 @@ try {
   installationTokens.get = async () => "recipe-contents-stub-token";
   runner.onboardingRuntime.committedRecipe = readGitHubMain;
   try {
-    const directoryPath = `/repos/${directoryRepo}`;
     const directoryTip = "6".repeat(40);
     let directoryOnMain = false;
     let outage: number | undefined;
-    globalThis.fetch = async (input) => {
-      const url = fetchUrl(input);
-      if (url.pathname === directoryPath) return Response.json({ default_branch: "main" });
-      if (url.pathname === `${directoryPath}/branches/main`) return Response.json({ commit: { sha: directoryOnMain ? directoryTip : currentTip } });
-      if (url.pathname === `${directoryPath}/git/commits/${directoryTip}` && outage === 404) return Response.json({}, { status: 404 });
-      assert.equal(url.pathname, `${directoryPath}/contents/${recipes.RECIPE_PATH}`);
-      const ref = url.searchParams.get("ref");
-      assert.ok(ref === partialBefore || ref === partialAfter || ref === currentTip || ref === directoryTip);
-      if (ref === directoryTip && outage) return Response.json({}, { status: outage });
-      return Response.json(ref === partialBefore || ref === directoryTip ? contentsDirectory : contentsFile(JSON.stringify(newRecipe)));
-    };
+    globalThis.fetch = recipeGitFixture({
+      repo: directoryRepo, head: () => directoryOnMain ? directoryTip : currentTip,
+      at: (ref) => {
+        assert.ok(ref === partialBefore || ref === partialAfter || ref === currentTip || ref === directoryTip);
+        if (ref === directoryTip && outage) return Response.json({}, { status: outage });
+        return ref === partialBefore || ref === directoryTip
+          ? recipeTree(undefined, { [`${recipes.RECIPE_PATH}/unexpected.txt`]: gitFile("not a recipe") })
+          : recipeTree(gitFile(JSON.stringify(newRecipe)));
+      },
+    });
     await runner.repoPushed(directoryPush);
     replacedDirectory = { state: (await row(directoryRepo)).onboarding_state, recipe: (await detail(directoryRepo)).recipe?.setup };
     directoryOnMain = true;
@@ -2215,26 +2199,22 @@ try {
       const repo = `${NS}/agent-main-baseline-${scenario}`;
       const prUrl = `https://github.com/${repo}/pull/7`;
       await insert(repo, "analyzing", { secretsSet: ["API_KEY"] });
-      const path = `/repos/${repo}`;
       let head = partialAfter;
       const refs: string[] = [];
       const differs = scenario === "changed" || scenario === "returned";
-      globalThis.fetch = async (input) => {
-        const url = fetchUrl(input);
-        if (url.pathname === path) return Response.json({ default_branch: "release/stable" });
-        if (url.pathname === `${path}/branches/release%2Fstable`) {
+      globalThis.fetch = recipeGitFixture({
+        repo, branch: "release/stable", head: () => {
           const commit = head;
           head = currentTip;
-          return Response.json({ commit: { sha: commit } });
-        }
-        if (url.pathname === `${path}/git/commits/${partialBefore}`) return Response.json({ sha: partialBefore });
-        assert.equal(url.pathname, `${path}/contents/${recipes.RECIPE_PATH}`);
-        const ref = url.searchParams.get("ref");
-        if (ref === partialBefore) return Response.json({}, { status: 404 });
-        assert.ok(ref === partialAfter || ref === currentTip, "contents must be read at the observed commit, not a moving branch");
-        refs.push(ref);
-        return Response.json(contentsFile(ref === currentTip && differs ? "]" : "{"));
-      };
+          return commit;
+        },
+        at: (ref) => {
+          if (ref === partialBefore) return recipeTree();
+          assert.ok(ref === partialAfter || ref === currentTip, "contents must be read at the observed commit, not a moving branch");
+          refs.push(ref);
+          return recipeTree(gitFile(ref === currentTip && differs ? "]" : "{"));
+        },
+      });
       assert.deepEqual(await runner.onboardRepo(repo), { repo, agent: "thread-onb" });
       await runner.repoPushed({ repo, files: scenario === "listed" ? [recipes.RECIPE_PATH] : ["src/x.ts"], truncated: scenario !== "listed", before: partialBefore, after: partialAfter });
       assert.deepEqual(refs, [partialAfter, currentTip], "agent decisions and active push checks pin Contents to their respective heads");
@@ -2382,24 +2362,21 @@ try {
     for (const scenario of ["replaced-symlink", "legacy-claim"] as const) {
       const repo = `${NS}/${scenario}`;
       await insert(repo, "analyzing");
-      const path = `/repos/${repo}`;
       const entered = Promise.withResolvers<void>();
       const release = Promise.withResolvers<void>();
       const refs: string[] = [];
-      globalThis.fetch = async (input) => {
-        const url = fetchUrl(input);
-        if (url.pathname === path) return Response.json({ default_branch: "main" });
-        if (url.pathname === `${path}/branches/main`) return Response.json({ commit: { sha: currentTip } });
-        assert.equal(url.pathname, `${path}/contents/${recipes.RECIPE_PATH}`);
-        const ref = url.searchParams.get("ref");
-        assert.ok(ref === partialBefore || ref === partialAfter || ref === currentTip);
-        refs.push(ref);
-        if (ref !== currentTip) return Response.json(scenario === "replaced-symlink" && ref === partialBefore
-          ? { type: "symlink", sha: "a".repeat(40), target: "missing.json" } : contentsFile("{"));
-        entered.resolve();
-        if (scenario === "legacy-claim") await release.promise;
-        return Response.json(contentsFile(JSON.stringify(newRecipe)));
-      };
+      globalThis.fetch = recipeGitFixture({
+        repo, head: () => currentTip,
+        at: async (ref) => {
+          assert.ok(ref === partialBefore || ref === partialAfter || ref === currentTip);
+          refs.push(ref);
+          if (ref !== currentTip) return recipeTree(scenario === "replaced-symlink" && ref === partialBefore
+            ? { kind: "symlink", target: "missing.json" } : gitFile("{"));
+          entered.resolve();
+          if (scenario === "legacy-claim") await release.promise;
+          return recipeTree(gitFile(JSON.stringify(newRecipe)));
+        },
+      });
       runner.onboardingRuntime.committedRecipe = readGitHubMain;
       const pushed = runner.repoPushed({ repo, files: [recipes.RECIPE_PATH], before: partialBefore, after: partialAfter });
       if (scenario === "legacy-claim") {
@@ -2440,35 +2417,31 @@ try {
     ],
   }, "push and timer agree on the agent baseline, a competing A observation retries, and only legacy runs consult push history");
 
-  const stubMainContents = (repo: string, head: () => string, contents: () => Response) => {
-    const path = `/repos/${repo}`;
-    globalThis.fetch = async (input) => {
-      const url = fetchUrl(input);
-      if (url.pathname === path) return Response.json({ default_branch: "main" });
-      if (url.pathname === `${path}/branches/main`) return Response.json({ commit: { sha: head() } });
-      if (url.pathname === `${path}/git/commits/${head()}`) return Response.json({ sha: head() });
-      assert.equal(url.pathname, `${path}/contents/${recipes.RECIPE_PATH}`);
-      assert.equal(url.searchParams.get("ref"), head());
-      return contents();
-    };
+  const stubMainTree = (repo: string, head: () => string, snapshot: () => FixtureSnapshot | Response) => {
+    globalThis.fetch = recipeGitFixture({
+      repo, head, at: (ref) => {
+        assert.equal(ref, head());
+        return snapshot();
+      },
+    });
   };
 
   const checkMainSymlink = async () => {
     const repo = `${NS}/dangling-main-recipe`;
     const push = { repo, files: [recipes.RECIPE_PATH] };
-    const link = { type: "symlink", sha: "a".repeat(40), target: "missing.json" };
+    const link = { kind: "symlink" as const, target: "missing.json" };
     let tip = partialBefore;
-    let contents = () => Response.json({}, { status: 503 });
+    let snapshot: () => FixtureSnapshot | Response = () => Response.json({}, { status: 503 });
     await insert(repo, "analyzing");
-    stubMainContents(repo, () => tip, () => contents());
+    stubMainTree(repo, () => tip, () => snapshot());
     const before = await row(repo);
     assert.equal(await pushOutcome(runner.onboardRepo(repo)), 503);
     assert.deepEqual(await row(repo), before, "an API outage leaves onboarding retryable");
-    contents = () => Response.json({ type: "unknown", sha: link.sha });
+    snapshot = () => recipeTree({ kind: "malformed", sha: "a".repeat(40) });
     await assert.rejects(runner.onboardRepo(repo), { name: "ZodError" });
     assert.deepEqual(await row(repo), before);
 
-    contents = () => Response.json(link);
+    snapshot = () => recipeTree(link);
     assert.deepEqual(await runner.onboardRepo(repo), { repo, agent: "thread-onb" });
     const agent = sandboxOf((await detail(repo)).run?.sandboxId);
     const prompt = agent.execs.find((e) => e.argv.slice(0, 3).join(" ") === "t3 thread start")?.input ?? "";
@@ -2476,7 +2449,8 @@ try {
     const sameLinkPush = await runner.repoPushed(push);
     assert.deepEqual(sameLinkPush, { repo, skipped: "the onboarding agent is still running" });
     tip = partialAfter;
-    contents = () => Response.json({ ...link, sha: "b".repeat(40), target: "also-missing.json" });
+    const changedLink = { ...link, target: "also-missing.json" };
+    snapshot = () => recipeTree(changedLink);
     const changedLinkPush = await runner.repoPushed(push);
     assert.ok("deferred" in changedLinkPush, "a different broken link needs a recheck");
     await completeAgent(repo, { prUrl: `https://github.com/${repo}/pull/7` });
@@ -2485,7 +2459,7 @@ try {
     assert.match((await detail(repo)).failure?.reason ?? "", /not a valid recipe: .*symbolic link/i);
 
     tip = currentTip;
-    contents = () => Response.json(contentsFile(JSON.stringify(newRecipe)));
+    snapshot = () => recipeTree(changedLink, { ".factory/also-missing.json": gitFile(JSON.stringify(newRecipe)) });
     await runner.repoPushed(push);
     const resolved = await row(repo);
     assert.deepEqual([resolved.onboarding_state, resolved.onboarding_detail?.recipe, resolved.onboarding_detail?.recipeSource],
@@ -2497,9 +2471,9 @@ try {
     const childPush = { repo, files: [`${recipes.RECIPE_PATH}/part`] };
     let tip = partialBefore;
     const readTips: string[] = [];
-    stubMainContents(repo, () => tip, () => {
+    stubMainTree(repo, () => tip, () => {
       readTips.push(tip);
-      return tip === partialAfter ? Response.json([{ ...contentsDirectory[0], name: "part" }]) : Response.json({}, { status: 404 });
+      return tip === partialAfter ? recipeTree(undefined, { [`${recipes.RECIPE_PATH}/part`]: gitFile("part") }) : recipeTree();
     });
     await insert(repo, agentRunning ? "analyzing" : "needs_input", agentRunning ? {} : { recipe: oldRecipe, recipeSource: "committed" });
     if (agentRunning) assert.deepEqual(await runner.onboardRepo(repo), { repo, agent: "thread-onb" });
@@ -2701,19 +2675,20 @@ try {
       ]) {
         const { name, target, file } = scenario;
         const repo = `${NS}/symlink-target-${name}`;
-        const link = { type: "symlink", sha: "a".repeat(40), target };
+        const link = target === null ? undefined : { kind: "symlink" as const, target };
+        const resolved = (recipe: typeof oldRecipe) => recipeTree(link, { [file]: gitFile(JSON.stringify(recipe)) });
         let tip = partialBefore;
-        let contents = target === null ? contentsFile(JSON.stringify(oldRecipe)) : link;
+        let snapshot = recipeTree(link ?? gitFile(JSON.stringify(oldRecipe)));
         const refs: string[] = [];
-        stubMainContents(repo, () => tip, () => {
+        stubMainTree(repo, () => tip, () => {
           refs.push(tip);
-          return Response.json(contents);
+          return snapshot;
         });
         await insert(repo, "analyzing");
         if (name === "deleted") {
           await pauseAtTransaction("before", () => runner.onboardRepo(repo), async () => {
             tip = partialAfter;
-            contents = contentsFile(JSON.stringify(oldRecipe));
+            snapshot = resolved(oldRecipe);
             await runner.repoPushed({ repo, files: [recipes.RECIPE_PATH] });
           });
         } else {
@@ -2723,8 +2698,9 @@ try {
         if (run && name !== "added" && name !== "deleted") await completeAgent(repo, { failed: "no recipe" });
 
         tip = currentTip;
-        contents = name === "added" ? contentsFile(JSON.stringify(oldRecipe)) : contents;
-        if (name === "deleted") contents = link;
+        if (name === "added") snapshot = resolved(oldRecipe);
+        if (name === "deleted") snapshot = recipeTree(link);
+        if (name === "directory-child") snapshot = recipeTree(link, { [file]: gitFile("part") });
         const reads = refs.length;
         await runner.repoPushed({ repo, files: [scenario.sibling ?? `${file}-backup`] });
         const sibling = refs.length - reads;
@@ -2734,7 +2710,7 @@ try {
 
         if (name === "added") {
           tip = "6".repeat(40);
-          contents = contentsFile(JSON.stringify(newRecipe));
+          snapshot = resolved(newRecipe);
           await completeAgent(repo, { failed: "no recipe" });
           await runner.advanceOnboarding({ only: [repo] });
         } else if (name === "deleted") {
@@ -2849,7 +2825,6 @@ try {
 
   const pinnedReads = [];
   const pinnedPath = recipes.RECIPE_PATH;
-  const fixtureFile = (text: string) => ({ kind: "file" as const, text });
   const beforeMove = "a".repeat(40);
   const afterMove = "b".repeat(40);
   const savedAnswer = fake.answer;
@@ -2888,8 +2863,8 @@ try {
       at: (ref) => {
         assert.ok(ref === beforeMove || ref === afterMove);
         return ref === beforeMove
-          ? { entries: { [pinnedPath]: fixtureFile(large) }, contents: () => Response.json({ type: "file", sha: "c".repeat(40), size: Buffer.byteLength(large), content: "", encoding: "none" }) }
-          : { entries: { [pinnedPath]: fixtureFile(JSON.stringify(newRecipe)) }, contents: () => Response.json(contentsFile(JSON.stringify(newRecipe))) };
+          ? { entries: { [pinnedPath]: gitFile(large) }, contents: () => Response.json({ type: "file", sha: "c".repeat(40), size: Buffer.byteLength(large), content: "", encoding: "none" }) }
+          : { entries: { [pinnedPath]: gitFile(JSON.stringify(newRecipe)) }, contents: () => Response.json(contentsFile(JSON.stringify(newRecipe))) };
       },
     });
     await insert(largeRepo, "analyzing");
@@ -2913,7 +2888,7 @@ try {
           assert.ok(revisions.has(ref), "use the observed commit, not a branch alias");
           const text = revisions.get(ref);
           return {
-            entries: { [pinnedPath]: link, ...(text !== undefined && { [target]: fixtureFile(text) }) },
+            entries: { [pinnedPath]: link, ...(text !== undefined && { [target]: gitFile(text) }) },
             contents: () => Response.json(text === undefined ? { type: "symlink", sha: link.sha, target: link.target } : contentsFile(text)),
           };
         },
@@ -2967,7 +2942,7 @@ try {
         at: (ref) => {
           assert.ok(ref === observed || ref === advanced);
           const text = ref === observed ? "{" : "]";
-          return { entries: { [pinnedPath]: fixtureFile(text) }, contents: () => Response.json(contentsFile(text)) };
+          return { entries: { [pinnedPath]: gitFile(text) }, contents: () => Response.json(contentsFile(text)) };
         },
       });
       fake.answer = (sandbox, argv) => {
