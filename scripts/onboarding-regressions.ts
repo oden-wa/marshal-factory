@@ -1,7 +1,7 @@
 import "./test-guard";
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { execFileSync, spawnSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
@@ -12,6 +12,7 @@ import type { OnboardingDetail } from "../lib/onboarding";
 import type { Reviewer } from "../lib/reviewers";
 import { repoPushDetailSchema } from "../lib/webhooks";
 import { fake, fakeModal, sandboxes, type FakeSandbox } from "./fake-modal";
+import { recipeGitFixture } from "./onboarding-git-fixture";
 import { serve } from "./serve";
 
 const { db } = await import("../db/client");
@@ -2845,6 +2846,168 @@ try {
       sameStart: true, preserved: true, pending: undefined, live: undefined, terminated: undefined, source: "committed", ...outcome,
     })),
   });
+
+  const pinnedReads = [];
+  const pinnedPath = recipes.RECIPE_PATH;
+  const fixtureFile = (text: string) => ({ kind: "file" as const, text });
+  const beforeMove = "a".repeat(40);
+  const afterMove = "b".repeat(40);
+  const savedAnswer = fake.answer;
+  installationTokens.get = async () => "pinned-recipe-fixture-token";
+  runner.onboardingRuntime.committedRecipe = readGitHubMain;
+  try {
+    for (const type of ["submodule", "file"]) {
+      const repo = `${NS}/gitlink-${type}`;
+      const sha = "d".repeat(40);
+      await insert(repo, "needs_input", { recipe: oldRecipe, recipeSource: "committed" });
+      globalThis.fetch = recipeGitFixture({
+        repo, head: () => beforeMove, at: (ref) => {
+          assert.equal(ref, beforeMove);
+          return {
+            entries: { [pinnedPath]: { kind: "submodule", sha } },
+            contents: () => Response.json({ type, sha, submodule_git_url: "https://example.invalid/gitlink" }),
+          };
+        },
+      });
+      const outcome = await runner.repoPushed({ repo, files: [pinnedPath] }).then(() => "applied", (error: unknown) =>
+        error instanceof Error ? error.name : String(error));
+      const saved = await row(repo);
+      pinnedReads.push([type, outcome, saved.onboarding_state, /submodule/i.test(saved.onboarding_detail?.failure?.reason ?? "")]);
+    }
+
+    const largeRepo = `${NS}/large-pinned-recipe`;
+    const large = JSON.stringify(oldRecipe) + " ".repeat(2 ** 20);
+    let head = beforeMove;
+    globalThis.fetch = recipeGitFixture({
+      repo: largeRepo,
+      head: () => {
+        const current = head;
+        head = afterMove;
+        return current;
+      },
+      at: (ref) => {
+        assert.ok(ref === beforeMove || ref === afterMove);
+        return ref === beforeMove
+          ? { entries: { [pinnedPath]: fixtureFile(large) }, contents: () => Response.json({ type: "file", sha: "c".repeat(40), size: Buffer.byteLength(large), content: "", encoding: "none" }) }
+          : { entries: { [pinnedPath]: fixtureFile(JSON.stringify(newRecipe)) }, contents: () => Response.json(contentsFile(JSON.stringify(newRecipe))) };
+      },
+    });
+    await insert(largeRepo, "analyzing");
+    const largeOutcome = await runner.onboardRepo(largeRepo).then((outcome) => "recipe" in outcome ? outcome.recipe : outcome, (error: unknown) =>
+      error instanceof Error ? error.name : String(error));
+    pinnedReads.push(["large", largeOutcome, (await row(largeRepo)).onboarding_state, (await detail(largeRepo)).recipe?.setup]);
+
+    for (const first of ["dangling", "resolved"] as const) {
+      const repo = `${NS}/repeated-symlink-target-${first}`;
+      const target = "config/setup.json";
+      const link = { kind: "symlink" as const, sha: "a".repeat(40), target: `../${target}` };
+      const revisions = new Map<string, string | undefined>([
+        ["1".repeat(40), undefined],
+        ["2".repeat(40), JSON.stringify(oldRecipe)],
+        ["3".repeat(40), JSON.stringify(newRecipe)],
+        ["4".repeat(40), undefined],
+      ]);
+      let tip = (first === "dangling" ? "1" : "2").repeat(40);
+      globalThis.fetch = recipeGitFixture({
+        repo, head: () => tip, at: (ref) => {
+          assert.ok(revisions.has(ref), "use the observed commit, not a branch alias");
+          const text = revisions.get(ref);
+          return {
+            entries: { [pinnedPath]: link, ...(text !== undefined && { [target]: fixtureFile(text) }) },
+            contents: () => Response.json(text === undefined ? { type: "symlink", sha: link.sha, target: link.target } : contentsFile(text)),
+          };
+        },
+      });
+      await insert(repo, "needs_input", { recipe: oldRecipe, recipeSource: "committed" });
+      if (first === "dangling") {
+        await runner.repoPushed({ repo, files: [pinnedPath] });
+        assert.match((await detail(repo)).failure?.reason ?? "", /symbolic link/i);
+        tip = "2".repeat(40);
+        await runner.repoPushed({ repo, files: [target] });
+      } else {
+        await runner.onboardRepo(repo);
+      }
+      const accepted = (await row(repo)).onboarding_state;
+      tip = "3".repeat(40);
+      await runner.repoPushed({ repo, files: [target] });
+      const modified = (await detail(repo)).recipe?.setup;
+      tip = "4".repeat(40);
+      await runner.repoPushed({ repo, files: [target] });
+      const deleted = await row(repo);
+      pinnedReads.push([first, accepted, modified, deleted.onboarding_state, /symbolic link/i.test(deleted.onboarding_detail?.failure?.reason ?? "")]);
+    }
+
+    const origin = mkdtempSync(join(tmpdir(), "onb-advance-origin-"));
+    const repo = `${NS}/agent-pinned-checkout`;
+    const checkout = join(origin, "sandbox");
+    const worktree = join(origin, "agent");
+    const upstream = join(origin, "upstream");
+    const runGit = (...args: string[]) => execFileSync("git", args, { encoding: "utf8" }).trim();
+    try {
+      runGit("init", "--quiet", "-b", "main", upstream);
+      runGit("-C", upstream, "config", "user.name", "recipe fixture");
+      runGit("-C", upstream, "config", "user.email", "recipe-fixture@example.invalid");
+      mkdirSync(join(upstream, ".factory"));
+      writeFileSync(join(upstream, pinnedPath), "{");
+      runGit("-C", upstream, "add", pinnedPath);
+      runGit("-C", upstream, "commit", "--quiet", "-m", "observed recipe");
+      const observed = runGit("-C", upstream, "rev-parse", "HEAD");
+      let advanced = observed;
+      let box: FakeSandbox | undefined;
+      globalThis.fetch = recipeGitFixture({
+        repo, head: () => {
+          const current = advanced;
+          if (current === observed) {
+            writeFileSync(join(upstream, pinnedPath), "]");
+            runGit("-C", upstream, "commit", "--quiet", "-am", "advanced recipe");
+            advanced = runGit("-C", upstream, "rev-parse", "HEAD");
+          }
+          return current;
+        },
+        at: (ref) => {
+          assert.ok(ref === observed || ref === advanced);
+          const text = ref === observed ? "{" : "]";
+          return { entries: { [pinnedPath]: fixtureFile(text) }, contents: () => Response.json(contentsFile(text)) };
+        },
+      });
+      fake.answer = (sandbox, argv) => {
+        const remote = `https://github.com/${repo}.git`;
+        if (argv[0] === "git" && argv[1] === "clone" && argv.includes(remote)) {
+          runGit(...argv.slice(1).map((arg) => arg === remote ? upstream : arg === REPO_DIR ? checkout : arg));
+          box = sandbox;
+        } else if (sandbox === box && argv[0] === "git" && argv[1] === "-C" && argv[2] === REPO_DIR) {
+          return { stdout: runGit("-C", checkout, ...argv.slice(3)) };
+        } else if (sandbox === box && argv.slice(0, 3).join(" ") === "t3 thread start") {
+          const base = argv[argv.indexOf("--worktree") + 1];
+          const branch = argv[argv.indexOf("--branch") + 1];
+          assert.ok(base && branch);
+          runGit("-C", checkout, "worktree", "add", "--quiet", "-b", branch, worktree, base);
+          return { stdout: '{"threadId":"thread-onb"}' };
+        }
+        return savedAnswer(sandbox, argv);
+      };
+      await insert(repo, "analyzing");
+      const outcome = await runner.onboardRepo(repo);
+      assert.deepEqual(outcome, { repo, agent: "thread-onb" });
+      pinnedReads.push(["checkout", advanced !== observed, runGit("-C", worktree, "rev-parse", "HEAD") === observed, readFileSync(join(worktree, pinnedPath), "utf8")]);
+      await completeAgent(repo, { failed: "no recipe" });
+    } finally {
+      fake.answer = savedAnswer;
+      rmSync(origin, { recursive: true, force: true });
+    }
+  } finally {
+    globalThis.fetch = originalFetch;
+    installationTokens.get = originalGet;
+    runner.onboardingRuntime.committedRecipe = readCommitted;
+  }
+  assert.deepEqual(pinnedReads, [
+    ["submodule", "applied", "failed", true],
+    ["file", "applied", "failed", true],
+    ["large", "committed", "needs_input", oldRecipe.setup],
+    ["dangling", "needs_input", newRecipe.setup, "failed", true],
+    ["resolved", "needs_input", newRecipe.setup, "failed", true],
+    ["checkout", true, true, "{"],
+  ], "recipe identity, body, and agent worktree are pinned to the same Git observation");
 
   // A run that never gets recorded hands its lease back: here the sandbox cannot be created.
   const FLAKY = `${NS}/flaky`;
