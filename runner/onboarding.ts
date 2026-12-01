@@ -7,7 +7,7 @@ import { z } from "zod";
 import { db } from "../db/client";
 import { repoSettings, type RepoSettingsRow } from "../db/schema";
 import type { RepoName } from "../lib/github/app";
-import { github, parsePullUrl } from "../lib/github/pulls";
+import { EmptyRepositoryError, github, parsePullUrl } from "../lib/github/pulls";
 import { HostGoneError, type JobHost } from "../lib/host";
 import { createSandbox, deleteSnapshot, modal, modalHost, rememberSandbox, terminateSandbox } from "../lib/modal-host";
 import {
@@ -347,7 +347,20 @@ export async function onboardRepo(repo: string) {
 
 async function startFromMain(observed: RepoSettingsRow) {
   const { repo } = observed;
-  const main = await readOnboardingMain(observed);
+  let main;
+  try {
+    main = await readOnboardingMain(observed);
+  } catch (error) {
+    if (!(error instanceof EmptyRepositoryError)) throw error;
+    const reason = "This repository has no commits. Add an initial commit to the default branch, then click Retry onboarding.";
+    const failed = await update(repo, (row, detail) => {
+      if (!sameMainState(row, detail, observed)) throw retryMainRead("onboarding");
+      return failedChange(row.onboarding_state, detail, reason);
+    }, observed);
+    if (!failed) return { repo, skipped: "a newer onboarding was requested" };
+    log("onboarding:failed", { repo, reason });
+    return { repo, failed: reason };
+  }
   if (!main) return { repo, deferred: mainRecheckDeferred };
   const { row: published, observation, result } = main;
   if (result?.ok) {

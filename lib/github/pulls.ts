@@ -31,6 +31,13 @@ export type MergeCandidate = {
 };
 export type RepoMerging = { method: MergeMethod; canPush: boolean };
 export type CommentWrite = "created" | "updated" | "unchanged";
+
+export class EmptyRepositoryError extends Error {
+  constructor(repo: RepoName) {
+    super(`${repo} has no commits`);
+  }
+}
+
 type FileEntry = Extract<MainRecipeEntry, { kind: "file" }>;
 type SymlinkEntry = Extract<MainRecipeEntry, { kind: "symlink" }>;
 type FileEntryLookup = MainRecipeEntry | { kind: "missing-commit"; error: GitHubError };
@@ -69,6 +76,10 @@ const fileSchema = z.object({
   filename: z.string(),
   additions: z.number(),
   deletions: z.number(),
+});
+const repositoryEmptySchema = z.object({
+  errors: z.array(z.unknown()).max(0).optional(),
+  data: z.object({ repository: z.object({ isEmpty: z.boolean() }) }),
 });
 const shaSchema = z.object({ sha: z.string().regex(/^[a-f0-9]{40}$/) });
 const gitCommitSchema = shaSchema.extend({ tree: shaSchema });
@@ -334,10 +345,21 @@ export function pullsClient({ api, tokens }: { api: string; tokens: TokenSource 
     }
   }
 
-  async function defaultBranchHead(repo: RepoName): Promise<string> {
+  async function defaultBranchHead(repo: RepoName, { confirmEmpty = false } = {}): Promise<string> {
     const { json: metadata } = await request(repo, "GET", `/repos/${repo}`);
     const { default_branch: branch } = z.object({ default_branch: z.string().min(1) }).parse(metadata);
-    const { json } = await request(repo, "GET", `/repos/${repo}/branches/${encodeURIComponent(branch)}`);
+    const { json } = await request(repo, "GET", `/repos/${repo}/branches/${encodeURIComponent(branch)}`).catch(async (error: unknown) => {
+      if (!confirmEmpty || !(error instanceof GitHubError && error.status === 404)) throw error;
+      const [owner, name] = repo.split("/");
+      const { json: result } = await request(repo, "POST", "/graphql", {
+        body: {
+          query: "query($owner: String!, $name: String!) { repository(owner: $owner, name: $name) { isEmpty } }",
+          variables: { owner, name },
+        },
+      });
+      if (repositoryEmptySchema.parse(result).data.repository.isEmpty) throw new EmptyRepositoryError(repo);
+      throw error;
+    });
     return z.object({ commit: shaSchema }).parse(json).commit.sha;
   }
 
@@ -593,7 +615,7 @@ export function pullsClient({ api, tokens }: { api: string; tokens: TokenSource 
     fileEntryAt,
 
     async defaultBranchFile(repo: RepoName, path: string): Promise<PinnedFile> {
-      const commit = await defaultBranchHead(repo);
+      const commit = await defaultBranchHead(repo, { confirmEmpty: true });
       const entry = await fileEntryAt(repo, path, commit);
       if (entry.kind === "missing-commit") throw entry.error;
       if (entry.kind === "file") return { ...entry, commit, text: await blobText(repo, entry.sha) };
