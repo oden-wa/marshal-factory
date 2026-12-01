@@ -2132,6 +2132,84 @@ try {
     partialRaces: [false, true].map((matchesStored) => ({ matchesStored, outcome: matchesStored ? "applied" : "retry", recipe: newRecipe })),
   }, "a push's net change governs agent rechecks, but partial rebuilds validate the current default recipe");
 
+  const directoryRepo = `${NS}/directory-recipe-replacement`;
+  const directoryPush = { repo: directoryRepo, files: [recipes.RECIPE_PATH], before: partialBefore, after: partialAfter };
+  await insert(directoryRepo, "analyzing");
+  committed[directoryRepo] = JSON.stringify(newRecipe);
+
+  const unchangedAgentPushes = [];
+  let replacedDirectory;
+  installationTokens.get = async () => "recipe-contents-stub-token";
+  try {
+    globalThis.fetch = async (input) => {
+      const url = fetchUrl(input);
+      assert.equal(url.pathname, `/repos/${directoryRepo}/contents/${recipes.RECIPE_PATH}`);
+      const ref = url.searchParams.get("ref");
+      assert.ok(ref === partialBefore || ref === partialAfter);
+      return ref === partialBefore
+        ? Response.json([{ type: "file", name: "unexpected.txt", sha: "a".repeat(40) }])
+        : Response.json({ type: "file", sha: "b".repeat(40), encoding: "base64", content: Buffer.from(committed[directoryRepo]!).toString("base64") });
+    };
+    replacedDirectory = await runner.repoPushed(directoryPush).then(async () => ({
+      state: (await row(directoryRepo)).onboarding_state, recipe: (await detail(directoryRepo)).recipe?.setup,
+    }), (error: unknown) => ({ error: error instanceof Error ? error.name : String(error) }));
+
+    for (const truncated of [false, true]) {
+      const repo = `${NS}/delayed-invalid-push-${truncated}`;
+      const prUrl = `https://github.com/${repo}/pull/7`;
+      await insert(repo, "analyzing", { secretsSet: ["API_KEY"] });
+      committed[repo] = "{";
+      installPushFixture({ repo, old: "missing-file", next: "changed" });
+      assert.deepEqual(await runner.onboardRepo(repo), { repo, agent: "thread-onb" });
+      await runner.repoPushed({ repo, files: truncated ? ["src/x.ts"] : [recipes.RECIPE_PATH], truncated, before: partialBefore, after: partialAfter });
+      const pending = (await detail(repo)).recheckMain;
+      await completeAgent(repo, { prUrl });
+      await runner.advanceOnboarding({ only: [repo] });
+      const d = await detail(repo);
+      unchangedAgentPushes.push({ truncated, pending, state: (await row(repo)).onboarding_state, pr: d.recipePr, run: d.run?.kind, failure: d.failure?.reason });
+      if (d.run?.kind === "build") {
+        await finishBuild(repo, 0);
+        await runner.advanceOnboarding({ only: [repo] });
+      }
+    }
+  } finally {
+    globalThis.fetch = originalFetch;
+    installationTokens.get = originalGet;
+  }
+
+  const deletionRaces = [];
+  for (const previouslyAbsent of [false, true]) {
+    const repo = `${NS}/delete-before-recipe-write-${previouslyAbsent}`;
+    const push = { repo, files: [recipes.RECIPE_PATH] };
+    await insert(repo, "analyzing", { reviewerProbePolicy: { phase: "pending", manual: false } });
+    await writeRepository(db, { ...manual, repo, requiredReviewers: [] }, OWNER, sameStart);
+    if (previouslyAbsent) await runner.repoPushed(push);
+    committed[repo] = JSON.stringify(newRecipe);
+    let deletion;
+    await pauseAtTransaction("before", () => runner.repoPushed(push), async () => {
+      committed[repo] = null;
+      deletion = await runner.repoPushed(push);
+    }).catch((error: unknown) => {
+      if (!(error instanceof Error && /changed while reading main/.test(error.message))) throw error;
+    });
+    const stored = await row(repo);
+    deletionRaces.push({
+      previouslyAbsent, deletion, state: stored.onboarding_state, recipe: stored.onboarding_detail?.recipe?.setup,
+      source: stored.onboarding_detail?.recipeSource, policy: stored.onboarding_detail?.reviewerProbePolicy,
+      reviewers: stored.required_reviewers,
+    });
+  }
+  assert.deepEqual({ replacedDirectory, unchangedAgentPushes, deletionRaces }, {
+    replacedDirectory: { state: "needs_input", recipe: newRecipe.setup },
+    unchangedAgentPushes: [false, true].map((truncated) => ({
+      truncated, pending: undefined, state: "building", pr: `https://github.com/${NS}/delayed-invalid-push-${truncated}/pull/7`, run: "build", failure: undefined,
+    })),
+    deletionRaces: [false, true].map((previouslyAbsent) => ({
+      previouslyAbsent, deletion: { repo: `${NS}/delete-before-recipe-write-${previouslyAbsent}`, skipped: "no recipe yet" },
+      state: "analyzing", recipe: undefined, source: undefined, policy: { phase: "pending", manual: true }, reviewers: [],
+    })),
+  }, "replacing a directory, replaying a push that predates the agent, and confirming absence use what is on main");
+
   // A run that never gets recorded hands its lease back: here the sandbox cannot be created.
   const FLAKY = `${NS}/flaky`;
   await insert(FLAKY, "analyzing");
