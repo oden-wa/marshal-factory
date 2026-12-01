@@ -518,8 +518,10 @@ export function pullsClient({ api, tokens }: { api: string; tokens: TokenSource 
     const { json } = await request(repo, "GET", `/repos/${repo}/pulls/${number}`);
     let sha;
     if (expectedHead) {
-      const head = namedPullHeadSchema.safeParse(json).data?.head;
-      if (!head || head.ref !== expectedHead.ref || head.repo?.full_name.toLowerCase() !== repo.toLowerCase() ||
+      const pull = namedPullHeadSchema.safeParse(json);
+      if (!pull.success) throw new Error(`GitHub returned an invalid pull request response for ${repo}#${number}`, { cause: pull.error });
+      const { head } = pull.data;
+      if (head.ref !== expectedHead.ref || head.repo?.full_name.toLowerCase() !== repo.toLowerCase() ||
         (expectedHead.sha !== undefined && head.sha !== expectedHead.sha)) return undefined;
       sha = head.sha;
     } else {

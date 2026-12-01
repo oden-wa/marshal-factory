@@ -774,7 +774,8 @@ async function applyMainRead(observedRow: RepoSettingsRow, read: MainRecipeRead)
   const agentBaseline = matchesBaseline && acceptedAgentRecipe && result?.ok !== true ? baseline : undefined;
   const preservesAgentRecipe = agentBaseline !== undefined && (observed.recheckMain === true || result?.ok === false);
   const sameEntry = sameRecipeEntry(entry, mainObservation?.accepted.entry);
-  const compareAgentWatch = acceptedAgentRecipe && !baseline && !observed.failure && !observed.recheckMain;
+  const unchangedMissing = result === null && sameEntry;
+  const compareAgentWatch = !unchangedMissing && acceptedAgentRecipe && !baseline && !observed.failure && !observed.recheckMain;
   const agentWatchChange = compareAgentWatch && !watchOnly && (bootstrap || sameEntry)
     ? await observedPushRecipeChange(observedRow.repo, read) : "unknown";
   const unchangedAgentWatch = compareAgentWatch && (agentWatchChange === "equal" || (sameEntry && agentWatchChange === "unknown"));
@@ -783,7 +784,7 @@ async function applyMainRead(observedRow: RepoSettingsRow, read: MainRecipeRead)
   const unchangedRecipe = sameRecipe && !observed.failure && !dependencyReason &&
     (bootstrap || sameEntry) &&
     (kind === "push" ? !read.push.files.some((file) => pathsTouch(RECIPE_PATH, file)) : !observed.recheckMain);
-  const keepRecipe = watchOnly || unchangedAgentWatch || preservesAgentRecipe;
+  const keepRecipe = watchOnly || unchangedAgentWatch || preservesAgentRecipe || unchangedMissing;
   const invalid = !keepRecipe && result?.ok === false ? `${invalidMainPrefix}${result.error}` : undefined;
   const updated = await update(observedRow.repo, (row, current) => {
     const unchanged = sameMainState(row, current, observedRow, observed);
@@ -828,7 +829,7 @@ async function applyMainRead(observedRow: RepoSettingsRow, read: MainRecipeRead)
   }
   const failure = updated?.onboarding_state === "failed" && updated.onboarding_detail.run?.kind !== "agent" ? invalid : undefined;
   if (failure) log("onboarding:failed", { repo: observedRow.repo, reason: failure });
-  const observationOnly = !dependencyReason && (watchOnly || unchangedAgentWatch || (bootstrap && unchangedRecipe));
+  const observationOnly = !dependencyReason && (watchOnly || unchangedAgentWatch || unchangedMissing || (bootstrap && unchangedRecipe));
   return { kind: "settled" as const, updated, failure, observationOnly, preservesAgentRecipe, hasRecipeEntry: result !== null };
 }
 
