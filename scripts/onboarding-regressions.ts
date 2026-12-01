@@ -2880,6 +2880,66 @@ try {
     }, "manual builds use the pinned Git reader and parent link deletions keep watching the saved recipe");
   }
 
+  {
+    const layouts: { name: string; dir: string; links: FixtureSnapshot["entries"] }[] = [
+      { name: "direct", dir: "config", links: { ".factory": { kind: "symlink", target: "config" } } },
+      {
+        name: "nested-chain", dir: "layout/nested/team", links: {
+          ".factory": { kind: "symlink", target: "redirects/recipe" },
+          "redirects/recipe": { kind: "symlink", target: "../layout/current/team" },
+          "layout/current": { kind: "symlink", target: "nested" },
+        },
+      },
+    ];
+    installationTokens.get = async () => "parent-target-fixture-token";
+    runner.onboardingRuntime.committedRecipe = readGitHubMain;
+    try {
+      for (const { name, dir, links } of layouts) {
+        const repo = `${NS}/parent-target-${name}`;
+        const sibling = `${dir}/README.md`;
+        const target = `${dir}/setup.json`;
+        const linkedTree = (files: FixtureSnapshot["entries"] = {}) => recipeTree(undefined, { ...links, ...files });
+        const withSibling = linkedTree({ [sibling]: gitFile("only child") });
+        await insert(repo, "analyzing");
+        let revision = 0;
+        const observe = async (files: string[], snapshot: FixtureSnapshot) => {
+          const tip = String(++revision).repeat(40);
+          stubMainTree(repo, () => tip, () => snapshot);
+          await runner.repoPushed({ repo, files });
+          const saved = await row(repo);
+          const d = onboarding.parseDetail(saved.onboarding_detail);
+          const failure = d.failure?.reason;
+          return {
+            atTip: d.mainObservation?.accepted.commit === tip,
+            entry: d.mainObservation?.accepted.entry.kind,
+            state: saved.onboarding_state,
+            source: d.recipeSource,
+            recipe: d.recipe,
+            failure: failure?.includes("symbolic link") ? "unresolved link" : failure,
+          };
+        };
+        const kept = { atTip: true, source: "committed", recipe: oldRecipe };
+        const missing = { ...kept, entry: "missing", state: "needs_input", failure: undefined };
+        const broken = { ...kept, entry: "symlink", state: "failed", failure: "unresolved link" };
+        assert.deepEqual([
+          await observe([recipes.RECIPE_PATH], recipeTree(gitFile(JSON.stringify(oldRecipe)))),
+          await observe([".factory"], linkedTree()),
+          await observe([sibling], withSibling),
+          await observe([sibling], linkedTree()),
+          await observe([target], linkedTree({ [target]: gitFile(JSON.stringify(newRecipe)) })),
+          await observe([target, sibling], withSibling),
+        ], [
+          { ...missing, entry: "file" }, broken, missing, broken,
+          { ...missing, entry: "symlink", recipe: newRecipe }, { ...missing, recipe: newRecipe },
+        ], `${name}: adding and removing the last sibling changes whether the parent link is broken`);
+      }
+    } finally {
+      globalThis.fetch = originalFetch;
+      installationTokens.get = originalGet;
+      runner.onboardingRuntime.committedRecipe = readCommitted;
+    }
+  }
+
   const checkRepeatedAgentBaseline = async (first: "push" | "timer") => {
     const repo = `${NS}/repeat-agent-baseline-${first}`;
     const push = { repo, files: [recipes.RECIPE_PATH] };
