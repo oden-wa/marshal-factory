@@ -632,6 +632,8 @@ export async function requestRebuild(repo: string, reason: string) {
 const deferMainRecheck = (detail: OnboardingDetail): Change => ({ detail: { ...detail, recheckMain: true } });
 const mainWatchPaths = (row: RepoSettingsRow, detail: OnboardingDetail) =>
   detail.mainWatch?.generation === onboardingGeneration(row) ? detail.mainWatch.paths : undefined;
+const needsMainBootstrap = (row: RepoSettingsRow, detail: OnboardingDetail) =>
+  !detail.mainObservation && detail.recipe !== undefined && row.onboarding_state !== "analyzing" && detail.run?.kind !== "agent";
 const canRecheckMain = (row: RepoSettingsRow, detail: OnboardingDetail) =>
   (detail.recheckMain || mainWatchPaths(row, detail)) && !detail.run && row.onboarding_state !== "analyzing";
 
@@ -717,21 +719,38 @@ async function applyMainRead(observedRow: RepoSettingsRow, read: MainRecipeRead)
   const observed = parseDetail(observedRow.onboarding_detail);
   const reason = kind === "push" && read.push.truncated ? truncatedPushReason : recipeChangeReason;
   const dependencyReason = kind === "push" ? dependencyRebuildReason(observed.recipe, read.push) : undefined;
-  const paths = unregisteredPaths(observedRow, observed, observation.entry);
-  const baseline = observed.mainObservation?.agentBaseline;
-  const matchesBaseline = sameRecipeEntry(observation.entry, baseline);
+  const { entry } = observation;
+  const paths = unregisteredPaths(observedRow, observed, entry);
+  const bootstrap = needsMainBootstrap(observedRow, observed);
+  const watchOnly = bootstrap && (kind === "push"
+    ? !pushTouchesMain(read.push, [RECIPE_PATH, ...(entry.kind === "symlink" ? symlinkPaths(entry) : [])])
+    : !observed.recheckMain);
+  const { mainObservation } = observed;
+  const baseline = mainObservation?.agentBaseline;
+  const matchesBaseline = sameRecipeEntry(entry, baseline);
   const acceptedAgentRecipe = observed.recipeSource === "agent" && observed.recipe !== undefined &&
     observedRow.onboarding_state !== "analyzing" && observed.reviewerProbePolicy?.phase !== "pending";
   const agentBaseline = matchesBaseline && acceptedAgentRecipe && result?.ok !== true ? baseline : undefined;
   const preservesAgentRecipe = agentBaseline !== undefined && (observed.recheckMain === true || result?.ok === false);
-  const invalid = !preservesAgentRecipe && result?.ok === false ? invalidMainReason(result.error) : undefined;
+  const sameEntry = sameRecipeEntry(entry, mainObservation?.accepted.entry);
+  const compareAgentWatch = acceptedAgentRecipe && !baseline && !observed.failure && !observed.recheckMain;
+  const agentWatchChange = compareAgentWatch && !watchOnly && (bootstrap || sameEntry)
+    ? await observedPushRecipeChange(observedRow.repo, read) : "unknown";
+  const unchangedAgentWatch = compareAgentWatch && (agentWatchChange === "equal" || (sameEntry && agentWatchChange === "unknown"));
+  const sameRecipe = result?.ok === true && observed.recipeSource === "committed" && observed.recipe !== undefined &&
+    recipeHash(result.recipe) === recipeHash(observed.recipe);
+  const unchangedRecipe = sameRecipe && !observed.failure && !dependencyReason &&
+    (bootstrap || sameEntry) &&
+    (kind === "push" ? !read.push.files.some((file) => pathsTouch(RECIPE_PATH, file)) : !observed.recheckMain);
+  const keepRecipe = watchOnly || unchangedAgentWatch || preservesAgentRecipe;
+  const invalid = !keepRecipe && result?.ok === false ? invalidMainReason(result.error) : undefined;
   const updated = await update(observedRow.repo, (row, current) => {
     const unchanged = sameMainState(row, current, observedRow, observed);
     if (kind === "recheck") {
       if (!canRecheckMain(row, current) || !unchanged) return null;
     } else {
       if (current.run?.kind === "agent") {
-        return sameRecipeEntry(observation.entry, current.mainObservation?.agentBaseline) ? null : deferMainRecheck(current);
+        return watchOnly || sameRecipeEntry(entry, current.mainObservation?.agentBaseline) ? null : deferMainRecheck(current);
       }
       if (!unchanged) {
         if (!dependencyReason && observed.run?.kind === "agent" && matchesBaseline && !current.recheckMain && sameMainObservation(current, observed)) return null;
@@ -739,14 +758,16 @@ async function applyMainRead(observedRow: RepoSettingsRow, read: MainRecipeRead)
       }
     }
 
-    if (paths.length) return publishMainWatch(row, current, paths);
-    const detail = { ...current, mainWatch: undefined, recheckMain: undefined, mainObservation: { accepted: observation, ...(agentBaseline && { agentBaseline }) } };
-    if (preservesAgentRecipe) return (dependencyReason ? rebuildChange(row, detail, dependencyReason) : null) ?? { detail };
+    if (paths.length) return publishMainWatch(row, {
+      ...current, recheckMain: bootstrap && !keepRecipe && !unchangedRecipe ? true : current.recheckMain,
+    }, paths);
+    const detail = {
+      ...current, mainWatch: undefined, recheckMain: watchOnly ? current.recheckMain : undefined,
+      mainObservation: { accepted: observation, ...(agentBaseline && { agentBaseline }) },
+    };
+    if (keepRecipe) return (dependencyReason ? rebuildChange(row, detail, dependencyReason) : null) ?? { detail };
     if (result?.ok) {
-      const sameRecipe = current.recipeSource === "committed" && current.recipe !== undefined &&
-        recipeHash(result.recipe) === recipeHash(current.recipe);
-      if (sameRecipe && !current.failure && !dependencyReason && sameRecipeEntry(observation.entry, current.mainObservation?.accepted.entry) &&
-        (kind === "push" ? !read.push.files.some((file) => pathsTouch(RECIPE_PATH, file)) : !observed.recheckMain)) return { detail };
+      if (unchangedRecipe) return { detail };
       return rebuildChange(row, {
         ...detail,
         ...(!sameRecipe && { recipe: result.recipe, recipeSource: "committed" }),
@@ -765,7 +786,8 @@ async function applyMainRead(observedRow: RepoSettingsRow, read: MainRecipeRead)
   }
   const failure = updated?.onboarding_state === "failed" && updated.onboarding_detail.run?.kind !== "agent" ? invalid : undefined;
   if (failure) log("onboarding:failed", { repo: observedRow.repo, reason: failure });
-  return { kind: "settled" as const, updated, failure, preservesAgentRecipe, hasRecipeEntry: result !== null };
+  const observationOnly = !dependencyReason && (watchOnly || unchangedAgentWatch || (bootstrap && unchangedRecipe));
+  return { kind: "settled" as const, updated, failure, observationOnly, preservesAgentRecipe, hasRecipeEntry: result !== null };
 }
 
 async function readWatchedMain(initial: RepoSettingsRow, source: MainReadSource) {
@@ -777,13 +799,29 @@ async function readWatchedMain(initial: RepoSettingsRow, source: MainReadSource)
   }
 }
 
+const mainEntryAt = async (repo: RepoName, commit: string): ReturnType<typeof github.fileEntryAt> =>
+  /^0+$/.test(commit) ? { kind: "missing" } : github.fileEntryAt(repo, RECIPE_PATH, commit);
+
+async function observedPushRecipeChange(repo: string, read: MainRecipeRead): Promise<RecipeChange> {
+  if (read.kind !== "push") return "unknown";
+  const { before, after } = read.push;
+  if (!before || !after) return "unknown";
+  if (before === after) return "equal";
+  const name = githubRepoNameSchema.parse(repo);
+  const { commit, entry } = read.observation;
+  const previous = await mainEntryAt(name, before);
+  if (previous.kind === "missing-commit") return "unknown";
+  if (sameRecipeEntry(entry, previous)) return "equal";
+  if (after === commit) return "different";
+  const pushed = await mainEntryAt(name, after);
+  return pushed.kind !== "missing-commit" && sameRecipeEntry(entry, pushed) ? "different" : "unknown";
+}
+
 async function pushRecipeChange(repo: string, { before, after }: RepoPushDetail): Promise<RecipeChange> {
   if (!before || !after) return "unknown";
   if (before === after) return "equal";
   const name = githubRepoNameSchema.parse(repo);
-  const entryAt = async (commit: string): ReturnType<typeof github.fileEntryAt> =>
-    /^0+$/.test(commit) ? { kind: "missing" } : github.fileEntryAt(name, RECIPE_PATH, commit);
-  const [oldEntry, newEntry] = await Promise.all([entryAt(before), entryAt(after)]);
+  const [oldEntry, newEntry] = await Promise.all([mainEntryAt(name, before), mainEntryAt(name, after)]);
   if (newEntry.kind === "missing-commit") {
     if (await github.defaultBranchHead(name) === after) throw newEntry.error;
     return "unknown";
@@ -807,6 +845,9 @@ function sameRecipeEntry(left: MainRecipeEntry, right: MainRecipeEntry | undefin
 
 const pathsTouch = (path: string, file: string) =>
   file === path || file.startsWith(`${path}/`) || path.startsWith(`${file}/`);
+
+const pushTouchesMain = (push: RepoPushDetail, paths: readonly string[]) =>
+  push.truncated || paths.some((path) => push.files.some((file) => pathsTouch(path, file)));
 
 function observedRecipePaths(row: RepoSettingsRow, detail: OnboardingDetail) {
   const { mainObservation } = detail;
@@ -838,17 +879,19 @@ export async function repoPushed(push: RepoPushDetail) {
   const [row] = await db.select().from(repoSettings).where(sql`lower(${repoSettings.repo}) = lower(${push.repo})`);
   if (!row?.onboarding_state) return { repo: push.repo, skipped: "not onboarded" };
   const detail = parseDetail(row.onboarding_detail);
-  const needsMainCheck = push.truncated || observedRecipePaths(row, detail).some((path) =>
-    push.files.some((file) => pathsTouch(path, file)));
-  if (!needsMainCheck) {
-    if (detail.run?.kind === "agent") return { repo: row.repo, skipped: "the onboarding agent is still running" };
+  const touchesMain = pushTouchesMain(push, observedRecipePaths(row, detail));
+  const agentRunning = detail.run?.kind === "agent";
+  const legacyAgent = agentRunning && !detail.mainObservation?.agentBaseline;
+  const compareUnwatchedAgent = legacyAgent && !detail.mainObservation && Boolean(push.before && push.after);
+  if (!touchesMain && !needsMainBootstrap(row, detail) && !compareUnwatchedAgent) {
+    if (agentRunning) return { repo: row.repo, skipped: "the onboarding agent is still running" };
     const reason = dependencyRebuildReason(detail.recipe, push);
     if (!detail.recipe || !reason) return { repo: row.repo, skipped: "nothing the warm image depends on changed" };
     return requestRebuild(row.repo, reason);
   }
-  const agentRunning = detail.run?.kind === "agent";
-  if (agentRunning && !detail.mainObservation?.agentBaseline) {
-    if (await pushRecipeChange(row.repo, push) === "equal") return { repo: row.repo, skipped: "the onboarding agent is still running" };
+  if (legacyAgent) {
+    const change = await pushRecipeChange(row.repo, push);
+    if (change === "equal" || (!touchesMain && change === "unknown")) return { repo: row.repo, skipped: "the onboarding agent is still running" };
     const queued = await update(row.repo, (_row, current) => {
       if (current.run?.kind === "agent" && current.mainObservation?.agentBaseline) throw retryMainRead("the push");
       return deferMainRecheck(current);
@@ -856,17 +899,18 @@ export async function repoPushed(push: RepoPushDetail) {
     return queued ? { repo: row.repo, deferred: mainRecheckDeferred }
       : { repo: row.repo, skipped: "a newer onboarding was requested" };
   }
-  const { updated, failure } = await readWatchedMain(row, { kind: "push", push });
+  const { updated, failure, observationOnly } = await readWatchedMain(row, { kind: "push", push });
   if (!updated) return { repo: row.repo, skipped: agentRunning ? "the onboarding agent is still running" : "the main recipe no longer applies" };
   if (updated.onboarding_detail.run?.kind === "agent") return { repo: row.repo, deferred: mainRecheckDeferred };
   if (failure) return { repo: row.repo, failed: failure };
+  if (observationOnly) return { repo: row.repo, skipped: "nothing the warm image depends on changed" };
   if (!updated.onboarding_detail.recipe) return { repo: row.repo, skipped: "no recipe yet" };
   return { repo: row.repo, state: updated.onboarding_state, builds: await startBuilds() };
 }
 
 async function recheckMainRecipe(row: RepoSettingsRow) {
-  const { updated, failure, preservesAgentRecipe, hasRecipeEntry } = await readWatchedMain(row, { kind: "recheck" });
-  if (!hasRecipeEntry || preservesAgentRecipe) return;
+  const { updated, failure, observationOnly, preservesAgentRecipe, hasRecipeEntry } = await readWatchedMain(row, { kind: "recheck" });
+  if (!hasRecipeEntry || observationOnly || preservesAgentRecipe) return;
   if (!updated) return { repo: row.repo, skipped: "the main recipe no longer applies" };
   if (failure) return { repo: row.repo, failed: failure };
   return { repo: row.repo, state: updated.onboarding_state };
