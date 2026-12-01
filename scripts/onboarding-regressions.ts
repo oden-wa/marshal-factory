@@ -2803,6 +2803,83 @@ try {
     runner.onboardingRuntime.committedRecipe = readCommitted;
   }
 
+  {
+    const root = mkdtempSync(join(tmpdir(), "onb-manual-image-"));
+    const local = join(root, "setup.json");
+    const manualReads = [];
+    try {
+      writeFileSync(local, JSON.stringify(valid));
+      for (const name of ["large", "linked", "missing", "broken", "invalid", "local"]) {
+        const cli = spawnSync("bun", ["--no-env-file", "--preload", join(import.meta.dirname, "repo-image-fixture.ts"),
+          join(import.meta.dirname, "repo-image.ts"), `fixture/${name}`, ...(name === "local" ? ["--recipe", local] : [])],
+        { encoding: "utf8", timeout: 10_000 });
+        assert.ifError(cli.error);
+        manualReads.push([name, cli.status, cli.stderr.split("\n").find((line) => line.startsWith("error: ")) ?? cli.stderr.trim()]);
+      }
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+
+    const repo = `${NS}/parent-directory-recipe-link`;
+    const alias = "recipe-directory";
+    const target = "config/setup.json";
+    const moved = "new-config/setup.json";
+    const movedRecipe = { ...oldRecipe, setup: ["retargeted-setup"] };
+    const stages = [
+      { dir: "config", changed: ".factory", recipe: oldRecipe },
+      { dir: "config", changed: target },
+      { dir: "config", changed: target, recipe: newRecipe },
+      { dir: "config", changed: target },
+      { dir: "new-config", changed: alias },
+      { dir: "new-config", changed: moved, recipe: movedRecipe },
+    ];
+    const parentLinkReads = [];
+    installationTokens.get = async () => "parent-directory-fixture-token";
+    runner.onboardingRuntime.committedRecipe = readGitHubMain;
+    try {
+      await insert(repo, "needs_input", { recipe: oldRecipe, recipeSource: "committed" });
+      for (const [index, { dir, changed, recipe }] of stages.entries()) {
+        const tip = String(index + 1).repeat(40);
+        stubMainTree(repo, () => tip, () => recipeTree(undefined, {
+          ".factory": { kind: "symlink", target: alias },
+          [alias]: { kind: "symlink", target: dir },
+          ...(dir === "config" && { "config/keep.txt": gitFile("keeps the directory in Git") }),
+          ...(recipe && { [`${dir}/setup.json`]: gitFile(JSON.stringify(recipe)) }),
+        }));
+        await runner.repoPushed({ repo, files: [changed] });
+        const saved = await row(repo);
+        const d = onboarding.parseDetail(saved.onboarding_detail);
+        const failure = d.failure?.reason;
+        parentLinkReads.push([saved.onboarding_state, d.recipeSource, d.recipe?.setup, d.mainObservation?.accepted.entry.kind,
+          d.mainObservation?.accepted.commit === tip, failure?.includes("symbolic link") ? "unresolved link" : failure]);
+      }
+    } finally {
+      globalThis.fetch = originalFetch;
+      installationTokens.get = originalGet;
+      runner.onboardingRuntime.committedRecipe = readCommitted;
+    }
+
+    const noBaseImage = "error: no sandbox image is built; run bun scripts/sandbox-image.ts";
+    assert.deepEqual({ manualReads, parentLinkReads }, {
+      manualReads: [
+        ["large", 1, noBaseImage],
+        ["linked", 1, noBaseImage],
+        ["missing", 1, "error: fixture/missing has no recipe on main; pass --recipe"],
+        ["broken", 1, `error: fixture/broken's ${recipes.RECIPE_PATH} on main does not resolve to a regular file; pass --recipe`],
+        ["invalid", 1, `error: ${recipes.RECIPE_PATH} is not valid JSON.`],
+        ["local", 1, noBaseImage],
+      ],
+      parentLinkReads: [
+        ["needs_input", "committed", oldRecipe.setup, "symlink", true, undefined],
+        ["needs_input", "committed", oldRecipe.setup, "missing", true, undefined],
+        ["needs_input", "committed", newRecipe.setup, "symlink", true, undefined],
+        ["needs_input", "committed", newRecipe.setup, "missing", true, undefined],
+        ["failed", "committed", newRecipe.setup, "symlink", true, "unresolved link"],
+        ["needs_input", "committed", movedRecipe.setup, "symlink", true, undefined],
+      ],
+    }, "manual builds use the pinned Git reader and parent link deletions keep watching the saved recipe");
+  }
+
   const checkRepeatedAgentBaseline = async (first: "push" | "timer") => {
     const repo = `${NS}/repeat-agent-baseline-${first}`;
     const push = { repo, files: [recipes.RECIPE_PATH] };
