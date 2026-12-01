@@ -111,6 +111,7 @@ type MainRecipe = { observation: MainRecipeObservation & { commit: string }; res
 type MainReadSource = { kind: "push"; push: RepoPushDetail } | { kind: "recheck" };
 type MainRecipeRead = MainRecipe & MainReadSource;
 type StartedRun = OnboardingRun & { sandboxId: string };
+type PlannedBuild = StartedRun & { kind: "build"; buildInput: NonNullable<OnboardingRun["buildInput"]> };
 const hasSandbox = (run: OnboardingRun): run is StartedRun => run.sandboxId !== undefined;
 const onboardingGeneration = (row: OnboardingRequest, detail = parseDetail(row.onboarding_detail)) =>
   detail.requestId ?? row.onboarding_started_at?.getTime() ?? null;
@@ -177,13 +178,6 @@ async function stopSandbox(repo: string, run: StartedRun) {
   await terminateSandbox(run.sandboxId);
 }
 
-/** Ends the run's sandbox, handing an agent's login back to its slot first, and clears the run. */
-async function endRun(request: OnboardingRequest, run: StartedRun) {
-  const { repo } = request;
-  await stopSandbox(repo, run);
-  await update(repo, (_row, detail) => (detail.run?.sandboxId === run.sandboxId ? { detail: { ...detail, run: undefined } } : null), request);
-}
-
 const baseOf = (image: SandboxImage): BaseImage => ({ versions: builtVersions(image), builtAt: image.builtAt });
 
 /** The base image when this runner can start onboarding sandboxes from it, else why not. */
@@ -215,17 +209,18 @@ async function onboardingSandbox(repo: string, kind: OnboardingRun["kind"], imag
   return { sandboxId: sandbox.sandboxId, host: modalHost(sandbox.sandboxId), machine: machine.id };
 }
 
-/** Records the run on the row unless another one is there; false means the sandbox must go. */
-async function claimBuild(observedRow: RepoSettingsRow, run: StartedRun) {
+async function claimBuild(observedRow: RepoSettingsRow, run: PlannedBuild) {
   const observed = parseDetail(observedRow.onboarding_detail);
   const claimed = await update(observedRow.repo, (row, detail) => {
+    if (!row.enabled || (row.onboarding_state !== "building" && row.onboarding_state !== "rebuilding") || detail.missingSecrets?.length) return null;
     if (detail.run || detail.recheckMain || mainWatchPaths(row, detail) || !sameMainObservation(detail, observed) ||
-      detail.recipeSource !== observed.recipeSource || !isDeepStrictEqual(detail.recipe, observed.recipe)) return null;
+      detail.recipeSource !== observed.recipeSource || !isDeepStrictEqual(detail.recipe, run.buildInput.recipe)) return null;
+    const checks = detail.recipeSource === "committed" && detail.image?.recipeHash !== recipeHash(run.buildInput.recipe);
     // A build takes on the wanted rebuild, so one wanted while it runs is a new one.
-    const taken = detail.rebuild ? { ...run, reason: detail.rebuild.reason } : run;
+    const taken = { ...run, checks, ...(detail.rebuild && { reason: detail.rebuild.reason }) };
     return { detail: { ...detail, run: taken, failure: undefined, rebuild: undefined } };
   }, observedRow);
-  return claimed !== null;
+  return claimed?.onboarding_detail.run?.checks;
 }
 
 const secretsFor = (repo: string, detail: OnboardingDetail) => ((detail.secretsSet ?? []).length > 0 ? [modalSecretName(repo)] : []);
@@ -571,78 +566,93 @@ export async function finishImageBuild(host: JobHost, sandboxId: string, recipe:
 
 async function startBuild(row: RepoSettingsRow, image: SandboxImage) {
   const detail = parseDetail(row.onboarding_detail);
-  const recipe = detail.recipe!;
-  const hash = recipeHash(recipe);
-  // A committed recipe's checks run once per recipe; an agent's recipe was checked by the agent.
-  const checks = detail.recipeSource === "committed" && detail.image?.recipeHash !== hash;
+  const recipe = detail.recipe;
+  if (!recipe) return undefined;
+  const buildInput = { recipe, base: baseOf(image) };
   const created = await onboardingSandbox(row.repo, "build", image.imageId, secretsFor(row.repo, detail));
   const now = onboardingRuntime.now().toISOString();
-  const run: StartedRun = { kind: "build", machine: created.machine, sandboxId: created.sandboxId, startedAt: now, tokenAt: now, checks };
-  if (!(await claimBuild(row, run))) {
+  const run: PlannedBuild = {
+    kind: "build", machine: created.machine, sandboxId: created.sandboxId, startedAt: now, tokenAt: now,
+    buildInput,
+  };
+  const checks = await claimBuild(row, run);
+  if (checks === undefined) {
     await terminateSandbox(created.sandboxId);
     return undefined;
   }
   try {
-    await startImageBuild(created.host, { repo: row.repo, recipe, githubToken: await sandboxRuntime.githubToken(row.repo as RepoName), checks });
+    await startImageBuild(created.host, { repo: row.repo, recipe: run.buildInput.recipe, githubToken: await sandboxRuntime.githubToken(row.repo as RepoName), checks });
     log("onboarding:build-started", { repo: row.repo, sandbox: created.sandboxId, checks });
     return { repo: row.repo, build: created.sandboxId };
   } catch (error) {
-    await endRun(row, run);
-    return fail(row.repo, `The image build could not start: ${message(error)}`, undefined, row);
+    return stopBuild(row, run, `The image build could not start: ${message(error)}`);
   }
 }
 
+function settleBuild(row: RepoSettingsRow, run: StartedRun, change: Parameters<typeof update>[1]) {
+  return update(row.repo, (current, detail) =>
+    detail.run?.kind === "build" && detail.run.sandboxId === run.sandboxId ? change(current, detail) : null, row);
+}
+
+function queueLatestBuild(recipe: Recipe, detail: OnboardingDetail): Change {
+  const { state, missingSecrets } = afterRecipe(recipe, detail);
+  return { state, detail: { ...detail, run: undefined, failure: undefined, missingSecrets } };
+}
+
+async function stopBuild(row: RepoSettingsRow, run: StartedRun, reason: string, logText?: string) {
+  await terminateSandbox(run.sandboxId);
+  const settled = await settleBuild(row, run, (current, detail) => detail.recipe && (!run.buildInput || detail.rebuild)
+    ? queueLatestBuild(detail.recipe, detail)
+    : failedChange(current.onboarding_state, detail, reason, logText));
+  if (!settled) return { repo: row.repo, skipped: "the build is no longer current" };
+  if (settled.onboarding_state !== "failed") return { repo: row.repo, state: settled.onboarding_state };
+  log("onboarding:failed", { repo: row.repo, reason });
+  return { repo: row.repo, failed: reason };
+}
+
 async function advanceBuild(row: RepoSettingsRow, run: StartedRun) {
+  if (!run.buildInput) return stopBuild(row, run, "The image build's recipe was not recorded. Retry onboarding.");
+  const { recipe, base } = run.buildInput;
   const host = modalHost(run.sandboxId);
   const detail = parseDetail(row.onboarding_detail);
-  const recipe = detail.recipe!;
   let status: BuildStatus;
   try {
     status = await imageBuildStatus(host);
   } catch (error) {
     if (!(error instanceof HostGoneError)) throw error;
-    await update(row.repo, (_r, d) => (d.run?.sandboxId === run.sandboxId ? { detail: { ...d, run: undefined } } : null), row);
-    return fail(row.repo, "The image build's sandbox is gone; it may have hit its time limit.", undefined, row);
+    return stopBuild(row, run, "The image build's sandbox is gone; it may have hit its time limit.");
   }
   if (!status.done) {
     if (overdue(run, BUILD_GIVE_UP_MS)) {
-      await endRun(row, run);
-    return fail(row.repo, `The image build was still running after ${BUILD_GIVE_UP_MS / 60_000} minutes, so the factory stopped it.`, undefined, row);
+      return stopBuild(row, run, `The image build was still running after ${BUILD_GIVE_UP_MS / 60_000} minutes, so the factory stopped it.`);
     }
     await refreshToken(row, run, host);
     return undefined;
   }
-  const envNames = (recipe.env ?? []).map((e) => e.name);
   if (status.code !== 0) {
-    await endRun(row, run);
-    return fail(row.repo, `The image build failed: ${BUILD_EXIT[status.code] ?? `the build script exited ${status.code}`}.`, redact(status.log, envNames), row);
+    const envNames = [...(detail.secretsSet ?? []), ...(recipe.env ?? []).map((e) => e.name)];
+    return stopBuild(row, run, `The image build failed: ${BUILD_EXIT[status.code] ?? `the build script exited ${status.code}`}.`, redact(status.log, envNames));
   }
-  const base = sandboxRuntime.image();
   const finished = await finishImageBuild(host, run.sandboxId, recipe, Boolean(run.checks));
   const previous = detail.image?.id;
   const builtAt = onboardingRuntime.now().toISOString();
-  const recorded = await update(row.repo, (_r, d) =>
-    d.run?.sandboxId !== run.sandboxId
-      ? null
-      : {
-          state: d.rebuild ? "rebuilding" : "ready",
-          detail: {
-            ...d,
-            run: undefined,
-            failure: undefined,
-            ...(finished.checks && { checks: finished.checks }),
-            image: {
-              id: finished.imageId,
-              builtAt,
-              commit: finished.commit,
-              base: base ? baseOf(base) : { versions: {}, builtAt: "" },
-              recipeHash: recipeHash(recipe),
-              warmKeyHash: finished.warmKeyHash,
-            },
-          },
-        },
-    row,
-  );
+  const recorded = await settleBuild(row, run, (_current, d) => {
+    const next = {
+      ...d,
+      run: undefined,
+      failure: undefined,
+      ...(finished.checks && { checks: finished.checks }),
+      image: {
+        id: finished.imageId,
+        builtAt,
+        commit: finished.commit,
+        base,
+        recipeHash: recipeHash(recipe),
+        warmKeyHash: finished.warmKeyHash,
+      },
+    };
+    return next.rebuild && next.recipe ? queueLatestBuild(next.recipe, next) : { state: "ready", detail: next };
+  });
   await terminateSandbox(run.sandboxId);
   if (!recorded) {
     await deleteSnapshot(finished.imageId);

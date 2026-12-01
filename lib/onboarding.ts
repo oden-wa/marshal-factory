@@ -60,6 +60,7 @@ export const runSchema = z.object({
   tokenAt: z.string().optional(),
   /** A build of a committed recipe also runs its checks. */
   checks: z.boolean().optional(),
+  buildInput: z.object({ recipe: recipeSchema, base: baseSchema }).optional(),
   /** Why a build runs: the rebuild it took on. */
   reason: z.string().optional(),
 });
