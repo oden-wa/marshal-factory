@@ -2582,6 +2582,56 @@ try {
       ["needs_input", newRecipe, "committed"], "GitHub serves a symlink resolved to a regular file as file contents");
   };
 
+  const checkNulRecipeLinks = async () => {
+    const nestedPath = "aliases/setup.json";
+    const recipePath = "config/setup.json";
+    const outer = { kind: "symlink", sha: "a".repeat(40), target: `../${nestedPath}` } satisfies FixtureEntry;
+    const invalid = { kind: "symlink", sha: "b".repeat(40), target: `../${recipePath}\0ignored` } satisfies FixtureEntry;
+    const repaired = { kind: "symlink", sha: "c".repeat(40), target: `../${recipePath}` } satisfies FixtureEntry;
+    const recipeBlob = { kind: "file", sha: "d".repeat(40), text: JSON.stringify(newRecipe) } satisfies FixtureEntry;
+    for (const variant of ["direct", "nested"]) {
+      const nested = variant === "nested";
+      const repo = `${NS}/nul-recipe-link-${variant}`;
+      const push = { repo, files: [nested ? nestedPath : recipes.RECIPE_PATH] };
+      let tip = partialBefore;
+      let tree = nested ? recipeTree(outer, { [nestedPath]: invalid }) : recipeTree(invalid);
+      stubMainTree(repo, () => tip, () => tree);
+      await insert(repo, "analyzing");
+      assert.deepEqual(await runner.onboardRepo(repo), { repo, agent: "thread-onb" }, `${variant}: an invalid link starts a repair agent`);
+      const { mainObservation, run } = await detail(repo);
+      const observed = nested ? { ...outer, paths: [nestedPath] }
+        : { kind: "symlink", sha: invalid.sha, target: null, paths: [] };
+      assert.equal(mainObservation?.accepted.commit, partialBefore);
+      assert.deepEqual(mainObservation?.accepted.entry, observed);
+      assert.deepEqual(mainObservation?.agentBaseline, observed);
+      assert.equal(run?.kind, "agent");
+      const prompt = sandboxOf(run?.sandboxId).execs.find((e) => e.argv.slice(0, 3).join(" ") === "t3 thread start")?.input ?? "";
+      assert.match(prompt, /symbolic link.*Fix it in your recipe/i);
+      assert.deepEqual(await runner.repoPushed(push), { repo, skipped: "the onboarding agent is still running" });
+      if (!nested) {
+        tip = partialAfter;
+        tree = recipeTree({ ...invalid, sha: "e".repeat(40), target: `${invalid.target}-changed` });
+        assert.ok("deferred" in await runner.repoPushed(push), "a different invalid blob still changes the observation");
+      }
+
+      tip = currentTip;
+      tree = recipeTree(nested ? outer : repaired, { ...(nested && { [nestedPath]: repaired }), [recipePath]: recipeBlob });
+      assert.ok("deferred" in await runner.repoPushed(push), "a change at the invalid link path schedules a recheck");
+      const waiting = await detail(repo);
+      assert.deepEqual([waiting.run, waiting.recheckMain], [run, true]);
+      await completeAgent(repo, { failed: "no recipe" });
+      await runner.advanceOnboarding({ only: [repo] });
+      const saved = await row(repo);
+      const settled = onboarding.parseDetail(saved.onboarding_detail);
+      assert.deepEqual([saved.onboarding_state, settled.recipe, settled.recipeSource, settled.failure, settled.recheckMain],
+        ["needs_input", newRecipe, "committed", undefined, undefined], `${variant}: the repaired link is accepted`);
+      assert.equal(settled.mainObservation?.accepted.commit, currentTip);
+      assert.deepEqual(settled.mainObservation?.accepted.entry, {
+        ...(nested ? outer : repaired), paths: nested ? [nestedPath, recipePath] : [recipePath], resolvedSha: recipeBlob.sha,
+      });
+    }
+  };
+
   const checkNestedRecipePushes = async (agentRunning: boolean) => {
     const repo = `${NS}/nested-recipe-push-${agentRunning}`;
     const childPush = { repo, files: [`${recipes.RECIPE_PATH}/part`] };
@@ -2628,6 +2678,7 @@ try {
   runner.onboardingRuntime.committedRecipe = readGitHubMain;
   try {
     await checkMainSymlink();
+    await checkNulRecipeLinks();
     await checkNestedRecipePushes(true);
     await checkNestedRecipePushes(false);
   } finally {
