@@ -17,6 +17,7 @@ import {
   modalSecretName,
   parseDetail,
   type BaseImage,
+  type MainRecipeEntry,
   type MainRecipeObservation,
   type OnboardingDetail,
   type OnboardingRun,
@@ -104,7 +105,7 @@ type RecipeAcceptance =
   | { source: "committed"; observed: RepoSettingsRow; main: MainRecipeObservation }
   | { source: "agent"; request: OnboardingRequest & { agentSandboxId: string }; extra: Pick<OnboardingDetail, "recipePr" | "reviewerProbe" | "checks" | "summary"> };
 type RecipeChange = "equal" | "different" | "unknown";
-type MainRecipe = { observation: MainRecipeObservation; result: ReturnType<typeof parseRecipe> | null };
+type MainRecipe = { observation: MainRecipeObservation & { commit: string }; result: ReturnType<typeof parseRecipe> | null };
 type MainRecipeRead = MainRecipe & ({ kind: "push"; push: RepoPushDetail } | { kind: "recheck" });
 type StartedRun = OnboardingRun & { sandboxId: string };
 const hasSandbox = (run: OnboardingRun): run is StartedRun => run.sandboxId !== undefined;
@@ -238,7 +239,7 @@ async function claimSlot(request: RepoSettingsRow, main: MainRecipeObservation, 
         return { state: "analyzing", detail: {
           ...detail, run, failure: undefined,
           mainObservation: { accepted, agentBaseline: main.entry },
-          recheckMain: isDeepStrictEqual(accepted.entry, main.entry) ? detail.recheckMain : true,
+          recheckMain: sameRecipeEntry(accepted.entry, main.entry) ? detail.recheckMain : true,
         } };
       }, request);
       return claimed ? run : "taken";
@@ -336,7 +337,7 @@ export async function onboardRepo(repo: string) {
   return startAgent(observed, observation, result?.error);
 }
 
-async function startAgent(request: RepoSettingsRow, main: MainRecipeObservation, committedError: string | undefined) {
+async function startAgent(request: RepoSettingsRow, main: MainRecipe["observation"], committedError: string | undefined) {
   const { repo } = request;
   const base = launchable();
   if ("problem" in base) {
@@ -358,7 +359,9 @@ async function startAgent(request: RepoSettingsRow, main: MainRecipeObservation,
       await clearLeasing(repo, leasing);
       throw error;
     });
-    return created ? await runAgent(request, created.run, created.host, committedError) : { repo, skipped: "another run started" };
+    return created
+      ? await runAgent(request, created.run, created.host, { commit: main.commit, committedError })
+      : { repo, skipped: "another run started" };
   } finally {
     starting.delete(repo);
   }
@@ -376,7 +379,7 @@ async function agentSandbox(repo: string, leasing: OnboardingRun, image: Sandbox
   return { run, host: created.host };
 }
 
-async function runAgent(request: OnboardingRequest, run: StartedRun, host: JobHost, committedError: string | undefined) {
+async function runAgent(request: OnboardingRequest, run: StartedRun, host: JobHost, { commit, committedError }: { commit: string; committedError?: string }) {
   const { repo } = request;
   const limits = config.factory.sandbox;
   const slot = run.slot!;
@@ -387,10 +390,11 @@ async function runAgent(request: OnboardingRequest, run: StartedRun, host: JobHo
     const [row] = await db.select().from(repoSettings).where(eq(repoSettings.repo, repo));
     const detail = parseDetail(row?.onboarding_detail);
     const githubToken = await sandboxRuntime.githubToken(repo as RepoName);
-    const setup = { repo, choice, hasClaude: Boolean(claudeToken), codex: { slot, auth: sandboxRuntime.slotAuth(slot) }, githubToken, ingest: null };
+    const checkout = { commit, branch: `factory/onboarding-base-${randomUUID()}` };
+    const setup = { repo, choice, hasClaude: Boolean(claudeToken), codex: { slot, auth: sandboxRuntime.slotAuth(slot) }, githubToken, ingest: null, checkout };
     const outcome = await setupSandbox(host, setup, limits.codexModel);
     await host.run("mkdir", ["-p", BUILD_DIR], { timeoutMs: 30_000 });
-    const threadId = await startThread(host, REPO_DIR, ONBOARDING_BRANCH, `Onboard ${repo}`, agentMessage(repo, detail, committedError), outcome.choice);
+    const threadId = await startThread(host, REPO_DIR, ONBOARDING_BRANCH, `Onboard ${repo}`, agentMessage(repo, detail, committedError), outcome.choice, checkout.branch);
     await update(repo, (_r, d) => (d.run?.sandboxId === run.sandboxId ? { detail: { ...d, run: { ...run, threadId } } } : null));
     log("onboarding:agent-started", { repo, sandbox: run.sandboxId, threadId, harness: outcome.choice });
     return { repo, agent: threadId };
@@ -617,17 +621,26 @@ function rebuildChange(row: RepoSettingsRow, detail: OnboardingDetail, reason: s
 }
 
 async function readMainRecipe(repo: string): Promise<MainRecipe> {
-  const entry = await onboardingRuntime.committedRecipe(repo);
+  const { commit, ...entry } = await onboardingRuntime.committedRecipe(repo);
   const id = randomUUID();
+  const read = (entry: MainRecipeEntry, result: MainRecipe["result"]): MainRecipe => ({ observation: { id, commit, entry }, result });
   switch (entry.kind) {
-    case "file":
-      return { observation: { id, entry: { kind: "file", sha: entry.sha } }, result: parseRecipe(entry.text) };
+    case "file": {
+      const { text, ...file } = entry;
+      return read(file, parseRecipe(text));
+    }
     case "missing":
-      return { observation: { id, entry }, result: null };
+      return read(entry, null);
     case "directory":
-      return { observation: { id, entry }, result: { ok: false, error: `${RECIPE_PATH} is a directory.` } };
-    case "symlink":
-      return { observation: { id, entry }, result: { ok: false, error: `${RECIPE_PATH} is a symbolic link GitHub could not resolve to file contents.` } };
+      return read(entry, { ok: false, error: `${RECIPE_PATH} is a directory.` });
+    case "submodule":
+      return read(entry, { ok: false, error: `${RECIPE_PATH} is a submodule. Replace it with a recipe file in this repository.` });
+    case "symlink": {
+      const { text, ...link } = entry;
+      return read(link, text === undefined
+        ? { ok: false, error: `${RECIPE_PATH} is a symbolic link that does not resolve to a regular file in this repository. Fix the target or replace the link with a recipe file.` }
+        : parseRecipe(text));
+    }
   }
 }
 
@@ -646,7 +659,7 @@ async function applyMainRead(observedRow: RepoSettingsRow, read: MainRecipeRead)
   const reason = kind === "push" && read.push.truncated ? truncatedPushReason : recipeChangeReason;
   const dependencyReason = kind === "push" ? dependencyRebuildReason(observed.recipe, read.push) : undefined;
   const baseline = observed.mainObservation?.agentBaseline;
-  const matchesBaseline = isDeepStrictEqual(observation.entry, baseline);
+  const matchesBaseline = sameRecipeEntry(observation.entry, baseline);
   const acceptedAgentRecipe = observed.recipeSource === "agent" && observed.recipe !== undefined &&
     observedRow.onboarding_state !== "analyzing" && observed.reviewerProbePolicy?.phase !== "pending";
   const agentBaseline = matchesBaseline && acceptedAgentRecipe && result?.ok !== true ? baseline : undefined;
@@ -658,7 +671,7 @@ async function applyMainRead(observedRow: RepoSettingsRow, read: MainRecipeRead)
       if (!canRecheckMain(row, current) || !unchanged) return null;
     } else {
       if (current.run?.kind === "agent") {
-        return isDeepStrictEqual(observation.entry, current.mainObservation?.agentBaseline) ? null : deferMainRecheck(current);
+        return sameRecipeEntry(observation.entry, current.mainObservation?.agentBaseline) ? null : deferMainRecheck(current);
       }
       if (!unchanged) {
         if (!dependencyReason && observed.run?.kind === "agent" && matchesBaseline && !current.recheckMain && sameMainObservation(current, observed)) return null;
@@ -701,16 +714,26 @@ async function pushRecipeChange(repo: string, { before, after }: RepoPushDetail)
     return "unknown";
   }
   if (oldEntry.kind === "missing-commit") return "unknown";
-  return isDeepStrictEqual(oldEntry, newEntry) ? "equal" : "different";
+  return sameRecipeEntry(oldEntry, newEntry) ? "equal" : "different";
+}
+
+function symlinkPaths(entry: Extract<MainRecipeEntry, { kind: "symlink" }>) {
+  if (entry.paths) return entry.paths;
+  if (!entry.target || entry.target.includes("\0") || posix.isAbsolute(entry.target)) return [];
+  const path = posix.join(posix.dirname(RECIPE_PATH), entry.target).replace(/\/$/, "");
+  return path === "." || path === ".." || path.startsWith("../") ? [] : [path];
+}
+
+function sameRecipeEntry(left: MainRecipeEntry, right: MainRecipeEntry | undefined) {
+  if (left.kind !== "symlink" || right?.kind !== "symlink") return isDeepStrictEqual(left, right);
+  return left.sha === right.sha && left.target === right.target && left.resolvedSha === right.resolvedSha &&
+    isDeepStrictEqual(symlinkPaths(left), symlinkPaths(right));
 }
 
 function observedRecipePaths({ mainObservation }: OnboardingDetail) {
   const paths = [RECIPE_PATH];
   for (const entry of [mainObservation?.accepted.entry, mainObservation?.agentBaseline]) {
-    if (entry?.kind !== "symlink" || posix.isAbsolute(entry.target)) continue;
-    const path = posix.join(posix.dirname(RECIPE_PATH), entry.target).replace(/\/$/, "");
-    if (path === "." || path === ".." || path.startsWith("../")) continue;
-    paths.push(path);
+    if (entry?.kind === "symlink") paths.push(...symlinkPaths(entry));
   }
   return paths;
 }
@@ -724,7 +747,7 @@ export async function repoPushed(push: RepoPushDetail) {
   if (!row?.onboarding_state) return { repo: push.repo, skipped: "not onboarded" };
   const detail = parseDetail(row.onboarding_detail);
   const needsMainCheck = push.truncated || observedRecipePaths(detail).some((path) =>
-    push.files.some((file) => file === path || file.startsWith(`${path}/`)));
+    push.files.some((file) => file === path || file.startsWith(`${path}/`) || path.startsWith(`${file}/`)));
   if (!needsMainCheck) {
     if (detail.run?.kind === "agent") return { repo: row.repo, skipped: "the onboarding agent is still running" };
     const reason = dependencyRebuildReason(detail.recipe, push);

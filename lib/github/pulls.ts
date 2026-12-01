@@ -1,6 +1,8 @@
+import { posix } from "node:path";
 import { z } from "zod";
 import type { ReviewComment } from "../inbox";
 import { DEFAULT_NO_CI_GRACE_MS, type ChangedFile, type CheckState, type MergeMethod } from "../merge-decision";
+import type { MainRecipeEntry } from "../onboarding";
 import { REVIEWERS, type Reviewer, type ReviewerReport, type ReviewFinding, type ReviewRun, type Severity } from "../reviewers";
 import { GITHUB_API, GitHubError, githubRequest, installationTokens, type RepoName, type TokenSource } from "./app";
 
@@ -29,9 +31,14 @@ export type MergeCandidate = {
 };
 export type RepoMerging = { method: MergeMethod; canPush: boolean };
 export type CommentWrite = "created" | "updated" | "unchanged";
-type NonFileEntry = { kind: "directory" } | { kind: "missing" } | { kind: "symlink"; sha: string; target: string };
-type FileEntry = { kind: "file"; sha: string };
-type FileEntryLookup = FileEntry | NonFileEntry | { kind: "missing-commit"; error: GitHubError };
+type FileEntry = Extract<MainRecipeEntry, { kind: "file" }>;
+type SymlinkEntry = Extract<MainRecipeEntry, { kind: "symlink" }>;
+type FileEntryLookup = MainRecipeEntry | { kind: "missing-commit"; error: GitHubError };
+type PinnedFile = { commit: string } & (
+  | Exclude<MainRecipeEntry, FileEntry | SymlinkEntry>
+  | (FileEntry & { text: string })
+  | (SymlinkEntry & { text?: string })
+);
 
 const PULL_URL = /^https:\/\/github\.com\/([^/]+\/[^/]+)\/pull\/(\d+)(?:[/?#].*)?$/;
 
@@ -63,13 +70,15 @@ const fileSchema = z.object({
   additions: z.number(),
   deletions: z.number(),
 });
-const shaSchema = z.object({ sha: z.string().min(1) });
-const contentsEntrySchema = z.union([
-  z.array(shaSchema.extend({ name: z.string().min(1), type: z.string().min(1) })),
-  shaSchema.extend({ type: z.literal("file").optional() }),
-  shaSchema.extend({ type: z.literal("symlink"), target: z.string().min(1) }),
-]);
-const fileBodySchema = z.object({ content: z.string(), encoding: z.literal("base64") });
+const shaSchema = z.object({ sha: z.string().regex(/^[a-f0-9]{40}$/) });
+const gitCommitSchema = shaSchema.extend({ tree: shaSchema });
+const gitTreeSchema = z.object({
+  tree: z.array(shaSchema.extend({ path: z.string().min(1), mode: z.string() })),
+  truncated: z.boolean(),
+});
+const gitModeSchema = z.enum(["100644", "100755", "040000", "120000", "160000"]);
+const gitBlobSchema = z.object({ content: z.string(), encoding: z.literal("base64") });
+const LINUX_SYMLINK_HOPS = 40;
 
 const checkRunSchema = z.object({
   name: z.string(),
@@ -332,24 +341,86 @@ export function pullsClient({ api, tokens }: { api: string; tokens: TokenSource 
     return z.object({ commit: shaSchema }).parse(json).commit.sha;
   }
 
-  async function contentsAt(repo: RepoName, path: string, commit: string): Promise<Exclude<FileEntryLookup, FileEntry> | (FileEntry & { json: unknown })> {
-    const ref = encodeURIComponent(commit);
-    const { status, json } = await request(repo, "GET", `/repos/${repo}/contents/${path}?ref=${ref}`, { allow: [404] });
-    if (status !== 404) {
-      const entry = contentsEntrySchema.parse(json);
-      if (Array.isArray(entry)) return { kind: "directory" };
-      if (entry.type === "symlink") return { kind: "symlink", sha: entry.sha, target: entry.target };
-      return { kind: "file", sha: entry.sha, json };
-    }
-    const commitPath = `/repos/${repo}/git/commits/${ref}`;
+  async function blobText(repo: RepoName, sha: string) {
+    const { json } = await request(repo, "GET", `/repos/${repo}/git/blobs/${sha}`);
+    return Buffer.from(gitBlobSchema.parse(json).content, "base64").toString("utf8");
+  }
+
+  async function fileEntryAt(repo: RepoName, path: string, commit: string): Promise<FileEntryLookup> {
+    const commitPath = `/repos/${repo}/git/commits/${encodeURIComponent(commit)}`;
     const revision = await request(repo, "GET", commitPath, { allow: [404] });
     if (revision.status === 404) {
       const message = messageOf(revision.json);
       const error = new GitHubError(`GitHub GET ${commitPath} answered 404${message ? `: ${message}` : ""}`, 404);
       return { kind: "missing-commit", error };
     }
-    shaSchema.parse(revision.json);
-    return { kind: "missing" };
+    const { sha, tree: root } = gitCommitSchema.parse(revision.json);
+    if (sha !== commit) throw new Error(`GitHub returned commit ${sha} for ${commit} while reading ${path}`);
+    const trees = new Map<string, z.infer<typeof gitTreeSchema>["tree"]>();
+    async function treeAt(sha: string) {
+      const cached = trees.get(sha);
+      if (cached) return cached;
+      const { json } = await request(repo, "GET", `/repos/${repo}/git/trees/${sha}`);
+      const { tree, truncated } = gitTreeSchema.parse(json);
+      if (truncated) throw new Error(`GitHub truncated tree ${sha} while reading ${path} at ${commit}`);
+      trees.set(sha, tree);
+      return tree;
+    }
+
+    let dir = { path: "", sha: root.sha };
+    const parents: (typeof dir)[] = [];
+    const targets = new Map<string, string>();
+    const paths = new Set<string>();
+    let parts = path.split("/");
+    let next = 0;
+    let link: Pick<SymlinkEntry, "sha" | "target"> | undefined;
+    let hops = 0;
+    const watch = (name: string) => {
+      if (name && name !== path) paths.add(name);
+    };
+    function finish(entry: Exclude<MainRecipeEntry, SymlinkEntry>, dependency = ""): MainRecipeEntry {
+      if (!link) return entry;
+      watch(dependency);
+      return {
+        kind: "symlink", ...link, paths: [...paths],
+        ...(entry.kind === "file" && { resolvedSha: entry.sha }),
+      };
+    }
+    while (next < parts.length) {
+      const part = parts[next++];
+      if (!part || part === ".") continue;
+      if (part === "..") {
+        const parent = parents.pop();
+        if (!parent) return finish({ kind: "missing" });
+        dir = parent;
+        continue;
+      }
+      const name = dir.path ? `${dir.path}/${part}` : part;
+      const item = (await treeAt(dir.sha)).find((entry) => entry.path === part);
+      const mode = item && gitModeSchema.parse(item.mode);
+      if (item && mode === "120000") {
+        watch(name);
+        if (++hops > LINUX_SYMLINK_HOPS) return finish({ kind: "missing" });
+        const target = targets.get(item.sha) ?? await blobText(repo, item.sha);
+        targets.set(item.sha, target);
+        link ??= { sha: item.sha, target };
+        if (!target || target.includes("\0") || posix.isAbsolute(target)) return finish({ kind: "missing" });
+        parts = [...target.split("/"), ...parts.slice(next)];
+        next = 0;
+        continue;
+      }
+      if (item && mode === "040000") {
+        parents.push(dir);
+        dir = { path: name, sha: item.sha };
+        continue;
+      }
+      if (item && mode === "160000") return finish({ kind: "submodule", sha: item.sha }, name);
+      if (item && next === parts.length) return finish({ kind: "file", sha: item.sha }, name);
+      const rest = parts.slice(next);
+      const dependency = rest.includes("..") ? name : posix.normalize([name, ...rest].join("/")).replace(/\/$/, "");
+      return finish({ kind: "missing" }, dependency);
+    }
+    return finish({ kind: "directory" }, dir.path);
   }
 
   /** Pages a commit list until it holds `total_count` items; `complete` is false when it never got there. */
@@ -518,16 +589,15 @@ export function pullsClient({ api, tokens }: { api: string; tokens: TokenSource 
 
     defaultBranchHead,
 
-    async fileEntryAt(repo: RepoName, path: string, commit: string): Promise<FileEntryLookup> {
-      const entry = await contentsAt(repo, path, commit);
-      return entry.kind === "file" ? { kind: "file", sha: entry.sha } : entry;
-    },
+    fileEntryAt,
 
-    async defaultBranchFile(repo: RepoName, path: string): Promise<NonFileEntry | (FileEntry & { text: string })> {
-      const entry = await contentsAt(repo, path, await defaultBranchHead(repo));
+    async defaultBranchFile(repo: RepoName, path: string): Promise<PinnedFile> {
+      const commit = await defaultBranchHead(repo);
+      const entry = await fileEntryAt(repo, path, commit);
       if (entry.kind === "missing-commit") throw entry.error;
-      if (entry.kind !== "file") return entry;
-      return { kind: "file", sha: entry.sha, text: Buffer.from(fileBodySchema.parse(entry.json).content, "base64").toString("utf8") };
+      if (entry.kind === "file") return { ...entry, commit, text: await blobText(repo, entry.sha) };
+      if (entry.kind === "symlink" && entry.resolvedSha) return { ...entry, commit, text: await blobText(repo, entry.resolvedSha) };
+      return { ...entry, commit };
     },
 
     async pullFiles(url: string): Promise<ChangedFile[]> {

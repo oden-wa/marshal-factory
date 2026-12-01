@@ -202,6 +202,7 @@ export type SandboxSetup = {
   job?: { key: string; attempt: number };
   /** Set when the sandbox starts from the repo's warm image, which has the repo at REPO_DIR already. */
   warm?: { setup: readonly string[] };
+  checkout?: { commit: string; branch: string };
 };
 
 const WARM_SETUP_TIMEOUT_MS = 180_000;
@@ -253,7 +254,11 @@ export async function setupSandbox(host: JobHost, setup: SandboxSetup, codexMode
   if (setup.ingest !== null) await writeSecretFile(host, INGEST_CONFIG_PATH, setup.ingest);
   await writeGithubToken(host, setup.githubToken);
   if (setup.warm) await refreshWarmCheckout(host, setup.repo, setup.warm.setup);
-  else await host.run("git", ["clone", "--quiet", `https://github.com/${setup.repo}.git`, REPO_DIR], { timeoutMs: 300_000 });
+  else {
+    const { checkout } = setup;
+    await host.run("git", ["clone", "--quiet", ...(checkout ? ["--no-checkout"] : []), `https://github.com/${setup.repo}.git`, REPO_DIR], { timeoutMs: 300_000 });
+    if (checkout) await host.run("git", ["-C", REPO_DIR, "checkout", "--quiet", "--no-track", "-b", checkout.branch, checkout.commit], { timeoutMs: 60_000 });
+  }
   await wire(host);
   if (!(await pstackEnabled(host))) sandboxRuntime.log("sandbox:no-pstack", { repo: setup.repo, plugin: PSTACK_PLUGIN });
   await startT3(host);
@@ -261,11 +266,6 @@ export async function setupSandbox(host: JobHost, setup: SandboxSetup, codexMode
   return { choice, ...(fallback && { fallback }) };
 }
 
-/**
- * T3 cuts each thread's worktree from origin/main, so the repo's committed wiring is what the
- * thread sees. Its factory paths are this runner's checkout; each one becomes a link to the
- * sandbox's copy. User-level wiring covers a repo that commits none.
- */
 async function wire(host: JobHost) {
   const committed = wiredRoots(await host.readFile(`${REPO_DIR}/.claude/settings.json`), await host.readFile(`${REPO_DIR}/.mcp.json`));
   for (const root of committed.filter((r) => r !== FACTORY_ROOT)) {
