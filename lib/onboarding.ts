@@ -76,10 +76,13 @@ export const localCheckoutSchema = z.object({
 });
 export type LocalCheckout = z.infer<typeof localCheckoutSchema>;
 
+export const setupHeadShaSchema = z.string().regex(/^[a-f0-9]{40}$/);
+
 const reviewerProbeSchema = z.object({
   pr: z.string(),
   since: z.string(),
   pending: z.array(z.enum(REVIEWERS)).min(1),
+  headSha: setupHeadShaSchema.optional(),
 });
 
 const mainRecipeEntrySchema = z.discriminatedUnion("kind", [
@@ -99,8 +102,10 @@ export type MainRecipeEntry = z.infer<typeof mainRecipeEntrySchema>;
 
 const mainRecipeObservationSchema = z.object({ id: z.uuid(), commit: z.string().min(1).optional(), entry: mainRecipeEntrySchema });
 export type MainRecipeObservation = z.infer<typeof mainRecipeObservationSchema>;
+const requestIdSchema = z.uuid();
 
 const onboardingDetailSchema = z.object({
+  requestId: requestIdSchema.optional(),
   recipe: recipeSchema.optional(),
   localCheckout: localCheckoutSchema.optional(),
   /** Where the recipe came from: the repo's main, or an agent's PR not merged yet. */
@@ -117,7 +122,7 @@ const onboardingDetailSchema = z.object({
   image: repoImageSchema.optional(),
   run: runSchema.optional(),
   mainObservation: z.object({ accepted: mainRecipeObservationSchema, agentBaseline: mainRecipeEntrySchema.optional() }).optional(),
-  mainWatch: z.object({ generation: z.number().int().nullable(), paths: z.array(z.string().min(1)).min(1) }).optional(),
+  mainWatch: z.object({ generation: z.union([requestIdSchema, z.number().int()]).nullable(), paths: z.array(z.string().min(1)).min(1) }).optional(),
   recheckMain: z.literal(true).optional(),
   /** Why another build is wanted once the current one finishes. */
   rebuild: z.object({ reason: z.string(), at: z.string() }).optional(),
@@ -125,7 +130,7 @@ const onboardingDetailSchema = z.object({
 export type OnboardingDetail = z.infer<typeof onboardingDetailSchema>;
 
 const storedDetailSchema = onboardingDetailSchema
-  .extend({ bugbotProbe: reviewerProbeSchema.omit({ pending: true }).optional() })
+  .extend({ bugbotProbe: reviewerProbeSchema.omit({ pending: true, headSha: true }).optional() })
   .transform(({ bugbotProbe, ...detail }): OnboardingDetail =>
     !detail.reviewerProbe && bugbotProbe
       ? { ...detail, reviewerProbe: { ...bugbotProbe, pending: ["bugbot"] } }

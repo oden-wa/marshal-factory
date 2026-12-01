@@ -106,7 +106,8 @@ export async function writeNewRepository(database: Db, repo: string, by: string,
       is_default: false,
       execution: local ? "local" : null,
       onboarding_state: local ? null : "analyzing",
-      onboarding_detail: local ? { localCheckout: { state: "preparing", requestedAt, updatedAt: requestedAt } } : pendingReviewerDetail,
+      onboarding_detail: local ? { localCheckout: { state: "preparing", requestedAt, updatedAt: requestedAt } }
+        : { ...pendingReviewerDetail, requestId: randomUUID() },
       onboarding_started_at: local ? null : at,
       onboarding_at: local ? null : at,
       updated_at: at,
@@ -244,11 +245,12 @@ export async function writeRepoRequest(database: Db, kind: "onboard_repo" | "reb
         .update(repoSettings)
         .set({
           onboarding_state: "analyzing",
-          onboarding_detail: sql`(coalesce(${repoSettings.onboarding_detail}, '{}'::jsonb) - 'failure' - 'run' - 'reviewerProbe' - 'bugbotProbe' - 'recheckMain' - 'mainObservation')
+          onboarding_detail: sql`(coalesce(${repoSettings.onboarding_detail}, '{}'::jsonb) - 'failure' - 'run' - 'reviewerProbe' - 'bugbotProbe' - 'recheckMain' - 'mainObservation' - 'mainWatch')
             || case when ${repoSettings.onboarding_detail}->'reviewerProbePolicy'->>'phase' = 'pending'
                 then '{}'::jsonb
                 else ${JSON.stringify(pendingReviewerDetail)}::jsonb
-              end`,
+              end
+            || ${JSON.stringify({ requestId: randomUUID() })}::jsonb`,
           onboarding_started_at: at,
           onboarding_at: at,
         })

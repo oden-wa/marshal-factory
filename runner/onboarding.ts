@@ -16,6 +16,7 @@ import {
   imageOutdated,
   modalSecretName,
   parseDetail,
+  setupHeadShaSchema,
   type BaseImage,
   type MainRecipeEntry,
   type MainRecipeObservation,
@@ -81,7 +82,7 @@ const githubRepoNameSchema = z.templateLiteral([z.string(), "/", z.string()]);
 /** What onboarding reads from outside the database; regressions replace any of it. */
 export const onboardingRuntime = {
   committedRecipe: (repo: string) => github.defaultBranchFile(githubRepoNameSchema.parse(repo), RECIPE_PATH),
-  reviewersRan: (prUrl: string) => github.reviewersRan(prUrl),
+  reviewersRan: github.reviewersRan,
   playbook: () => readFileSync(PLAYBOOK, "utf8"),
   now: () => new Date(),
 };
@@ -100,7 +101,7 @@ function isRepoPull(pr: string, repo: string) {
 }
 
 type Change = { state?: OnboardingState | null; detail: OnboardingDetail };
-type OnboardingRequest = Pick<RepoSettingsRow, "repo" | "onboarding_started_at"> & { agentSandboxId?: string };
+type OnboardingRequest = Pick<RepoSettingsRow, "repo" | "onboarding_started_at" | "onboarding_detail"> & { agentSandboxId?: string };
 type RecipeAcceptance =
   | { source: "committed"; observed: RepoSettingsRow; main: MainRecipeObservation }
   | { source: "agent"; request: OnboardingRequest & { agentSandboxId: string }; extra: Pick<OnboardingDetail, "recipePr" | "reviewerProbe" | "checks" | "summary"> };
@@ -110,9 +111,10 @@ type MainReadSource = { kind: "push"; push: RepoPushDetail } | { kind: "recheck"
 type MainRecipeRead = MainRecipe & MainReadSource;
 type StartedRun = OnboardingRun & { sandboxId: string };
 const hasSandbox = (run: OnboardingRun): run is StartedRun => run.sandboxId !== undefined;
-const onboardingGeneration = (row: OnboardingRequest) => row.onboarding_started_at?.getTime() ?? null;
-const sameOnboarding = (row: RepoSettingsRow, request: OnboardingRequest) =>
-  onboardingGeneration(row) === onboardingGeneration(request);
+const onboardingGeneration = (row: OnboardingRequest, detail = parseDetail(row.onboarding_detail)) =>
+  detail.requestId ?? row.onboarding_started_at?.getTime() ?? null;
+const sameOnboarding = (row: RepoSettingsRow, detail: OnboardingDetail, request: OnboardingRequest) =>
+  onboardingGeneration(row, detail) === onboardingGeneration(request);
 const retryMainRead = (action: "onboarding" | "the push") => new Error(`onboarding changed while reading main; retry ${action}`);
 const mainRecheckDeferred = "main will be checked after the onboarding agent ends";
 
@@ -123,8 +125,9 @@ const starting = new Set<string>();
 async function update(repo: string, change: (row: RepoSettingsRow, detail: OnboardingDetail) => Change | null, request?: OnboardingRequest) {
   return db.transaction(async (tx) => {
     const [row] = await tx.select().from(repoSettings).where(eq(repoSettings.repo, repo)).for("update");
-    if (!row || (request && !sameOnboarding(row, request))) return null;
+    if (!row) return null;
     const detail = parseDetail(row.onboarding_detail);
+    if (request && !sameOnboarding(row, detail, request)) return null;
     if (request?.agentSandboxId !== undefined && (detail.run?.kind !== "agent" || detail.run.sandboxId !== request.agentSandboxId)) return null;
     const next = change(row, detail);
     if (!next) return null;
@@ -174,9 +177,10 @@ async function stopSandbox(repo: string, run: StartedRun) {
 }
 
 /** Ends the run's sandbox, handing an agent's login back to its slot first, and clears the run. */
-async function endRun(repo: string, run: StartedRun) {
+async function endRun(request: OnboardingRequest, run: StartedRun) {
+  const { repo } = request;
   await stopSandbox(repo, run);
-  await update(repo, (_row, detail) => (detail.run?.sandboxId === run.sandboxId ? { detail: { ...detail, run: undefined } } : null));
+  await update(repo, (_row, detail) => (detail.run?.sandboxId === run.sandboxId ? { detail: { ...detail, run: undefined } } : null), request);
 }
 
 const baseOf = (image: SandboxImage): BaseImage => ({ versions: builtVersions(image), builtAt: image.builtAt });
@@ -265,13 +269,13 @@ const sameLeasing = (a: OnboardingRun | undefined, b: OnboardingRun) =>
  */
 const leftBehind = (repo: string, run: OnboardingRun, machine: string) => !hasSandbox(run) && run.machine === machine && !starting.has(repo);
 
-const clearLeasing = (repo: string, run: OnboardingRun, reason?: string) =>
-  update(repo, (row, detail) => {
+const clearLeasing = (request: OnboardingRequest, run: OnboardingRun, reason?: string) =>
+  update(request.repo, (row, detail) => {
     if (!sameLeasing(detail.run, run)) return null;
     return reason ? failedChange(row.onboarding_state, detail, reason) : {
       detail: { ...detail, run: undefined, mainObservation: withoutAgentBaseline(detail.mainObservation) },
     };
-  });
+  }, request);
 
 /** The recipe is known: record it with what came along, then secrets, then the image. */
 async function applyRecipe(recipe: Recipe, acceptance: RecipeAcceptance) {
@@ -316,7 +320,7 @@ export async function onboardRepo(repo: string) {
   let observed = row;
   const { run } = parseDetail(row.onboarding_detail);
   if (run) {
-    const cleared = leftBehind(repo, run, (await thisMachine()).id) ? await clearLeasing(repo, run) : null;
+    const cleared = leftBehind(repo, run, (await thisMachine()).id) ? await clearLeasing(row, run) : null;
     if (!cleared) return { repo, skipped: `${run.kind === "agent" ? "an agent" : "a build"} run is in flight` };
     observed = cleared;
   }
@@ -389,8 +393,8 @@ async function startAgent(request: RepoSettingsRow, main: MainRecipe["observatio
     const leasing = await claimSlot(request, main, (await thisMachine()).id);
     if (leasing === "taken") return { repo, skipped: "another run started" };
     if (!leasing) throw new Error("no free Codex login slot for the onboarding run; it retries");
-    const created = await agentSandbox(repo, leasing, base.image).catch(async (error: unknown) => {
-      await clearLeasing(repo, leasing);
+    const created = await agentSandbox(request, leasing, base.image).catch(async (error: unknown) => {
+      await clearLeasing(request, leasing);
       throw error;
     });
     return created
@@ -402,11 +406,12 @@ async function startAgent(request: RepoSettingsRow, main: MainRecipe["observatio
 }
 
 /** The leasing run's sandbox, recorded on its run; undefined when the run was cleared meanwhile. */
-async function agentSandbox(repo: string, leasing: OnboardingRun, image: SandboxImage) {
+async function agentSandbox(request: OnboardingRequest, leasing: OnboardingRun, image: SandboxImage) {
+  const { repo } = request;
   const [row] = await db.select().from(repoSettings).where(eq(repoSettings.repo, repo));
   const created = await onboardingSandbox(repo, "agent", image.imageId, secretsFor(repo, parseDetail(row?.onboarding_detail)));
   const run: StartedRun = { ...leasing, sandboxId: created.sandboxId, tokenAt: onboardingRuntime.now().toISOString() };
-  if (!(await update(repo, (_r, d) => (sameLeasing(d.run, leasing) ? { detail: { ...d, run } } : null)))) {
+  if (!(await update(repo, (_r, d) => (sameLeasing(d.run, leasing) ? { detail: { ...d, run } } : null), request))) {
     await terminateSandbox(created.sandboxId);
     return undefined;
   }
@@ -429,7 +434,7 @@ async function runAgent(request: OnboardingRequest, run: StartedRun, host: JobHo
     const outcome = await setupSandbox(host, setup, limits.codexModel);
     await host.run("mkdir", ["-p", BUILD_DIR], { timeoutMs: 30_000 });
     const threadId = await startThread(host, REPO_DIR, ONBOARDING_BRANCH, `Onboard ${repo}`, agentMessage(repo, detail, committedError), outcome.choice, checkout.branch);
-    await update(repo, (_r, d) => (d.run?.sandboxId === run.sandboxId ? { detail: { ...d, run: { ...run, threadId } } } : null));
+    await update(repo, (_r, d) => (d.run?.sandboxId === run.sandboxId ? { detail: { ...d, run: { ...run, threadId } } } : null), request);
     log("onboarding:agent-started", { repo, sandbox: run.sandboxId, threadId, harness: outcome.choice });
     return { repo, agent: threadId };
   } catch (error) {
@@ -442,17 +447,18 @@ async function runAgent(request: OnboardingRequest, run: StartedRun, host: JobHo
   }
 }
 
-async function refreshToken(repo: string, run: StartedRun, host: JobHost) {
+async function refreshToken(request: OnboardingRequest, run: StartedRun, host: JobHost) {
+  const { repo } = request;
   if (run.tokenAt && Date.now() - Date.parse(run.tokenAt) < TOKEN_REFRESH_MS) return;
   await writeGithubToken(host, await sandboxRuntime.githubToken(repo as RepoName));
   const tokenAt = onboardingRuntime.now().toISOString();
-  await update(repo, (_r, d) => (d.run?.sandboxId === run.sandboxId ? { detail: { ...d, run: { ...run, tokenAt } } } : null));
+  await update(repo, (_r, d) => (d.run?.sandboxId === run.sandboxId ? { detail: { ...d, run: { ...run, tokenAt } } } : null), request);
 }
 
 const overdue = (run: OnboardingRun, limitMs: number) => Date.now() - Date.parse(run.startedAt) > limitMs;
 
 async function advanceAgent(row: RepoSettingsRow, run: StartedRun) {
-  const request = { repo: row.repo, onboarding_started_at: row.onboarding_started_at, agentSandboxId: run.sandboxId };
+  const request = { ...row, agentSandboxId: run.sandboxId };
   const failAgent = (reason: string, logText?: string) => fail(row.repo, reason, logText, request);
   const host = modalHost(run.sandboxId);
   const read = await threads.read(run.threadId ?? null, host);
@@ -461,7 +467,7 @@ async function advanceAgent(row: RepoSettingsRow, run: StartedRun) {
       await stopSandbox(row.repo, run);
       return failAgent(`The onboarding agent was still running after ${AGENT_GIVE_UP_MS / 60_000} minutes, so the factory stopped it.`);
     }
-    await refreshToken(row.repo, run, host);
+    await refreshToken(request, run, host);
     return undefined;
   }
   let text: string | null = null;
@@ -470,27 +476,33 @@ async function advanceAgent(row: RepoSettingsRow, run: StartedRun) {
   } catch (error) {
     if (!(error instanceof HostGoneError)) throw error;
   }
-  await stopSandbox(row.repo, run);
   const envNames = (parseDetail(row.onboarding_detail).recipe?.env ?? []).map((e) => e.name);
   const said = read.lastMessage ? redact(read.lastMessage, envNames, 15) : undefined;
-  if (text === null) return failAgent("The onboarding agent ended without writing its result.", said);
   let json: unknown;
   try {
-    json = JSON.parse(text);
+    if (text !== null) json = JSON.parse(text);
   } catch {
+    await stopSandbox(row.repo, run);
     return failAgent("The onboarding agent's result is not JSON.", said);
   }
   const result = resultSchema.safeParse(json);
+  const reportedPr = result.success && "recipe" in result.data ? result.data.prUrl : undefined;
+  const prUrl = reportedPr && isRepoPull(reportedPr, row.repo) ? reportedPr : undefined;
+  const headSha = prUrl ? await host.run("git", ["-C", REPO_DIR, "rev-parse", "--verify", `refs/heads/${ONBOARDING_BRANCH}`], { timeoutMs: 30_000 }).then(
+    ({ stdout }) => setupHeadShaSchema.safeParse(stdout.trim()).data,
+    () => undefined,
+  ) : undefined;
+  await stopSandbox(row.repo, run);
+  if (text === null) return failAgent("The onboarding agent ended without writing its result.", said);
   if (!result.success) return failAgent(`The onboarding agent's result has no valid recipe: ${result.error.issues[0]?.path.join(".")} ${result.error.issues[0]?.message}`, said);
   if ("failed" in result.data) return failAgent(`The onboarding agent could not write a recipe: ${redact(result.data.failed, envNames, 5)}`, said);
-  const { recipe, prUrl: reportedPr, checks, summary } = result.data;
-  const prUrl = reportedPr && isRepoPull(reportedPr, row.repo) ? reportedPr : undefined;
+  const { recipe, checks, summary } = result.data;
   const state = await applyRecipe(recipe, {
     source: "agent",
     request,
     extra: {
       recipePr: prUrl,
-      reviewerProbe: prUrl ? { pr: prUrl, since: onboardingRuntime.now().toISOString(), pending: [...REVIEWERS] } : undefined,
+      reviewerProbe: prUrl && headSha ? { pr: prUrl, since: onboardingRuntime.now().toISOString(), pending: [...REVIEWERS], headSha } : undefined,
       checks,
       ...(summary && { summary: redact(summary, recipe.env?.map((e) => e.name) ?? [], 5) }),
     },
@@ -557,8 +569,8 @@ async function startBuild(row: RepoSettingsRow, image: SandboxImage) {
     log("onboarding:build-started", { repo: row.repo, sandbox: created.sandboxId, checks });
     return { repo: row.repo, build: created.sandboxId };
   } catch (error) {
-    await endRun(row.repo, run);
-    return fail(row.repo, `The image build could not start: ${message(error)}`);
+    await endRun(row, run);
+    return fail(row.repo, `The image build could not start: ${message(error)}`, undefined, row);
   }
 }
 
@@ -571,21 +583,21 @@ async function advanceBuild(row: RepoSettingsRow, run: StartedRun) {
     status = await imageBuildStatus(host);
   } catch (error) {
     if (!(error instanceof HostGoneError)) throw error;
-    await update(row.repo, (_r, d) => (d.run?.sandboxId === run.sandboxId ? { detail: { ...d, run: undefined } } : null));
-    return fail(row.repo, "The image build's sandbox is gone; it may have hit its time limit.");
+    await update(row.repo, (_r, d) => (d.run?.sandboxId === run.sandboxId ? { detail: { ...d, run: undefined } } : null), row);
+    return fail(row.repo, "The image build's sandbox is gone; it may have hit its time limit.", undefined, row);
   }
   if (!status.done) {
     if (overdue(run, BUILD_GIVE_UP_MS)) {
-      await endRun(row.repo, run);
-      return fail(row.repo, `The image build was still running after ${BUILD_GIVE_UP_MS / 60_000} minutes, so the factory stopped it.`);
+      await endRun(row, run);
+    return fail(row.repo, `The image build was still running after ${BUILD_GIVE_UP_MS / 60_000} minutes, so the factory stopped it.`, undefined, row);
     }
-    await refreshToken(row.repo, run, host);
+    await refreshToken(row, run, host);
     return undefined;
   }
   const envNames = (recipe.env ?? []).map((e) => e.name);
   if (status.code !== 0) {
-    await endRun(row.repo, run);
-    return fail(row.repo, `The image build failed: ${BUILD_EXIT[status.code] ?? `the build script exited ${status.code}`}.`, redact(status.log, envNames));
+    await endRun(row, run);
+    return fail(row.repo, `The image build failed: ${BUILD_EXIT[status.code] ?? `the build script exited ${status.code}`}.`, redact(status.log, envNames), row);
   }
   const base = sandboxRuntime.image();
   const finished = await finishImageBuild(host, run.sandboxId, recipe, Boolean(run.checks));
@@ -611,6 +623,7 @@ async function advanceBuild(row: RepoSettingsRow, run: StartedRun) {
             },
           },
         },
+    row,
   );
   await terminateSandbox(run.sandboxId);
   if (!recorded) {
@@ -631,7 +644,7 @@ export async function requestRebuild(repo: string, reason: string) {
 
 const deferMainRecheck = (detail: OnboardingDetail): Change => ({ detail: { ...detail, recheckMain: true } });
 const mainWatchPaths = (row: RepoSettingsRow, detail: OnboardingDetail) =>
-  detail.mainWatch?.generation === onboardingGeneration(row) ? detail.mainWatch.paths : undefined;
+  detail.mainWatch?.generation === onboardingGeneration(row, detail) ? detail.mainWatch.paths : undefined;
 const needsMainBootstrap = (row: RepoSettingsRow, detail: OnboardingDetail) =>
   !detail.mainObservation && detail.recipe !== undefined && row.onboarding_state !== "analyzing" && detail.run?.kind !== "agent";
 const canRecheckMain = (row: RepoSettingsRow, detail: OnboardingDetail) =>
@@ -867,7 +880,7 @@ function unregisteredPaths(row: RepoSettingsRow, detail: OnboardingDetail, entry
 function publishMainWatch(row: RepoSettingsRow, detail: OnboardingDetail, paths: string[]): Change {
   return { detail: {
     ...detail,
-    mainWatch: { generation: onboardingGeneration(row), paths: [...(mainWatchPaths(row, detail) ?? []), ...paths] },
+    mainWatch: { generation: onboardingGeneration(row, detail), paths: [...(mainWatchPaths(row, detail) ?? []), ...paths] },
   } };
 }
 
@@ -938,7 +951,7 @@ export async function startBuilds({ only }: { only?: readonly string[] } = {}) {
     });
     if (stale) {
       const reason = imageOutdated(parseDetail(stale.onboarding_detail).image!, baseOf(base.image))!;
-      next = (await update(stale.repo, (_r, d) => ({ state: "rebuilding", detail: { ...d, rebuild: { reason, at: onboardingRuntime.now().toISOString() } } }))) ?? undefined;
+      next = (await update(stale.repo, (_r, d) => ({ state: "rebuilding", detail: { ...d, rebuild: { reason, at: onboardingRuntime.now().toISOString() } } }), stale)) ?? undefined;
     }
   }
   return next ? startBuild(next, base.image) : undefined;
@@ -969,7 +982,8 @@ async function probeReviewers(rows: readonly RepoSettingsRow[]) {
     if (!probe) continue;
     try {
       const requestedAt = onboardingRuntime.now().getTime();
-      const report = isRepoPull(probe.pr, row.repo) ? await onboardingRuntime.reviewersRan(probe.pr) : undefined;
+      const report = isRepoPull(probe.pr, row.repo)
+        ? await onboardingRuntime.reviewersRan(probe.pr, { ref: ONBOARDING_BRANCH, sha: probe.headSha }) : undefined;
       const ran = report?.ran ?? [];
       const absentIsFinal = report?.complete === true && requestedAt - Date.parse(probe.since) >= graceMs;
       const settled = (reviewer: Reviewer) => absentIsFinal || ran.includes(reviewer);
@@ -979,7 +993,7 @@ async function probeReviewers(rows: readonly RepoSettingsRow[]) {
         if (!current) return undefined;
         const detail = parseDetail(current.onboarding_detail);
         const active = detail.reviewerProbe;
-        if (active?.pr !== probe.pr || active.since !== probe.since) return undefined;
+        if (!sameOnboarding(current, detail, row) || active?.pr !== probe.pr || active.since !== probe.since || active.headSha !== probe.headSha) return undefined;
         if (!report) {
           await tx.update(repoSettings).set({ onboarding_detail: { ...detail, reviewerProbe: undefined } }).where(eq(repoSettings.repo, row.repo));
           return undefined;
@@ -1044,8 +1058,8 @@ export async function advanceOnboarding({ only }: { only?: readonly string[] } =
       const mine = run.machine === machine.id;
       if (mine ? !leftBehind(row.repo, run, machine.id) : !overdue(run, LEASING_GIVE_UP_MS)) continue;
       const cleared = mine
-        ? await clearLeasing(row.repo, run)
-        : await clearLeasing(row.repo, run, "The onboarding run stopped before its sandbox was created; retry it.");
+        ? await clearLeasing(row, run)
+        : await clearLeasing(row, run, "The onboarding run stopped before its sandbox was created; retry it.");
       if (cleared) {
         log("onboarding:leasing-abandoned", { repo: row.repo, slot: run.slot, machine: run.machine, retried: mine });
         results.push({ repo: row.repo, released: run.slot });

@@ -62,6 +62,12 @@ const pullSchema = z.object({
   head: z.object({ sha: z.string() }),
 });
 
+const namedPullHeadSchema = pullSchema.extend({
+  head: pullSchema.shape.head.extend({ ref: z.string(), repo: z.object({ full_name: z.string() }).nullable() }),
+});
+type ExpectedPullHead = { ref: string; sha?: string };
+type ReviewerDetection = { ran: Reviewer[]; complete: boolean };
+
 const stateOf = (pull: z.infer<typeof pullSchema>): PullState => (pull.merged_at ? "merged" : pull.state);
 
 /** GitHub answers `mergeable: null` while it computes mergeability in the background. */
@@ -493,6 +499,25 @@ export function pullsClient({ api, tokens }: { api: string; tokens: TokenSource 
     return { runs: runs.items, status: { ...combined, statuses: statuses.items }, complete: runs.complete && statuses.complete };
   }
 
+  async function reviewersRan(url: string): Promise<ReviewerDetection>;
+  async function reviewersRan(url: string, expectedHead: ExpectedPullHead): Promise<ReviewerDetection | undefined>;
+  async function reviewersRan(url: string, expectedHead?: ExpectedPullHead) {
+    const { repo, number } = parsePullUrl(url);
+    const { json } = await request(repo, "GET", `/repos/${repo}/pulls/${number}`);
+    let sha;
+    if (expectedHead) {
+      const head = namedPullHeadSchema.safeParse(json).data?.head;
+      if (!head || head.ref !== expectedHead.ref || head.repo?.full_name.toLowerCase() !== repo.toLowerCase() ||
+        (expectedHead.sha !== undefined && head.sha !== expectedHead.sha)) return undefined;
+      sha = head.sha;
+    } else {
+      sha = pullSchema.parse(json).head.sha;
+    }
+    const { runs, complete } = await commitReport(repo, sha);
+    const ran = REVIEWERS.filter((reviewer) => runs.some(RUNS[reviewer].is));
+    return { ran, complete };
+  }
+
   /** The checks the base branch requires, or null when protection or rulesets cannot be read. */
   async function requiredStatusChecks(repo: RepoName, baseRef: string) {
     const branch = encodeURIComponent(baseRef);
@@ -661,14 +686,7 @@ export function pullsClient({ api, tokens }: { api: string; tokens: TokenSource 
       return checkStateOf(report.runs, report.status, report.complete, { pushedAt: pushed, now, graceMs, required }, kodyHistory);
     },
 
-    async reviewersRan(url: string) {
-      const { repo, number } = parsePullUrl(url);
-      const { json } = await request(repo, "GET", `/repos/${repo}/pulls/${number}`);
-      const head = pullSchema.parse(json).head.sha;
-      const { runs, complete } = await commitReport(repo, head);
-      const ran = REVIEWERS.filter((reviewer) => runs.some(RUNS[reviewer].is));
-      return { ran, complete };
-    },
+    reviewersRan,
 
     /**
      * The reports of `reviewers` on a head whose review runs are `runs` (from checkState). Read the

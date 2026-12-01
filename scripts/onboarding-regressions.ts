@@ -1035,7 +1035,7 @@ try {
     const url = new URL(request.url);
     switch (url.pathname) {
       case `/repos/${INCOMPLETE}/pulls/4`:
-        return Response.json({ state: "open", merged_at: null, closed_at: null, head: { sha: "recipe-head" } });
+        return Response.json({ state: "open", merged_at: null, closed_at: null, head: { sha: "recipe-head", ref: "factory/onboarding", repo: { full_name: INCOMPLETE } } });
       case `/repos/${INCOMPLETE}/commits/recipe-head/check-runs`:
         return Response.json({
           total_count: Number(report.kody) + Number(!report.complete),
