@@ -73,6 +73,14 @@ try {
 
   entries = { [path]: recipe };
   assert.deepEqual(await read(), { kind: "file", sha: recipe.sha, text, commit }, "regular recipe blobs keep their existing UTF-8 decoding");
+
+  const lastLink = "config/current.json";
+  const chain = { [path]: outer, [nestedPath]: { kind: "symlink", target: `../${lastLink}` } } satisfies FixtureSnapshot["entries"];
+  entries = { ...chain, [lastLink]: { kind: "symlink", target: "/old/setup.json" } };
+  const before = await client.fileEntryAt(repo, path, commit);
+  entries = { ...chain, [lastLink]: { kind: "symlink", target: "/new/setup.json" } };
+  const after = await client.fileEntryAt(repo, path, "b".repeat(40));
+  assert.notDeepEqual(after, before, "changing the innermost link changes the observation even when it is still unresolved");
 } finally {
   await stub.close();
 }

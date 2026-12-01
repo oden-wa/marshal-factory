@@ -2700,6 +2700,49 @@ try {
       ["needs_input", newRecipe, "committed"], "GitHub serves a symlink resolved to a regular file as file contents");
   };
 
+  const checkChangedNestedRecipeLink = async () => {
+    const innerPath = "aliases/setup.json";
+    const outer = { kind: "symlink", target: `../${innerPath}` } satisfies FixtureEntry;
+    const linked = (target: string) => recipeTree(outer, { [innerPath]: { kind: "symlink", target } });
+    for (const baseline of ["current", "legacy"]) {
+      const repo = `${NS}/changed-nested-recipe-link-${baseline}`;
+      const push = { repo, files: [innerPath] };
+      let tip = partialBefore;
+      let tree = linked("/old/setup.json");
+      stubMainTree(repo, () => tip, () => tree);
+      await insert(repo, "analyzing");
+      assert.deepEqual(await runner.onboardRepo(repo), { repo, agent: "thread-onb" });
+      const started = await detail(repo);
+      const observation = started.mainObservation;
+      assert.ok(observation?.accepted.entry.kind === "symlink");
+      const entry = observation.accepted.entry;
+      assert.deepEqual([entry.paths, entry.resolvedSha, observation.agentBaseline], [[innerPath], undefined, entry]);
+
+      tip = partialAfter;
+      assert.deepEqual(await runner.repoPushed(push), { repo, skipped: "the onboarding agent is still running" });
+      assert.equal((await detail(repo)).recheckMain, undefined, "a new commit with the same links does not queue a recheck");
+
+      if (baseline === "legacy") {
+        const legacy = { kind: entry.kind, sha: entry.sha, target: entry.target, paths: entry.paths };
+        const stored = { accepted: { ...observation.accepted, entry: legacy }, agentBaseline: legacy };
+        await db.update(repoSettings).set({ onboarding_detail: { ...started, mainObservation: stored } }).where(eq(repoSettings.repo, repo));
+        assert.deepEqual((await detail(repo)).mainObservation, stored, "observations without link history are still readable");
+      }
+
+      tip = currentTip;
+      tree = baseline === "legacy" ? recipeTree(outer) : linked("/new/setup.json");
+      assert.ok("deferred" in await runner.repoPushed(push), `${baseline}: the inner link changed while the recipe stayed unresolved`);
+      const waiting = await detail(repo);
+      assert.deepEqual([waiting.run, waiting.recheckMain], [started.run, true]);
+      await completeAgent(repo, { prUrl: `https://github.com/${repo}/pull/7` });
+      await runner.advanceOnboarding({ only: [repo] });
+      const settled = await row(repo);
+      const saved = onboarding.parseDetail(settled.onboarding_detail);
+      assert.deepEqual([settled.onboarding_state, saved.recheckMain, saved.mainObservation?.accepted.commit], ["failed", undefined, currentTip]);
+      assert.match(saved.failure?.reason ?? "", /not a valid recipe: .*symbolic link/i);
+    }
+  };
+
   const checkNulRecipeLinks = async () => {
     const nestedPath = "aliases/setup.json";
     const recipePath = "config/setup.json";
@@ -2796,6 +2839,7 @@ try {
   runner.onboardingRuntime.committedRecipe = readGitHubMain;
   try {
     await checkMainSymlink();
+    await checkChangedNestedRecipeLink();
     await checkNulRecipeLinks();
     await checkNestedRecipePushes(true);
     await checkNestedRecipePushes(false);
