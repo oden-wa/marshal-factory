@@ -3754,6 +3754,112 @@ try {
   }, "a build uses main after watching newly resolved paths, including directories a symlink leaves through ..");
 
   {
+    const target = "recovery-config/setup.json";
+    const linkedTree = (dir: string, files: FixtureSnapshot["entries"] = {}) =>
+      recipeTree(undefined, { ".factory": { kind: "symlink", target: dir }, ...files });
+    const broken = linkedTree("gone-config");
+    const missing = linkedTree("recovery-config", { "recovery-config/README.md": gitFile("keeps the directory in Git") });
+    const saved = {
+      recipe: priorWatchRecipe, recipeSource: "committed", image: { ...warmImage, recipeHash: recipeHash(priorWatchRecipe) },
+    } satisfies OnboardingDetail;
+    const noChange = "nothing the warm image depends on changed";
+    installationTokens.get = async () => "missing-recovery-fixture-token";
+    runner.onboardingRuntime.committedRecipe = readGitHubMain;
+    try {
+      for (const first of ["push", "timer"]) {
+        const repo = `${NS}/missing-recovery-first-${first}`;
+        const push = { repo, files: [".factory"] };
+        let tip = beforeMove;
+        stubMainTree(repo, () => tip, () => tip === beforeMove ? broken : missing);
+        await insert(repo, "ready", saved);
+        await runner.repoPushed(push);
+        const failed = await row(repo);
+        assert.equal(failed.onboarding_state, "failed");
+        assert.match(failed.onboarding_detail?.failure?.reason ?? "", /symbolic link/);
+        tip = afterMove;
+
+        const image = sandboxRuntime.image;
+        sandboxRuntime.image = () => null;
+        try {
+          if (first === "timer") {
+            await assert.rejects(pauseAtTransaction("after", () => runner.repoPushed(push), async () => {
+              const published = await detail(repo);
+              assert.ok(published.mainWatch?.paths.includes(target), "the push published the missing target's watch");
+              assert.equal(published.mainObservation?.accepted.commit, beforeMove, "the push has not yet accepted the new entry");
+              await runner.advanceOnboarding({ only: [repo] });
+            }), /retry the push/);
+          } else {
+            await runner.repoPushed(push);
+          }
+          const accepted = await row(repo);
+          const d = onboarding.parseDetail(accepted.onboarding_detail);
+          assert.deepEqual([d.mainObservation?.accepted.commit, d.mainObservation?.accepted.entry.kind, d.mainWatch, d.recheckMain],
+            [afterMove, "missing", undefined, undefined], first);
+          assert.deepEqual([accepted.onboarding_state, d.failure, d.recipe, d.recipeSource, d.rebuild?.reason, d.run],
+            ["rebuilding", undefined, saved.recipe, saved.recipeSource, "the recipe changed on main", undefined],
+            `${first} accepts missing and queues the stored recipe without retaining the link failure`);
+          assert.deepEqual(await runner.repoPushed(push), { repo, skipped: noChange }, "replaying the push leaves recovery queued");
+          assert.deepEqual((await detail(repo)).rebuild, d.rebuild);
+        } finally {
+          sandboxRuntime.image = image;
+        }
+
+        const created = fake.created;
+        await runner.advanceOnboarding({ only: [repo] });
+        const { run } = await detail(repo);
+        assert.deepEqual([run?.kind, run?.buildInput?.recipe, fake.created - created], ["build", saved.recipe, 1], first);
+        assert.deepEqual(await runner.repoPushed(push), { repo, skipped: noChange });
+        const replayed = await detail(repo);
+        assert.deepEqual([replayed.run, replayed.rebuild], [run, undefined], "replay keeps the active fallback build");
+        await finishWatchBuild(repo);
+        assert.deepEqual(await runner.repoPushed(push), { repo, skipped: noChange });
+        await runner.advanceOnboarding({ only: [repo] });
+        const ready = await row(repo);
+        assert.deepEqual([ready.onboarding_state, ready.onboarding_detail?.image?.recipeHash, fake.created - created],
+          ["ready", recipeHash(saved.recipe), 1], "the same missing observation does not build again after recovery");
+      }
+
+      for (const first of ["push", "timer"]) {
+        for (const scenario of ["stale-invalid-main", "unrelated-failure", "no-recipe"]) {
+          const repo = `${NS}/missing-already-accepted-${first}-${scenario}`;
+          stubMainTree(repo, () => afterMove, () => missing);
+          const { commit, ...entry } = await readGitHubMain(repo);
+          assert.equal(entry.kind, "missing");
+          const failure = scenario === "no-recipe" ? undefined : {
+            reason: scenario === "stale-invalid-main" ? invalidMainReason : "The image build failed: setup did not complete.",
+            at: sameStart.toISOString(),
+          };
+          const cached = scenario === "no-recipe" ? undefined : oldRecipe;
+          await insert(repo, "failed", {
+            ...(cached && { recipe: cached, recipeSource: "committed" }),
+            mainObservation: { accepted: { id: crypto.randomUUID(), commit, entry } },
+            failure,
+            ...(first === "timer" && { recheckMain: true }),
+          });
+          const created = fake.created;
+          const recovers = scenario === "stale-invalid-main";
+          if (first === "timer") {
+            await runner.advanceOnboarding({ only: [repo] });
+          } else {
+            const outcome = await runner.repoPushed({ repo, files: [target] });
+            if (!recovers) assert.deepEqual(outcome, { repo, skipped: cached ? noChange : "no recipe yet" });
+          }
+          const settled = await row(repo);
+          const d = onboarding.parseDetail(settled.onboarding_detail);
+          assert.deepEqual([settled.onboarding_state, d.failure, d.recipe, d.missingSecrets, d.run, d.recheckMain,
+            d.mainObservation?.accepted.entry, fake.created - created],
+          [recovers ? "needs_input" : "failed", recovers ? undefined : failure, cached, recovers ? ["API_KEY"] : undefined,
+            undefined, undefined, entry, 0], `${first}: ${scenario}`);
+        }
+      }
+    } finally {
+      globalThis.fetch = originalFetch;
+      installationTokens.get = originalGet;
+      runner.onboardingRuntime.committedRecipe = readCommitted;
+    }
+  }
+
+  {
     const target = "config/legacy-setup.json";
     const link = { kind: "symlink" as const, target: `../${target}` };
     const linkedRecipe = (text: string) => recipeTree(link, { [target]: gitFile(text) });
