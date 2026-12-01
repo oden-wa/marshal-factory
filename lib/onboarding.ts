@@ -82,6 +82,16 @@ const reviewerProbeSchema = z.object({
   pending: z.array(z.enum(REVIEWERS)).min(1),
 });
 
+const mainRecipeEntrySchema = z.discriminatedUnion("kind", [
+  z.object({ kind: z.literal("file"), sha: z.string().min(1) }),
+  z.object({ kind: z.literal("directory") }),
+  z.object({ kind: z.literal("missing") }),
+  z.object({ kind: z.literal("symlink"), sha: z.string().min(1), target: z.string().min(1) }),
+]);
+
+const mainRecipeObservationSchema = z.object({ id: z.uuid(), entry: mainRecipeEntrySchema });
+export type MainRecipeObservation = z.infer<typeof mainRecipeObservationSchema>;
+
 const onboardingDetailSchema = z.object({
   recipe: recipeSchema.optional(),
   localCheckout: localCheckoutSchema.optional(),
@@ -98,6 +108,8 @@ const onboardingDetailSchema = z.object({
   failure: z.object({ reason: z.string(), log: z.string().optional(), at: z.string() }).optional(),
   image: repoImageSchema.optional(),
   run: runSchema.optional(),
+  mainObservation: z.object({ accepted: mainRecipeObservationSchema, agentBaseline: mainRecipeEntrySchema.optional() }).optional(),
+  recheckMain: z.literal(true).optional(),
   /** Why another build is wanted once the current one finishes. */
   rebuild: z.object({ reason: z.string(), at: z.string() }).optional(),
 });

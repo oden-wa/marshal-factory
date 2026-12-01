@@ -244,7 +244,7 @@ export async function writeRepoRequest(database: Db, kind: "onboard_repo" | "reb
         .update(repoSettings)
         .set({
           onboarding_state: "analyzing",
-          onboarding_detail: sql`(coalesce(${repoSettings.onboarding_detail}, '{}'::jsonb) - 'failure' - 'run')
+          onboarding_detail: sql`(coalesce(${repoSettings.onboarding_detail}, '{}'::jsonb) - 'failure' - 'run' - 'reviewerProbe' - 'bugbotProbe' - 'recheckMain' - 'mainObservation')
             || case when ${repoSettings.onboarding_detail}->'reviewerProbePolicy'->>'phase' = 'pending'
                 then '{}'::jsonb
                 else ${JSON.stringify(pendingReviewerDetail)}::jsonb

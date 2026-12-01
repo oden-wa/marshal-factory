@@ -29,6 +29,9 @@ export type MergeCandidate = {
 };
 export type RepoMerging = { method: MergeMethod; canPush: boolean };
 export type CommentWrite = "created" | "updated" | "unchanged";
+type NonFileEntry = { kind: "directory" } | { kind: "missing" } | { kind: "symlink"; sha: string; target: string };
+type FileEntry = { kind: "file"; sha: string };
+type FileEntryLookup = FileEntry | NonFileEntry | { kind: "missing-commit"; error: GitHubError };
 
 const PULL_URL = /^https:\/\/github\.com\/([^/]+\/[^/]+)\/pull\/(\d+)(?:[/?#].*)?$/;
 
@@ -60,6 +63,13 @@ const fileSchema = z.object({
   additions: z.number(),
   deletions: z.number(),
 });
+const shaSchema = z.object({ sha: z.string().min(1) });
+const contentsEntrySchema = z.union([
+  z.array(shaSchema.extend({ name: z.string().min(1), type: z.string().min(1) })),
+  shaSchema.extend({ type: z.literal("file").optional() }),
+  shaSchema.extend({ type: z.literal("symlink"), target: z.string().min(1) }),
+]);
+const fileBodySchema = z.object({ content: z.string(), encoding: z.literal("base64") });
 
 const checkRunSchema = z.object({
   name: z.string(),
@@ -315,6 +325,33 @@ export function pullsClient({ api, tokens }: { api: string; tokens: TokenSource 
     }
   }
 
+  async function defaultBranchHead(repo: RepoName): Promise<string> {
+    const { json: metadata } = await request(repo, "GET", `/repos/${repo}`);
+    const { default_branch: branch } = z.object({ default_branch: z.string().min(1) }).parse(metadata);
+    const { json } = await request(repo, "GET", `/repos/${repo}/branches/${encodeURIComponent(branch)}`);
+    return z.object({ commit: shaSchema }).parse(json).commit.sha;
+  }
+
+  async function contentsAt(repo: RepoName, path: string, commit: string): Promise<Exclude<FileEntryLookup, FileEntry> | (FileEntry & { json: unknown })> {
+    const ref = encodeURIComponent(commit);
+    const { status, json } = await request(repo, "GET", `/repos/${repo}/contents/${path}?ref=${ref}`, { allow: [404] });
+    if (status !== 404) {
+      const entry = contentsEntrySchema.parse(json);
+      if (Array.isArray(entry)) return { kind: "directory" };
+      if (entry.type === "symlink") return { kind: "symlink", sha: entry.sha, target: entry.target };
+      return { kind: "file", sha: entry.sha, json };
+    }
+    const commitPath = `/repos/${repo}/git/commits/${ref}`;
+    const revision = await request(repo, "GET", commitPath, { allow: [404] });
+    if (revision.status === 404) {
+      const message = messageOf(revision.json);
+      const error = new GitHubError(`GitHub GET ${commitPath} answered 404${message ? `: ${message}` : ""}`, 404);
+      return { kind: "missing-commit", error };
+    }
+    shaSchema.parse(revision.json);
+    return { kind: "missing" };
+  }
+
   /** Pages a commit list until it holds `total_count` items; `complete` is false when it never got there. */
   async function pages<T>(repo: RepoName, path: string, parse: (json: unknown) => { total: number; items: T[] }) {
     const items: T[] = [];
@@ -479,6 +516,20 @@ export function pullsClient({ api, tokens }: { api: string; tokens: TokenSource 
       return Buffer.from(z.object({ content: z.string() }).parse(json).content, "base64").toString("utf8");
     },
 
+    defaultBranchHead,
+
+    async fileEntryAt(repo: RepoName, path: string, commit: string): Promise<FileEntryLookup> {
+      const entry = await contentsAt(repo, path, commit);
+      return entry.kind === "file" ? { kind: "file", sha: entry.sha } : entry;
+    },
+
+    async defaultBranchFile(repo: RepoName, path: string): Promise<NonFileEntry | (FileEntry & { text: string })> {
+      const entry = await contentsAt(repo, path, await defaultBranchHead(repo));
+      if (entry.kind === "missing-commit") throw entry.error;
+      if (entry.kind !== "file") return entry;
+      return { kind: "file", sha: entry.sha, text: Buffer.from(fileBodySchema.parse(entry.json).content, "base64").toString("utf8") };
+    },
+
     async pullFiles(url: string): Promise<ChangedFile[]> {
       const { repo, number } = parsePullUrl(url);
       const files: ChangedFile[] = [];
@@ -516,12 +567,13 @@ export function pullsClient({ api, tokens }: { api: string; tokens: TokenSource 
       return checkStateOf(report.runs, report.status, report.complete, { pushedAt: pushed, now, graceMs, required }, kodyHistory);
     },
 
-    async reviewersRan(url: string): Promise<Reviewer[]> {
+    async reviewersRan(url: string) {
       const { repo, number } = parsePullUrl(url);
       const { json } = await request(repo, "GET", `/repos/${repo}/pulls/${number}`);
       const head = pullSchema.parse(json).head.sha;
-      const { runs } = await commitReport(repo, head);
-      return REVIEWERS.filter((reviewer) => runs.some(RUNS[reviewer].is));
+      const { runs, complete } = await commitReport(repo, head);
+      const ran = REVIEWERS.filter((reviewer) => runs.some(RUNS[reviewer].is));
+      return { ran, complete };
     },
 
     /**
