@@ -1143,7 +1143,7 @@ try {
 
   const INCOMPLETE = `${NS}/incomplete-reviewer-report`;
   await watch(INCOMPLETE, [], ["bugbot"]);
-  const kodyCheck = { name: "Kody Code Review", status: "completed", conclusion: "skipped", app: { slug: "kody-ai" } };
+  const kodyCheck = { id: 1, name: "Kody Code Review", status: "completed", conclusion: "skipped", app: { slug: "kody-ai" } };
   let report = { complete: false, kody: false };
   const stub = await serve(0, async (request) => {
     const url = new URL(request.url);
@@ -4410,7 +4410,7 @@ try {
     }
     if (fixture && pathname === `/repos/${repo}/commits/${fixture.head.sha}/check-runs`) {
       checkLookups.add(repo);
-      const runs = fixture.source === "legacy-setup" ? [kodyCheck, { name: "Cursor Bugbot", status: "queued", conclusion: null }] : [kodyCheck];
+      const runs = fixture.source === "legacy-setup" ? [kodyCheck, { id: 2, name: "Cursor Bugbot", status: "queued", conclusion: null }] : [kodyCheck];
       return Response.json({ total_count: runs.length, check_runs: runs });
     }
     if ((fixture || repo === retryProbeRepo) && pathname === `/repos/${repo}/commits/${fixture?.head.sha ?? setupCommit}/check-suites`) {
