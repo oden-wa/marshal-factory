@@ -3754,6 +3754,138 @@ try {
   }, "a build uses main after watching newly resolved paths, including directories a symlink leaves through ..");
 
   {
+    const noChange = "nothing the warm image depends on changed";
+    const path = "packages/team/config";
+    const target = `${path}/setup.json`;
+    const sibling = `${path}/README.md`;
+    const outside = {
+      "packages/unrelated/README.md": gitFile("another package"),
+      "packages/team/unrelated/README.md": gitFile("another directory"),
+    };
+    const outsidePaths = Object.keys(outside);
+    const linkedTree = (dir: string, entries: FixtureSnapshot["entries"] = {}) =>
+      recipeTree(undefined, { ".factory": { kind: "symlink", target: dir }, ...entries });
+    const scopeRepo = `${NS}/parent-watch-scope`;
+    let revision = 1;
+    let tree = linkedTree(path, { [target]: gitFile(JSON.stringify(oldRecipe)) });
+    const tip = () => revision.toString(16).repeat(40);
+    const scope = [];
+    const transitions = [];
+    installationTokens.get = async () => "parent-watch-scope-fixture-token";
+    runner.onboardingRuntime.committedRecipe = readGitHubMain;
+    try {
+      stubMainTree(scopeRepo, tip, () => tree);
+      const fixture = globalThis.fetch;
+      let calls = 0;
+      globalThis.fetch = (...args) => {
+        calls++;
+        return fixture(...args);
+      };
+      const pushScope = (files: string[], snapshot: FixtureSnapshot) => {
+        revision++;
+        tree = snapshot;
+        return runner.repoPushed({ repo: scopeRepo, files });
+      };
+      const pushOutside = async (previous: "valid" | "missing", snapshot: FixtureSnapshot) => {
+        const observed = (await detail(scopeRepo)).mainObservation;
+        const beforeCalls = calls;
+        const reply = await pushScope(outsidePaths, snapshot);
+        return { previous, calls: calls - beforeCalls, sameObservation: isDeepStrictEqual(observed, (await detail(scopeRepo)).mainObservation), reply };
+      };
+      await insert(scopeRepo, "analyzing");
+      await runner.repoPushed({ repo: scopeRepo, files: [".factory"] });
+      scope.push(await pushOutside("valid", linkedTree(path, { [target]: gitFile(JSON.stringify(oldRecipe)), ...outside })));
+      await pushScope([target, ...outsidePaths], linkedTree(path));
+      assert.equal((await row(scopeRepo)).onboarding_state, "failed", "removing the last children breaks the parent link");
+      await pushScope([sibling], linkedTree(path, { [sibling]: gitFile("first child") }));
+      const restored = await row(scopeRepo);
+      assert.deepEqual([restored.onboarding_state, restored.onboarding_detail?.failure, restored.onboarding_detail?.mainObservation?.accepted.entry.kind],
+        ["needs_input", undefined, "missing"], "the first child restores the directory even with previously absent ancestors");
+      scope.push(await pushOutside("missing", linkedTree(path, { [sibling]: gitFile("first child"), ...outside })));
+      await pushScope([sibling, ...outsidePaths], linkedTree(path));
+      assert.equal((await row(scopeRepo)).onboarding_state, "failed");
+
+      const team = "packages/team";
+      const versions = {
+        "versions/v1/config/setup.json": gitFile(JSON.stringify(oldRecipe)),
+        "versions/v2/config/setup.json": gitFile(JSON.stringify(newRecipe)),
+      };
+      const intermediate = (version: string) => linkedTree(path, {
+        ...versions, [team]: { kind: "symlink", target: `../versions/${version}` },
+      });
+      await pushScope([team, ...Object.keys(versions)], intermediate("v1"));
+      assert.deepEqual([(await detail(scopeRepo)).failure, (await detail(scopeRepo)).recipe], [undefined, oldRecipe],
+        "an intermediate path reappearing as a symlink restores the recipe");
+      await pushScope([team], intermediate("v2"));
+      assert.deepEqual((await detail(scopeRepo)).recipe, newRecipe, "retargeting only the intermediate link reloads the recipe");
+
+      for (const first of ["push", "timer"]) {
+        const repo = `${NS}/valid-to-missing-first-${first}`;
+        const push = { repo, files: [".factory"] };
+        const previous = "live-config";
+        const next = "empty-config";
+        let head = beforeMove;
+        stubMainTree(repo, () => head, () => head === beforeMove
+          ? linkedTree(previous, { [`${previous}/setup.json`]: gitFile(JSON.stringify(priorWatchRecipe)) })
+          : linkedTree(next, { [`${next}/README.md`]: gitFile("no recipe") }));
+        const resolved = await readGitHubMain(repo);
+        assert.ok(resolved.kind === "symlink");
+        const { commit, text, ...entry } = resolved;
+        assert.equal(text, JSON.stringify(priorWatchRecipe));
+        await insert(repo, "ready", {
+          recipe: priorWatchRecipe, recipeSource: "committed", image: { ...warmImage, recipeHash: recipeHash(priorWatchRecipe) },
+          mainObservation: { accepted: { id: crypto.randomUUID(), commit, entry } },
+        });
+        head = afterMove;
+        const image = sandboxRuntime.image;
+        const tick = () => runner.advanceOnboarding({ only: [repo] });
+        const created = fake.created;
+        const observed = await (async () => {
+          sandboxRuntime.image = () => null;
+          try {
+            await assert.rejects(pauseAtTransaction("after", () => runner.repoPushed(push), async () => {
+              const published = await detail(repo);
+              assert.ok(published.mainWatch);
+              assert.equal(published.mainObservation?.accepted.commit, beforeMove);
+              if (first === "timer") await tick();
+              else await pauseAtTransaction("before", tick, async () => { await runner.repoPushed(push); });
+            }), /retry the push/);
+            const accepted = await row(repo);
+            const d = onboarding.parseDetail(accepted.onboarding_detail);
+            const replay = await runner.repoPushed(push);
+            return {
+              state: accepted.onboarding_state, tip: d.mainObservation?.accepted.commit, entry: d.mainObservation?.accepted.entry.kind,
+              failure: d.failure, reason: d.rebuild?.reason, replay, kept: isDeepStrictEqual(d.rebuild, (await detail(repo)).rebuild),
+            };
+          } finally {
+            sandboxRuntime.image = image;
+          }
+        })();
+        await tick();
+        const buildRecipe = (await detail(repo)).run?.buildInput?.recipe;
+        await finishWatchBuild(repo);
+        await runner.repoPushed(push);
+        await tick();
+        const settled = await row(repo);
+        transitions.push({ first, observed, buildRecipe, state: settled.onboarding_state, builds: fake.created - created });
+      }
+    } finally {
+      globalThis.fetch = originalFetch;
+      installationTokens.get = originalGet;
+      runner.onboardingRuntime.committedRecipe = readCommitted;
+    }
+    assert.deepEqual({ scope, transitions }, {
+      scope: ["valid", "missing"].map((previous) => ({ previous, calls: 0, sameObservation: true, reply: { repo: scopeRepo, skipped: noChange } })),
+      transitions: ["push", "timer"].map((first) => ({
+        first, observed: {
+          state: "rebuilding", tip: afterMove, entry: "missing", failure: undefined, reason: "the recipe changed on main",
+          replay: { repo: `${NS}/valid-to-missing-first-${first}`, skipped: noChange }, kept: true,
+        }, buildRecipe: priorWatchRecipe, state: "ready", builds: 1,
+      })),
+    }, "parent links ignore unrelated pushes, and the first observer of a missing recipe schedules exactly one fallback build");
+  }
+
+  {
     const target = "recovery-config/setup.json";
     const linkedTree = (dir: string, files: FixtureSnapshot["entries"] = {}) =>
       recipeTree(undefined, { ".factory": { kind: "symlink", target: dir }, ...files });
