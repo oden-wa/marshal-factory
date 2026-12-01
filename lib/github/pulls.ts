@@ -439,7 +439,7 @@ export function pullsClient({ api, tokens }: { api: string; tokens: TokenSource 
         if (!target || hasNul || posix.isAbsolute(target)) return finish({ kind: "missing" });
         const tail = parts.slice(next);
         const targetOrigin = tail.length > 0 ? "parent-link" : "link";
-        parts = [...target.split("/").map((part) => ({ part, origin: targetOrigin })), ...tail];
+        parts = [...target.split("/").map((part): (typeof parts)[number] => ({ part, origin: targetOrigin })), ...tail];
         next = 0;
         continue;
       }
