@@ -350,10 +350,12 @@ async function advanceAgent(row: RepoSettingsRow, run: StartedRun) {
 }
 
 /** In the sandbox: the token, the clone at origin/main, and the build script started in the background. */
-export async function startImageBuild(host: JobHost, { repo, recipe, githubToken, checks }: { repo: string; recipe: Recipe; githubToken: string; checks: boolean }) {
+/** `commit` pins the build to that commit instead of the default branch's head. */
+export async function startImageBuild(host: JobHost, { repo, recipe, githubToken, checks, commit }: { repo: string; recipe: Recipe; githubToken: string; checks: boolean; commit?: string }) {
   await host.run("mkdir", ["-p", BUILD_DIR], { timeoutMs: 30_000 });
   await writeGithubToken(host, githubToken);
   await host.run("git", ["clone", "--quiet", `https://github.com/${repo}.git`, REPO_DIR], { timeoutMs: 300_000 });
+  if (commit) await host.run("git", ["-C", REPO_DIR, "reset", "--quiet", "--hard", commit], { timeoutMs: 60_000 });
   await host.writeFile(BUILD_FILES.script, buildScript(recipe, REPO_DIR, { checks }));
   const code = BUILD_FILES.code;
   await host.run(
@@ -389,7 +391,7 @@ export async function finishImageBuild(host: JobHost, sandboxId: string, recipe:
   return { imageId, commit, warmKeyHash: sha256(sums), checks: results };
 }
 
-async function startBuild(row: RepoSettingsRow, image: SandboxImage) {
+async function startBuild(row: RepoSettingsRow, image: SandboxImage, commit?: string) {
   const detail = parseDetail(row.onboarding_detail);
   const recipe = detail.recipe!;
   const hash = recipeHash(recipe);
@@ -403,7 +405,7 @@ async function startBuild(row: RepoSettingsRow, image: SandboxImage) {
     return undefined;
   }
   try {
-    await startImageBuild(created.host, { repo: row.repo, recipe, githubToken: await sandboxRuntime.githubToken(row.repo as RepoName), checks });
+    await startImageBuild(created.host, { repo: row.repo, recipe, githubToken: await sandboxRuntime.githubToken(row.repo as RepoName), checks, commit });
     log("onboarding:build-started", { repo: row.repo, sandbox: created.sandboxId, checks });
     return { repo: row.repo, build: created.sandboxId };
   } catch (error) {
@@ -579,7 +581,7 @@ export async function advanceApprovedBuild(repo: string, commit: string) {
   if (buildRunsOn(machine.id, await db.select().from(repoSettings))) return { repo: row.repo, waiting: "another build runs on this machine" };
   const wanted = await update(row.repo, (_r, d) => (d.run ? null : { state: "rebuilding", detail: { ...d, rebuild: { reason: `rollout approved ${commit.slice(0, 7)}`, at: onboardingRuntime.now().toISOString() } } }));
   if (!wanted) return { repo: row.repo, waiting: "a run started meanwhile" };
-  return (await startBuild(wanted, base.image)) ?? { repo: row.repo, waiting: "another machine took the build" };
+  return (await startBuild(wanted, base.image, commit)) ?? { repo: row.repo, waiting: "another machine took the build" };
 }
 
 /** Regressions name their own repos, so rows a test branch copied from a real database never take part. */

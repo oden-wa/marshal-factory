@@ -44,6 +44,7 @@ const { checkoutSha, createAdmission, inputsDigest } = await import("./admission
 type IntentRow = typeof intents.$inferSelect;
 type Admission = import("./admission").Admission;
 type Request = import("./admission").Request;
+type Permit = import("./admission").Permit;
 
 const machine = await thisMachine();
 const syncSessionLabels = createSessionLabelSync(ops.config.agentsview);
@@ -169,9 +170,13 @@ function takeIntents(rows: readonly OpenIntent[], current: Admission) {
   }
 }
 
-/** Admission is checked again here, when the queue reaches the intent: the snapshot that queued it may be stale. */
-const runIntent = (intent: IntentRow) => admission.run(intentRequest(intent), () => leaseAndHandle(intent));
-const runBroadcast = (intent: IntentRow) => admission.run(intentRequest(intent), () => receiptAndHandle(intent));
+/**
+ * Admission is checked again here, when the queue reaches the intent: the snapshot that queued it may be stale.
+ * Ordinary work registers the checkouts first, since a runner that started held has not yet.
+ */
+const admitted = (permit: Permit) => (permit.decision.grant === "ordinary" ? isolated(registerCheckouts) : undefined);
+const runIntent = (intent: IntentRow) => admission.run(intentRequest(intent), async (permit) => (await admitted(permit), leaseAndHandle(intent)));
+const runBroadcast = (intent: IntentRow) => admission.run(intentRequest(intent), async (permit) => (await admitted(permit), receiptAndHandle(intent)));
 
 async function leaseAndHandle(intent: IntentRow) {
   if (!(await leaseIntent(intent.id, machine.id))) return { id: intent.id, skipped: "leased by another machine" };
@@ -227,9 +232,11 @@ const startupReconcile = () => reconcile({ tick, cleanup: () => ops.cleanup(), l
 
 // Registering this machine's checkouts comes before its first claim; a runner that started held does it once admitted.
 let registered = false;
+let registering: ReturnType<typeof ops.registerCheckouts> | undefined;
 async function registerCheckouts() {
   if (registered) return undefined;
-  const repos = await ops.registerCheckouts();
+  registering ??= ops.registerCheckouts().finally(() => (registering = undefined));
+  const repos = await registering;
   registered = true;
   return repos;
 }
