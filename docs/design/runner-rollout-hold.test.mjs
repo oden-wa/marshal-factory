@@ -12,6 +12,7 @@ const initial = () => ({
   target: "target-sha",
   requiredBuilds: [{ id: approvedBuild.id, repo: approvedBuild.repo, input: approvedBuild.input }],
   approvals: [approvedBuild],
+  degradedBuilds: [],
   replay: [deferredReview.id],
   replayDeferrals: [],
   settled: [],
@@ -25,10 +26,10 @@ const initial = () => ({
 
 const matches = (record, expected) => Object.entries(expected).every(([key, value]) => record[key] === value);
 const sameApproval = (a, b) => a.attempt === b.attempt && a.approvalId === b.approvalId;
-const finishedReview = (state, id) => state.settled.find(({ permit, outcome }) =>
-  permit.kind === "review" && permit.id === id && (outcome === "success" || outcome === "failed"));
-const approvedOutcome = (state, approval) => state.settled.find(({ permit }) =>
-  permit.phase === "held" && permit.attempt === state.attempt && permit.runner === state.target && matches(permit, approval))?.outcome;
+const finishedIntent = (state, id) => state.settled.find(({ permit, outcome }) =>
+  permit.approvalId === undefined && permit.id === id && (outcome === "success" || outcome === "failed"));
+const approvedExecution = (state, approval) => state.settled.find(({ permit }) =>
+  permit.phase === "held" && permit.attempt === state.attempt && permit.runner === state.target && matches(permit, approval));
 
 const nonempty = (value) => typeof value === "string" && value.trim().length > 0;
 const validBuild = (build) => nonempty(build?.id) && nonempty(build.repo) && nonempty(build.input);
@@ -38,7 +39,7 @@ const validRegistry = (state) => ["normal", "closing", "held", "replay"].include
   && nonempty(state.attempt) && nonempty(state.target) && Array.isArray(state.replay) && state.replay.every(nonempty)
   && new Set(state.replay).size === state.replay.length && Array.isArray(state.replayDeferrals)
   && Array.isArray(state.requiredBuilds) && state.requiredBuilds.every(validBuild)
-  && Array.isArray(state.approvals) && state.approvals.every(validApproval)
+  && Array.isArray(state.degradedBuilds) && Array.isArray(state.approvals) && state.approvals.every(validApproval)
   && new Set(state.approvals.map(({ attempt, approvalId }) => JSON.stringify([attempt, approvalId]))).size === state.approvals.length;
 
 function admit(state, request, registryReadable = true) {
@@ -51,7 +52,7 @@ function admit(state, request, registryReadable = true) {
   const onTarget = request.runner === state.target;
   const allowed = rolloutBuild
     ? state.phase === "held" && onTarget && request.attempt === state.attempt && state.approvals.some((approval) => matches(request, approval))
-    : state.phase === "normal" || (state.phase === "replay" && onTarget && request.kind === "review" && state.replay.includes(request.id));
+    : state.phase === "normal" || (state.phase === "replay" && onTarget && state.replay.includes(request.id));
   if (!allowed) return state;
   const correlationKey = JSON.stringify(rolloutBuild
     ? ["rollout", request.attempt, request.approvalId]
@@ -60,25 +61,34 @@ function admit(state, request, registryReadable = true) {
   return { ...state, permits: [...state.permits, permit] };
 }
 
+function requiredBuildsReady(state) {
+  return state.requiredBuilds.every((build) => state.approvals.some((approval) => {
+    if (!matches(approval, build)) return false;
+    const execution = approvedExecution(state, approval);
+    return execution?.outcome === "success" || (execution?.outcome === "failed" && state.degradedBuilds.some((record) =>
+      record && matches(record, approval) && record.correlationKey === execution.permit.correlationKey &&
+      nonempty(record.owner) && nonempty(record.reference) && nonempty(record.heldWork)));
+  }));
+}
+
 function transition(state, phase) {
   if (!validRegistry(state)) return state;
   if (phase === "closing" && state.phase === "normal") return { ...state, phase };
   if (state.permits.length) return state;
   const replayFinished = state.replay.every((id) => {
-    const review = finishedReview(state, id);
+    const review = finishedIntent(state, id);
     return review?.outcome === "success" || state.replayDeferrals.some((deferral) => validDeferral(review, id, deferral));
   });
   if ((state.phase === "closing" && phase === "held")
-    || (state.phase === "held" && phase === "replay" && state.requiredBuilds.every((build) => state.approvals.some((approval) =>
-      matches(approval, build) && approvedOutcome(state, approval) === "success")))
-    || (state.phase === "replay" && phase === "normal" && replayFinished)) return { ...state, phase };
+    || (state.phase === "held" && phase === "replay" && requiredBuildsReady(state))
+    || (state.phase === "replay" && phase === "normal" && requiredBuildsReady(state) && replayFinished)) return { ...state, phase };
   return state;
 }
 
 function reauthorize(state, previousId, approvalId) {
   const previous = state.approvals.find((approval) => approval.approvalId === previousId && approval.attempt === state.attempt);
   if (state.phase !== "held" || !previous) return state;
-  const outcome = approvedOutcome(state, previous);
+  const outcome = approvedExecution(state, previous)?.outcome;
   const approval = { ...previous, approvalId };
   if ((outcome !== "failed" && outcome !== "unsent")
     || state.approvals.some((item) => sameApproval(item, approval))
@@ -96,7 +106,7 @@ function validDeferral(review, id, deferral) {
 
 function deferReplay(state, deferral) {
   const { id } = deferral;
-  if (state.phase !== "replay" || !state.replay.includes(id) || !validDeferral(finishedReview(state, id), id, deferral)) return state;
+  if (state.phase !== "replay" || !state.replay.includes(id) || !validDeferral(finishedIntent(state, id), id, deferral)) return state;
   return { ...state, replayDeferrals: [...state.replayDeferrals.filter((record) => record?.id !== id), deferral] };
 }
 
@@ -546,7 +556,7 @@ test("verified rejection clears only the matching transmission", () => {
 });
 
 test("missing replay selection cannot act as an implicit deferral", () => {
-  const replay = { ...initial(), phase: "replay" };
+  const replay = { ...initial(), phase: "replay", requiredBuilds: [] };
   for (const invalid of [undefined, null, "", ["  "], [deferredReview.id, deferredReview.id]]) {
     const broken = { ...replay, replay: invalid };
     assert.equal(transition(broken, "normal"), broken);
@@ -574,7 +584,7 @@ test("a rebuild permit for the old target cannot dispatch after the target chang
 });
 
 test("a saved deferral must still match its failed execution at release", () => {
-  const replay = { ...initial(), phase: "replay" };
+  const replay = { ...initial(), phase: "replay", requiredBuilds: [] };
   const incomplete = { ...replay, replayDeferrals: [{ id: deferredReview.id }] };
   assert.equal(transition(incomplete, "normal"), incomplete);
   const active = admit(replay, deferredReview);
@@ -589,7 +599,7 @@ test("a saved deferral must still match its failed execution at release", () => 
 
 test("all selected original intents must succeed or have verified deferrals", () => {
   const second = { ...deferredReview, id: "second-review" };
-  const replay = { ...initial(), phase: "replay", replay: [deferredReview.id, second.id] };
+  const replay = { ...initial(), phase: "replay", requiredBuilds: [], replay: [deferredReview.id, second.id] };
   const firstDone = succeed(admit(replay, deferredReview), deferredReview.id);
   assert.equal(transition(firstDone, "normal"), firstDone);
   const next = admit(firstDone, second);
@@ -603,4 +613,40 @@ test("all selected original intents must succeed or have verified deferrals", ()
     evidence: { correlationKey: next.permits[0].correlationKey, reference: "verified second failure" },
   });
   assert.equal(transition(deferred, "normal").phase, "normal");
+});
+
+test("release rechecks required builds after the target changes during replay", () => {
+  const held = { ...initial(), phase: "held", replay: [] };
+  const replay = transition(succeed(admit(held, approvedBuild), approvedBuild.id), "replay");
+  assert.equal(transition(replay, "normal").phase, "normal");
+  const changed = { ...replay, target: "new-target", attempt: "new-attempt" };
+  assert.equal(transition(changed, "normal"), changed);
+});
+
+test("only a verified degraded approval for the failed current build permits release", () => {
+  const held = { ...initial(), phase: "held", replay: [] };
+  const active = admit(held, approvedBuild);
+  const failed = settle(resultFor(active, approvedBuild.id, "failed"), approvedBuild.id);
+  assert.equal(transition(failed, "replay"), failed);
+  const exception = { ...approvedBuild, owner: "operator", reference: "verified failure", heldWork: "owner/repo intake", correlationKey: active.permits[0].correlationKey };
+  for (const mismatch of [{ runner: "old-sha" }, { attempt: "old-attempt" }, { id: "other-build" },
+    { correlationKey: "other-run" }, { approvalId: "other-approval" }, { input: "other-input" }, { heldWork: "" }, { owner: "" }]) {
+    const blocked = { ...failed, degradedBuilds: [{ ...exception, ...mismatch }] };
+    assert.equal(transition(blocked, "replay"), blocked);
+  }
+  const replay = transition({ ...failed, degradedBuilds: [exception] }, "replay");
+  assert.equal(replay.phase, "replay");
+  assert.equal(transition(replay, "normal").phase, "normal");
+  const revoked = { ...replay, degradedBuilds: [] };
+  assert.equal(transition(revoked, "normal"), revoked);
+});
+
+test("a selected resume intent can settle under limited replay", () => {
+  const resume = { kind: "resume", id: "prior-resume", runner: "target-sha" };
+  const held = { ...initial(), phase: "held", replay: [resume.id] };
+  const replay = transition(succeed(admit(held, approvedBuild), approvedBuild.id), "replay");
+  assert.equal(admit(replay, { ...resume, id: "unselected-resume" }), replay);
+  const resumed = admit(replay, resume);
+  assert.equal(resumed.permits[0].kind, "resume");
+  assert.equal(transition(succeed(resumed, resume.id), "normal").phase, "normal");
 });
