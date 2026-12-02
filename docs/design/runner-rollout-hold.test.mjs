@@ -4,7 +4,7 @@ import test from "node:test";
 const approvedBuild = { kind: "build", id: "image-1", approvalId: "approval-1", attempt: "rollout-1", repo: "owner/repo", input: "recipe-sha", runner: "target-sha" };
 const deferredReview = { kind: "review", id: "original-review", runner: "target-sha" };
 const ordinary = ["claim", "resume", "launch", "verify", "review", "retry", "onboard"].map((kind) => ({ kind, id: kind, runner: "target-sha" }));
-const defaultIdempotency = { scope: "provider-a", validUntil: 100 };
+const defaultIdempotency = { scope: "provider-a", validUntil: 100, rejectsExpiredRequests: true };
 const initial = () => ({
   phase: "normal",
   permits: [],
@@ -21,7 +21,7 @@ const initial = () => ({
   mergeHolds: [],
   replay: [deferredReview.id],
   replayPlanVersion: 1,
-  replayScope: { version: 1, attempt: "rollout-1", target: "target-sha", ids: [deferredReview.id] },
+  replayScope: { version: 1, attempt: "rollout-1", target: "target-sha", ids: [deferredReview.id], kinds: [deferredReview.kind] },
   intents: Object.fromEntries([...ordinary, deferredReview, { id: "second-review", kind: "review" },
     { id: "image-1", kind: "build" }, { id: "prior-resume", kind: "resume" }]
     .map(({ id, kind }) => [id, {
@@ -76,7 +76,7 @@ const validReservation = (send) => validTransmission(send) && Number.isInteger(s
 const validAcceptance = (event) => positiveInteger(event?.transmissionId) && nonempty(event.correlationKey) && nonempty(event.providerRunId);
 const validObservation = (result) => nonempty(result?.id) && nonempty(result.outcome);
 const validGuarantee = (guarantee) => guarantee === null
-  || (nonempty(guarantee?.scope) && positiveInteger(guarantee.validUntil));
+  || (nonempty(guarantee?.scope) && positiveInteger(guarantee.validUntil) && typeof guarantee.rejectsExpiredRequests === "boolean");
 const validExecutionLedger = (state) => {
   const open = new Set(state.permits.map(({ correlationKey }) => correlationKey));
   const closed = new Set(state.settled.map(({ permit }) => permit.correlationKey));
@@ -104,7 +104,9 @@ const validRegistry = (state) => ["normal", "closing", "held", "replay"].include
   && validList(state.settled, validSettlement)
   && validList(state.reservedSends, validReservation) && validList(state.inTransit, validTransmission)
   && validList(state.providerAcceptances, validAcceptance)
-  && validList(state.dispatched, (send) => validTransmission(send) && validGuarantee(send.idempotency))
+  && validList(state.dispatched, (send) => validTransmission(send) && validGuarantee(send.idempotency)
+    && (send.retryDeadline === null || (positiveInteger(send.retryDeadline) && send.idempotency?.rejectsExpiredRequests
+      && send.retryDeadline <= send.idempotency.validUntil)))
   && validList(state.rejectedSends, (send) => validTransmission(send) && nonempty(send.reference))
   && validList(state.unsentSends, validTransmission) && validExecutionLedger(state)
   && validList(state.claims, (key) => state.permits.some(({ correlationKey }) => key === correlationKey))
@@ -124,7 +126,8 @@ const validRegistry = (state) => ["normal", "closing", "held", "replay"].include
 const replayContextIsCurrent = (state) => state.replayScope?.attempt === state.attempt && state.replayScope?.target === state.target;
 const replayIsCurrent = (state) => replayContextIsCurrent(state) && state.replayScope.version === state.replayPlanVersion
   && Array.isArray(state.replayScope.ids) && state.replayScope.ids.length === state.replay.length
-  && state.replay.every((id, index) => id === state.replayScope.ids[index]);
+  && validList(state.replayScope.kinds, nonempty) && state.replayScope.kinds.length === state.replay.length
+  && state.replay.every((id, index) => id === state.replayScope.ids[index] && resolveIntent(state, id)?.kind === state.replayScope.kinds[index]);
 const selectReplay = (state, ids = state.replay) => {
   if (!validRegistry(state) || (state.phase === "replay" && !replayContextIsCurrent(state))
     || !validList(ids, (id) => {
@@ -134,7 +137,7 @@ const selectReplay = (state, ids = state.replay) => {
     }) || new Set(ids).size !== ids.length) return state;
   const version = state.replayPlanVersion + 1;
   return { ...state, replay: [...ids], replayPlanVersion: version,
-    replayScope: { version, attempt: state.attempt, target: state.target, ids: [...ids] } };
+    replayScope: { version, attempt: state.attempt, target: state.target, ids: [...ids], kinds: ids.map((id) => resolveIntent(state, id).kind) } };
 };
 const changeRollout = (state, { attempt = state.attempt, target = state.target }) => {
   if (attempt === state.attempt && target === state.target) return state;
@@ -215,9 +218,10 @@ function transition(state, phase) {
     const review = finishedIntent(state, id);
     return review?.outcome === "success" || state.replayDeferrals.some((deferral) => validDeferral(state, review, id, deferral));
   });
-  if ((state.phase === "closing" && phase === "held" && state.settled.every((execution) => verifiedSettlement(state, execution)))
-    || (state.phase === "held" && phase === "replay" && replayIsCurrent(state) && requiredBuildsReady(state))
-    || (state.phase === "replay" && phase === "held" && (!replayIsCurrent(state) || !requiredBuildsReady(state)))
+  if (phase === "held" && (state.phase === "closing" || (state.phase === "replay" && (!replayIsCurrent(state) || !requiredBuildsReady(state))))) {
+    return state.settled.every((execution) => verifiedSettlement(state, execution)) ? { ...state, phase } : state;
+  }
+  if ((state.phase === "held" && phase === "replay" && replayIsCurrent(state) && requiredBuildsReady(state))
     || (state.phase === "replay" && phase === "normal" && replayIsCurrent(state) && requiredBuildsReady(state) && replayFinished)) return { ...state, phase };
   return state;
 }
@@ -282,13 +286,16 @@ function guaranteeStillApplies(state, guarantee) {
 
 function reserveProviderCall(state, correlationKey, host, instance) {
   if (!ownsOpenPermit(state, correlationKey, host, instance)) return state;
-  if (state.dispatched.some((send) => send.correlationKey === correlationKey
-    && !guaranteeStillApplies(state, send.idempotency))) return state;
-  const send = { id: state.dispatched.length + 1, correlationKey, host, instance };
+  const previous = state.dispatched.filter((send) => send.correlationKey === correlationKey);
   const guarantee = currentGuarantee(state);
+  if (previous.length && (!guarantee?.rejectsExpiredRequests || previous.some((send) =>
+    !guaranteeStillApplies(state, send.idempotency) || !send.idempotency.rejectsExpiredRequests))) return state;
+  const retryDeadline = previous.length
+    ? previous.reduce((deadline, send) => Math.min(deadline, send.idempotency.validUntil), guarantee.validUntil) : null;
+  const send = { id: state.dispatched.length + 1, correlationKey, host, instance };
   return {
     ...state,
-    dispatched: [...state.dispatched, { id: send.id, correlationKey, idempotency: guarantee && { ...guarantee } }],
+    dispatched: [...state.dispatched, { id: send.id, correlationKey, idempotency: guarantee && { ...guarantee }, retryDeadline }],
     reservedSends: [...state.reservedSends, send],
   };
 }
@@ -299,6 +306,9 @@ function transmitReservedCall(state, send, host, instance) {
     record.id === send.id && isCaller(record, send.correlationKey, host, instance));
   if (index === -1 || state.fencedCallers.includes(send.correlationKey)) return state;
   const dispatch = state.dispatched[send.id - 1];
+  const guarantee = currentGuarantee(state);
+  if (dispatch.retryDeadline !== null && (dispatch.retryDeadline <= state.now
+    || !guarantee?.rejectsExpiredRequests || guarantee.validUntil < dispatch.retryDeadline)) return state;
   if (dispatch.idempotency && state.dispatched.some((record) =>
     record.id <= dispatch.id && record.correlationKey === dispatch.correlationKey
     && !guaranteeStillApplies(state, record.idempotency))) return state;
@@ -334,6 +344,16 @@ function acceptProviderCall(state, correlationKey, transmissionId, providerRunId
     inTransit: state.inTransit.toSpliced(index, 1),
     providerAcceptances: [...state.providerAcceptances, { correlationKey, transmissionId, providerRunId }],
   };
+}
+
+function deliverProviderCall(state, send, receivedAt) {
+  if (!positiveInteger(receivedAt)) return state;
+  const dispatch = state.dispatched[send.id - 1];
+  if (dispatch?.correlationKey !== send.correlationKey) return state;
+  if (dispatch.retryDeadline !== null && receivedAt >= dispatch.retryDeadline) {
+    return recordRejectedTransmission(state, { ...send, status: "rejected-before-start", reference: "provider deadline" });
+  }
+  return acceptProviderCall(state, send.correlationKey, send.id);
 }
 
 const acceptDispatchedCall = (state, correlationKey) => {
@@ -1470,7 +1490,7 @@ test("a replacement build approval requires evidence that the previous execution
 });
 
 test("a resend cannot outlive or change the first provider guarantee", () => {
-  const guarantee = { scope: "provider-a", validUntil: 20 };
+  const guarantee = { ...defaultIdempotency, validUntil: 20 };
   const active = admit({ ...initial(), providerIdempotency: guarantee, now: 10 }, deferredReview);
   const { correlationKey, host, instance } = active.permits[0];
   const first = dispatchProviderCall(active, correlationKey, host, instance);
@@ -1510,4 +1530,54 @@ test("invalid replay selections leave the approved original intents unchanged", 
   const approved = selectReplay(held, [deferredReview.id, "second-review"]);
   assert.deepEqual(approved.replayScope.ids, [deferredReview.id, "second-review"]);
   assert.equal(transition(approved, "replay").phase, "replay");
+});
+
+test("draining after a changed replay still requires previously settled evidence", () => {
+  const replay = { ...initial(), phase: "replay", requiredBuilds: [] };
+  const finished = succeed(admit(replay, deferredReview), deferredReview.id);
+  const changed = changeRollout(finished, { target: "replacement" });
+  const missing = { ...changed, externalRuns: {} };
+  assert.equal(transition(missing, "held"), missing);
+  assert.equal(transition(changed, "held").phase, "held");
+});
+
+test("local key expiry checks cannot authorize a retry without provider deadline enforcement", () => {
+  const guarantee = { ...defaultIdempotency, rejectsExpiredRequests: false };
+  const active = admit({ ...initial(), providerIdempotency: guarantee }, deferredReview);
+  const { correlationKey, host, instance } = active.permits[0];
+  const sent = dispatchProviderCall(active, correlationKey, host, instance);
+  assert.equal(sent.inTransit.length, 1);
+  assert.equal(reserveProviderCall(sent, correlationKey, host, instance), sent);
+});
+
+test("a retry arriving at the original deadline cannot start a second run", () => {
+  const guarantee = { ...defaultIdempotency, validUntil: 20 };
+  const active = admit({ ...initial(), providerIdempotency: guarantee, now: 10 }, deferredReview);
+  const { correlationKey, host, instance } = active.permits[0];
+  const first = dispatchProviderCall(active, correlationKey, host, instance);
+  const accepted = deliverProviderCall(first, first.inTransit[0], 11);
+  const extended = { ...accepted, now: 19, providerIdempotency: { ...guarantee, validUntil: 30 } };
+  const retry = reserveProviderCall(extended, correlationKey, host, instance);
+  const [reservation] = retry.reservedSends;
+  const incapable = { ...retry, providerIdempotency: { ...guarantee, rejectsExpiredRequests: false } };
+  assert.equal(transmitReservedCall(incapable, reservation, host, instance), incapable);
+  const shortened = { ...retry, now: 14, providerIdempotency: { ...guarantee, validUntil: 15 } };
+  assert.equal(transmitReservedCall(shortened, reservation, host, instance), shortened);
+  const sent = transmitReservedCall(retry, reservation, host, instance);
+  const [delivery] = sent.inTransit;
+  assert.equal(deliverProviderCall(sent, delivery, 19).providerAcceptances.length, 2);
+  const late = deliverProviderCall(sent, delivery, 20);
+  assert.equal(late.providerAcceptances.length, 1);
+  assert.equal(late.inTransit.length, 0);
+  assert.equal(late.rejectedSends[0].id, delivery.id);
+  assert.equal(succeed(late, deferredReview.id).permits.length, 0);
+});
+
+test("the selected intent cannot change operation without another approval", () => {
+  const replay = { ...initial(), phase: "replay", requiredBuilds: [] };
+  const launch = { ...deferredReview, kind: "launch" };
+  const changed = { ...replay, intents: { ...replay.intents, [launch.id]: { ...replay.intents[launch.id], kind: launch.kind } } };
+  assert.equal(admit(changed, launch), changed);
+  const selected = selectReplay(changed, [launch.id]);
+  assert.equal(admit(selected, launch).permits[0].kind, "launch");
 });
