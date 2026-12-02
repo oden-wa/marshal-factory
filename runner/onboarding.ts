@@ -826,7 +826,7 @@ async function applyMainRead(observedRow: RepoSettingsRow, read: MainRecipeRead)
     if (invalid) {
       return failedChange(row.onboarding_state, kind === "recheck" ? { ...detail, rebuild: undefined } : detail, invalid);
     }
-    if (!rebuildForMissing) return { detail };
+    if (!rebuildForMissing || !detail.recipe) return { detail };
     const fallback = detail.failure?.reason.startsWith(invalidMainPrefix) ? { ...detail, failure: undefined } : detail;
     return rebuildChange(row, fallback, reason) ?? { detail: fallback };
   }, observedRow);

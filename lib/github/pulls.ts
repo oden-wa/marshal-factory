@@ -522,7 +522,7 @@ export function pullsClient({ api, tokens }: { api: string; tokens: TokenSource 
         break;
       }
     }
-    return { items, complete: items.length >= total, stableTotal, limitReached: exhausted };
+    return { items, total, complete: items.length >= total, stableTotal, limitReached: exhausted };
   }
 
   /** GitHub's GraphQL can answer an error with status 200 (an exceeded rate limit does), so its `errors` are thrown here rather than read as zero findings. */
@@ -590,16 +590,16 @@ export function pullsClient({ api, tokens }: { api: string; tokens: TokenSource 
     } else {
       sha = pullSchema.parse(json).head.sha;
     }
-    const { items: runs, complete, stableTotal, limitReached } = await commitCheckRuns(repo, sha, reviewerCheckRunsSchema, { filter: "all" });
+    const { items: runs, total, stableTotal, limitReached } = await commitCheckRuns(repo, sha, reviewerCheckRunsSchema, { filter: "all" });
     const baseRepoId = runs.some((run) => run.pull_requests?.length) ? pullBaseRepoSchema.parse(json).base.repo.id : undefined;
     const pullRuns = runs.filter(({ pull_requests }) =>
       !pull_requests?.length || pull_requests.some((pull) => pull.number === number && pull.base.repo.id === baseRepoId),
     );
     const ran = REVIEWERS.filter((reviewer) => pullRuns.some(RUNS[reviewer].is));
     if (limitReached) return { ran, complete: false, limit: "runs" };
-    if (!stableTotal) return { ran, complete: false };
+    if (!stableTotal || runs.length !== total) return { ran, complete: false };
     const runIds = new Set(runs.map(({ id }) => id));
-    const suiteCount = complete && !runIds.has(null) && runIds.size === runs.length ? await commitCheckSuiteCount(repo, sha) : undefined;
+    const suiteCount = !runIds.has(null) && runIds.size === runs.length ? await commitCheckSuiteCount(repo, sha) : undefined;
     if (suiteCount !== undefined && suiteCount > COMMIT_CHECK_SUITE_LIMIT) return { ran, complete: false, limit: "suites" };
     return suiteCount !== undefined && (suiteCount > 0 || runs.length === 0) ? { ran, complete: true } : { ran, complete: false };
   }

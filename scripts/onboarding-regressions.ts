@@ -1870,6 +1870,20 @@ try {
     });
   }
 
+  const invalidThenRemoved = `${NS}/invalid-main-deleted-without-recipe`;
+  const recipePush = { repo: invalidThenRemoved, files: [recipes.RECIPE_PATH] };
+  await insert(invalidThenRemoved, "analyzing");
+  committed[invalidThenRemoved] = "{";
+  await runner.repoPushed(recipePush);
+  const invalidRecipe = await row(invalidThenRemoved);
+  assert.equal(invalidRecipe.onboarding_state, "failed");
+  assert.match(invalidRecipe.onboarding_detail?.failure?.reason ?? "", /not a valid recipe/);
+  committed[invalidThenRemoved] = null;
+  await runner.repoPushed(recipePush);
+  const removed = await row(invalidThenRemoved);
+  assert.deepEqual([removed.onboarding_state, removed.onboarding_detail?.failure, removed.onboarding_detail?.run],
+    ["failed", invalidRecipe.onboarding_detail?.failure, undefined], "deleting an invalid recipe keeps its failure when no fallback can build");
+
   const sameContentPushes = [];
   for (const alreadyPending of [false, true]) {
     const repo = `${NS}/same-content-with-new-${alreadyPending ? "recipe" : "flag"}`;

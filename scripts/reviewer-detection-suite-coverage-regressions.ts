@@ -96,6 +96,10 @@ try {
   secondPageTotal = undefined;
   assert.deepEqual(await detect(), { ran: ["kody"], complete: true }, "a stable retry recovers the previously hidden reviewer");
   const measuredAfterRetry = suiteRequests;
+  reportedRunTotal = visibleRuns.length - 1;
+  assert.deepEqual(await detect(), { ran: ["kody"], complete: false }, "a run listing larger than its reported total cannot certify absence");
+  assert.equal(suiteRequests, measuredAfterRetry, "the suite count cannot certify a contradictory run listing");
+
   reportedRunTotal = visibleRuns.length + 1;
   assert.deepEqual(await detect(), { ran: ["kody"], complete: false }, "a short run listing does not certify absence even if suites fit");
   assert.equal(suiteRequests, measuredAfterRetry, "an incomplete run listing does not need a suite request");
