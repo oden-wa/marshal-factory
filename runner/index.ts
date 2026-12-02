@@ -56,7 +56,12 @@ const logWorktree = (check: Record<string, unknown>) => log("worktree", check);
 
 const admission = createAdmission({ machineId: machine.id, runnerSha: checkoutSha(), log });
 /** A step that starts or changes work: it runs only while admission is normal. */
-const ordinary = <T>(step: string, run: () => Promise<T>) => admission.run({ grant: "ordinary", step }, run);
+/** An ordinary step registers this machine's checkouts first: a runner that started held has not yet. */
+const ordinary = <T>(step: string, run: () => Promise<T>) =>
+  admission.run({ grant: "ordinary", step }, async () => {
+    if (step !== "registry") await isolated(registerCheckouts);
+    return run();
+  });
 
 const queue = serialQueue(log);
 // A backstop: a stray rejection is logged instead of taking the daemon down.
@@ -170,10 +175,7 @@ function takeIntents(rows: readonly OpenIntent[], current: Admission) {
   }
 }
 
-/**
- * Admission is checked again here, when the queue reaches the intent: the snapshot that queued it may be stale.
- * Ordinary work registers the checkouts first, since a runner that started held has not yet.
- */
+/** Admission is checked again here, when the queue reaches the intent: the snapshot that queued it may be stale. Ordinary work registers first, as in `ordinary`. */
 const admitted = (permit: Permit) => (permit.decision.grant === "ordinary" ? isolated(registerCheckouts) : undefined);
 const runIntent = (intent: IntentRow) => admission.run(intentRequest(intent), async (permit) => (await admitted(permit), leaseAndHandle(intent)));
 const runBroadcast = (intent: IntentRow) => admission.run(intentRequest(intent), async (permit) => (await admitted(permit), receiptAndHandle(intent)));
