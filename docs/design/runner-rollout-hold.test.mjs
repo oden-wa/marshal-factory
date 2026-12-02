@@ -19,13 +19,17 @@ const initial = () => ({
   replayScope: { attempt: "rollout-1", target: "target-sha", ids: [deferredReview.id] },
   intents: Object.fromEntries([...ordinary, deferredReview, { id: "second-review", kind: "review" },
     { id: "image-1", kind: "build" }, { id: "prior-resume", kind: "resume" }]
-    .map(({ id, kind }) => [id, { repo: approvedBuild.repo, kind }])),
+    .map(({ id, kind }) => [id, {
+      repo: approvedBuild.repo, kind,
+      ...(id === deferredReview.id ? { pr: "owner/repo#1" } : id === "second-review" ? { pr: "owner/repo#2" } : {}),
+    }])),
   replayDeferrals: [],
   settled: [],
   externalRuns: {},
   fencedCallers: [],
   providerCalls: [],
   dispatched: [],
+  reservedSends: [],
   inTransit: [],
   providerIdempotent: false,
 });
@@ -33,9 +37,9 @@ const initial = () => ({
 const matches = (record, expected) => Object.entries(expected).every(([key, value]) => record[key] === value);
 const sameApproval = (a, b) => a.attempt === b.attempt && a.approvalId === b.approvalId;
 const finishedIntent = (state, id) => state.settled.find(({ permit, outcome }) =>
-  permit.approvalId === undefined && permit.id === id && matchesIntent(state, permit) && (outcome === "success" || outcome === "failed"));
+  permit.type === "ordinary" && permit.id === id && matchesIntent(state, permit) && (outcome === "success" || outcome === "failed"));
 const approvedExecution = (state, approval) => state.settled.find(({ permit }) =>
-  permit.phase === "held" && permit.attempt === state.attempt && permit.runner === state.target && matches(permit, approval));
+  permit.type === "rollout-build" && permit.phase === "held" && permit.attempt === state.attempt && permit.runner === state.target && matches(permit, approval));
 
 const nonempty = (value) => typeof value === "string" && value.trim().length > 0;
 const validBuild = (build) => nonempty(build?.id) && nonempty(build.repo) && nonempty(build.input);
@@ -66,11 +70,12 @@ const repoMayRun = (state, repo) => nonempty(repo) && !state.repoHolds.includes(
 
 function admit(state, request, registryReadable = true) {
   if (!registryReadable || !validRegistry(state) || state.permits.some(({ id }) => id === request.id)) return state;
-  const rolloutBuild = request.kind === "build" && request.approvalId !== undefined;
-  if (rolloutBuild && state.permits.some((permit) => sameApproval(permit, request))) return state;
+  const rolloutBuild = request.approvalId !== undefined;
+  if (rolloutBuild && (request.kind !== "build" || !validApproval(request))) return state;
+  if (rolloutBuild && state.permits.some((permit) => permit.type === "rollout-build" && sameApproval(permit, request))) return state;
   if (state.settled.some(({ permit, outcome }) => rolloutBuild
-    ? sameApproval(permit, request)
-    : permit.approvalId === undefined && permit.id === request.id && matchesIntent(state, permit) && (outcome === "success" || outcome === "failed"))) return state;
+    ? permit.type === "rollout-build" && sameApproval(permit, request)
+    : permit.type === "ordinary" && permit.id === request.id && matchesIntent(state, permit) && (outcome === "success" || outcome === "failed"))) return state;
   const onTarget = request.runner === state.target;
   const allowed = rolloutBuild
     ? state.phase === "held" && onTarget && request.attempt === state.attempt && state.approvals.some((approval) => matches(request, approval))
@@ -83,7 +88,7 @@ function admit(state, request, registryReadable = true) {
     ? ["rollout", request.attempt, request.approvalId]
     : ["ordinary", request.id, state.settled.length]);
   const permit = {
-    ...request, repo,
+    ...request, repo, type: rolloutBuild ? "rollout-build" : "ordinary",
     host: request.host ?? 0, instance: request.instance ?? "default-instance", phase: state.phase, correlationKey,
     ...(state.phase === "replay" && { replayAttempt: state.attempt }),
   };
@@ -128,12 +133,13 @@ function reauthorize(state, previousId, approvalId) {
 }
 
 function validDeferral(state, review, id, deferral) {
+  const intent = resolveIntent(state, id);
   return review?.outcome === "failed" && deferral?.id === id
     && nonempty(deferral.owner) && nonempty(deferral.evidence?.reference)
     && deferral.evidence.correlationKey === review.permit.correlationKey
     && Array.isArray(deferral.scopes) && deferral.scopes.length > 0 && deferral.scopes.every((scope) =>
-      scope?.kind === "repo-intake" ? state.repoHolds.includes(scope.target)
-        : scope?.kind === "merge" && state.mergeHolds.includes(scope.target));
+      scope?.kind === "repo-intake" ? scope.target === intent?.repo && state.repoHolds.includes(scope.target)
+        : scope?.kind === "merge" && scope.target === intent?.pr && state.mergeHolds.includes(scope.target));
 }
 
 function deferReplay(state, deferral) {
@@ -149,10 +155,10 @@ function fenceCaller(state, correlationKey) {
 function ownsOpenPermit(state, correlationKey, host, instance) {
   return validRegistry(state) && !state.fencedCallers.includes(correlationKey) && state.permits.some((permit) =>
     permit.correlationKey === correlationKey && permit.host === host && permit.instance === instance &&
-    (permit.approvalId === undefined || (permit.attempt === state.attempt && permit.runner === state.target)) &&
+    (permit.type === "ordinary" || (permit.type === "rollout-build" && permit.attempt === state.attempt && permit.runner === state.target)) &&
     (permit.phase !== "replay" || (state.phase === "replay" && permit.replayAttempt === state.attempt && permit.runner === state.target &&
       state.replay.includes(permit.id) && replayIsCurrent(state) && requiredBuildsReady(state))) &&
-    (permit.approvalId !== undefined || (matchesIntent(state, permit) && repoMayRun(state, permit.repo))));
+    (permit.type !== "ordinary" || (matchesIntent(state, permit) && repoMayRun(state, permit.repo))));
 }
 
 function writeClaim(state, correlationKey, { host, instance }) {
@@ -160,14 +166,31 @@ function writeClaim(state, correlationKey, { host, instance }) {
   return { ...state, claims: [...state.claims, correlationKey] };
 }
 
-function dispatchProviderCall(state, correlationKey, host, instance) {
+function reserveProviderCall(state, correlationKey, host, instance) {
   if (!ownsOpenPermit(state, correlationKey, host, instance)) return state;
   if (!state.providerIdempotent && state.dispatched.includes(correlationKey)) return state;
+  const send = { id: state.dispatched.length + 1, correlationKey, host, instance };
   return {
     ...state,
     dispatched: [...state.dispatched, correlationKey],
-    inTransit: [...state.inTransit, { id: state.dispatched.length + 1, correlationKey }],
+    reservedSends: [...state.reservedSends, send],
   };
+}
+
+function transmitReservedCall(state, send, host, instance) {
+  const index = state.reservedSends.findIndex((record) =>
+    record.id === send.id && record.correlationKey === send.correlationKey && record.host === host && record.instance === instance);
+  if (index === -1 || state.fencedCallers.includes(send.correlationKey)) return state;
+  return {
+    ...state,
+    reservedSends: state.reservedSends.toSpliced(index, 1),
+    inTransit: [...state.inTransit, { id: send.id, correlationKey: send.correlationKey }],
+  };
+}
+
+function dispatchProviderCall(state, correlationKey, host, instance) {
+  const reserved = reserveProviderCall(state, correlationKey, host, instance);
+  return reserved === state ? state : transmitReservedCall(reserved, reserved.reservedSends.at(-1), host, instance);
 }
 
 function recordRejectedTransmission(state, evidence) {
@@ -209,11 +232,12 @@ function settle(state, id, unsentProof) {
     && !state.inTransit.some((item) => item.correlationKey === permit.correlationKey) && !state.providerCalls.includes(permit.correlationKey);
   const outcome = provenUnsent ? "unsent" : observed;
   if (!provenUnsent && !terminalProviderOutcome(outcome)) return state;
-  const settledOutcome = outcome === "retryable" && permit.approvalId !== undefined ? "failed" : outcome;
+  const settledOutcome = outcome === "retryable" && permit.type === "rollout-build" ? "failed" : outcome;
   return {
     ...state,
     permits: state.permits.filter((item) => item.id !== id),
     claims: state.claims.filter((key) => key !== permit.correlationKey),
+    reservedSends: state.reservedSends.filter(({ correlationKey }) => correlationKey !== permit.correlationKey),
     settled: [...state.settled, { permit, outcome: settledOutcome }],
   };
 }
@@ -791,10 +815,53 @@ test("a selected intent ID cannot authorize or complete a different operation", 
   const replay = { ...initial(), phase: "replay", requiredBuilds: [] };
   const impostor = { ...deferredReview, kind: "launch" };
   assert.equal(admit(replay, impostor), replay);
-  const previousLaunch = { permit: impostor, outcome: "success" };
+  const previousLaunch = { permit: { ...impostor, type: "ordinary", repo: approvedBuild.repo }, outcome: "success" };
   const stale = { ...replay, settled: [previousLaunch] };
   assert.equal(transition(stale, "normal"), stale);
   const permitted = admit(stale, deferredReview);
   assert.equal(permitted.permits[0].kind, "review");
   assert.equal(transition(succeed(permitted, deferredReview.id), "normal").phase, "normal");
+});
+
+test("reservation and revocation account for either dispatch ordering", () => {
+  const replay = { ...initial(), phase: "replay", requiredBuilds: [] };
+  const active = admit(replay, deferredReview);
+  const { correlationKey, host, instance } = active.permits[0];
+  const changes = { target: "replacement-target" };
+  const invalidated = { ...active, ...changes };
+  assert.equal(reserveProviderCall(invalidated, correlationKey, host, instance), invalidated);
+  const reserved = reserveProviderCall(active, correlationKey, host, instance);
+  const [send] = reserved.reservedSends;
+  const afterReservation = { ...reserved, ...changes };
+  assert.equal(transition(afterReservation, "held"), afterReservation);
+  const sent = transmitReservedCall(afterReservation, send, host, instance);
+  assert.deepEqual(sent.inTransit, [{ id: send.id, correlationKey }]);
+  assert.equal(transition(sent, "held"), sent);
+  const finished = succeed(acceptProviderCall(sent, correlationKey), deferredReview.id);
+  assert.equal(transition(finished, "held").phase, "held");
+});
+
+test("deferral protections must cover the originally selected repository or PR", () => {
+  const replay = { ...initial(), phase: "replay", requiredBuilds: [], repoHolds: [], mergeHolds: ["owner/repo#2"] };
+  const active = admit(replay, deferredReview);
+  const failed = settle(resultFor(active, deferredReview.id, "failed"), deferredReview.id);
+  const evidence = { correlationKey: active.permits[0].correlationKey, reference: "terminal failure" };
+  const protectedElsewhere = { ...failed, repoHolds: ["owner/other"] };
+  for (const scope of [{ kind: "repo-intake", target: "owner/other" }, { kind: "merge", target: "owner/repo#2" }]) {
+    assert.equal(deferReplay(protectedElsewhere, { id: deferredReview.id, owner: "operator", evidence, scopes: [scope] }), protectedElsewhere);
+  }
+  const protectedPr = { ...failed, mergeHolds: ["owner/repo#1"] };
+  const deferred = deferReplay(protectedPr, { id: deferredReview.id, owner: "operator", evidence, scopes: [{ kind: "merge", target: "owner/repo#1" }] });
+  assert.equal(transition(deferred, "normal").phase, "normal");
+});
+
+test("approval metadata cannot turn an original review into a rollout build permit", () => {
+  const current = initial();
+  const malformed = { ...deferredReview, attempt: current.attempt, approvalId: approvedBuild.approvalId };
+  assert.equal(admit(current, malformed), current);
+  const allowed = admit(current, deferredReview);
+  const { correlationKey, host, instance } = allowed.permits[0];
+  assert.equal(allowed.permits[0].type, "ordinary");
+  const held = { ...allowed, repoHolds: [approvedBuild.repo] };
+  assert.equal(reserveProviderCall(held, correlationKey, host, instance), held);
 });
