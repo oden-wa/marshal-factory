@@ -258,11 +258,11 @@ async function admissionPass() {
   if (current.phase === "normal") return { phase: current.phase, attempt: current.attempt };
   const wanted = baseImageWanted();
   const inputs = inputsDigest(wanted.pinned);
-  const base = wanted.drift.length > 0 ? { inputs, drift: wanted.drift, result: await baseImage({ grant: "build", step: "base-image", build: { kind: "base", inputs } }) } : undefined;
+  const base = wanted.drift.length > 0 ? { inputs, drift: wanted.drift, result: await isolated(() => baseImage({ grant: "build", step: "base-image", build: { kind: "base", inputs } })) } : undefined;
   const repos = [];
   for (const build of current.builds) {
     if (build.kind !== "repo") continue;
-    repos.push(await admission.run({ grant: "build", step: "repo-image", build }, () => advanceApprovedBuild(build.repo, build.commit)));
+    repos.push(await isolated(() => admission.run({ grant: "build", step: "repo-image", build }, () => advanceApprovedBuild(build.repo, build.commit))));
   }
   return { phase: current.phase, attempt: current.attempt, ...(base && { base }), ...(repos.length > 0 && { repos }) };
 }
