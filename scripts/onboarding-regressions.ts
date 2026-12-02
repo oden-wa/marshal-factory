@@ -658,7 +658,9 @@ try {
 
   const completeAgent = async (repo: string, result: { prUrl: string } | { failed: string }) => {
     const payload = "prUrl" in result ? { recipe: agentRecipe, ...result } : result;
-    sandboxOf((await detail(repo)).run?.sandboxId).files.set(runner.ONBOARDING_RESULT, JSON.stringify(payload));
+    const sandbox = sandboxOf((await detail(repo)).run?.sandboxId);
+    assert.ok(sandbox, `expected an active onboarding agent for ${repo}`);
+    sandbox.files.set(runner.ONBOARDING_RESULT, JSON.stringify(payload));
     if ("prUrl" in result) reviewerRuns.set(result.prUrl, ["bugbot", "kody"]);
     threadState = "stopped";
     try {
@@ -1030,7 +1032,6 @@ try {
 
   const MANUAL_REGISTERED = `${NS}/manual-after-registration`;
   const registeredPr = `https://github.com/${MANUAL_REGISTERED}/pull/7`;
-  const latePr = `https://github.com/${MANUAL_REGISTERED}/pull/8`;
   await insert(MANUAL_REGISTERED, "analyzing");
   await pauseAtTransaction("before", () => runner.onboardRepo(MANUAL_REGISTERED), async () => {
     await runner.onboardRepo(MANUAL_REGISTERED);
@@ -1038,8 +1039,8 @@ try {
     assert.equal((await detail(MANUAL_REGISTERED)).reviewerProbe?.pr, registeredPr);
     await writeRepository(db, { ...manual, repo: MANUAL_REGISTERED }, OWNER, new Date());
   });
-  await completeAgent(MANUAL_REGISTERED, { prUrl: latePr });
-  assert.equal((await detail(MANUAL_REGISTERED)).recipePr, latePr);
+  assert.deepEqual([(await detail(MANUAL_REGISTERED)).recipePr, (await detail(MANUAL_REGISTERED)).run], [registeredPr, undefined],
+    "a delayed claim cannot re-register the canceled probe");
   await runner.advanceOnboarding({ only: [MANUAL_REGISTERED] });
   await checkProbe(MANUAL_REGISTERED, ["bugbot"]);
 
