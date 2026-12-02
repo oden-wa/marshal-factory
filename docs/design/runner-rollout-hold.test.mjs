@@ -44,25 +44,42 @@ const approvedExecution = (state, approval) => state.settled.find(({ permit }) =
   permit.type === "rollout-build" && permit.phase === "held" && permit.attempt === state.attempt && permit.runner === state.target && matches(permit, approval));
 
 const nonempty = (value) => typeof value === "string" && value.trim().length > 0;
+const positiveInteger = (value) => Number.isSafeInteger(value) && value > 0;
+const plainRecord = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
+const validList = (value, element) => Array.isArray(value) && value.every(element);
 const validBuild = (build) => nonempty(build?.id) && nonempty(build.repo) && nonempty(build.input);
 const validApproval = (approval) => validBuild(approval) && approval.kind === "build" &&
   nonempty(approval.attempt) && nonempty(approval.approvalId) && nonempty(approval.runner);
 const allBuildApprovals = (state) => [...state.approvals, ...state.repairApprovals];
 const validPermit = (permit) => nonempty(permit?.id) && nonempty(permit.kind) && nonempty(permit.repo) &&
   nonempty(permit.correlationKey) && nonempty(permit.instance) && Number.isInteger(permit.host) &&
-  ["normal", "held", "replay"].includes(permit.phase) &&
-  (permit.type === "ordinary" || (buildPermit(permit) && validApproval(permit)));
+  nonempty(permit.runner) && (
+    (permit.type === "ordinary" && permit.phase === "normal") ||
+    (permit.type === "ordinary" && permit.phase === "replay" && nonempty(permit.replayAttempt) && positiveInteger(permit.replayPlanVersion)) ||
+    (permit.type === "rollout-build" && permit.phase === "held" && validApproval(permit)) ||
+    (permit.type === "repair-build" && permit.phase === "normal" && validApproval(permit))
+  );
 const validSettlement = (record) => validPermit(record?.permit) && ["success", "failed", "retryable", "unsent"].includes(record.outcome);
+const openInPhase = (permit, phase) => permit.phase === phase || (phase === "closing" && permit.phase === "normal");
+const validTransmission = (send) => positiveInteger(send?.id) && nonempty(send.correlationKey);
+const validReservation = (send) => validTransmission(send) && Number.isInteger(send.host) && nonempty(send.instance);
+const validAcceptance = (event) => positiveInteger(event?.transmissionId) && nonempty(event.correlationKey) && nonempty(event.providerRunId);
+const validObservation = (result) => nonempty(result?.id) && nonempty(result.outcome);
 const validRegistry = (state) => ["normal", "closing", "held", "replay"].includes(state?.phase)
   && nonempty(state.attempt) && nonempty(state.target) && Array.isArray(state.replay) && state.replay.every(nonempty)
   && new Set(state.replay).size === state.replay.length && Array.isArray(state.replayDeferrals)
-  && Number.isSafeInteger(state.replayPlanVersion) && state.replayPlanVersion > 0
-  && Array.isArray(state.permits) && state.permits.every(validPermit)
-  && Array.isArray(state.settled) && state.settled.every(validSettlement)
+  && positiveInteger(state.replayPlanVersion)
+  && validList(state.permits, (permit) => validPermit(permit) && openInPhase(permit, state.phase))
+  && validList(state.settled, validSettlement)
+  && validList(state.reservedSends, validReservation) && validList(state.inTransit, validTransmission)
+  && validList(state.providerAcceptances, validAcceptance) && validList(state.dispatched, nonempty)
+  && validList(state.claims, nonempty) && validList(state.fencedCallers, nonempty)
+  && plainRecord(state.externalRuns) && Object.values(state.externalRuns).every(validObservation)
+  && typeof state.providerIdempotent === "boolean"
   && Array.isArray(state.requiredBuilds) && state.requiredBuilds.every(validBuild)
   && Array.isArray(state.repoHolds) && state.repoHolds.every(nonempty)
   && Array.isArray(state.mergeHolds) && state.mergeHolds.every(nonempty)
-  && state.intents !== null && typeof state.intents === "object" && !Array.isArray(state.intents)
+  && plainRecord(state.intents)
   && Array.isArray(state.degradedBuilds) && Array.isArray(state.approvals) && state.approvals.every(validApproval)
   && Array.isArray(state.repairApprovals) && state.repairApprovals.every((approval) => validApproval(approval) && approval.repair === true)
   && new Set(allBuildApprovals(state).map(({ attempt, approvalId }) => JSON.stringify([attempt, approvalId]))).size === allBuildApprovals(state).length;
@@ -147,7 +164,7 @@ function transition(state, phase) {
 }
 
 function reauthorize(state, previousId, approvalId) {
-  if (!validRegistry(state)) return state;
+  if (!validRegistry(state) || !nonempty(approvalId)) return state;
   const previous = state.approvals.find((approval) => approval.approvalId === previousId && approval.attempt === state.attempt);
   if (state.phase !== "held" || !previous) return state;
   const outcome = approvedExecution(state, previous)?.outcome;
@@ -225,13 +242,13 @@ function dispatchProviderCall(state, correlationKey, host, instance) {
 }
 
 function recordRejectedTransmission(state, evidence) {
-  if (evidence.status !== "rejected-before-start" || !nonempty(evidence.reference)) return state;
+  if (!validRegistry(state) || evidence?.status !== "rejected-before-start" || !nonempty(evidence.reference)) return state;
   const index = state.inTransit.findIndex(({ id, correlationKey }) => id === evidence.id && correlationKey === evidence.correlationKey);
   return index === -1 ? state : { ...state, inTransit: state.inTransit.toSpliced(index, 1) };
 }
 
 function acceptProviderCall(state, correlationKey, transmissionId, providerRunId = `provider:${correlationKey}`) {
-  if (!nonempty(providerRunId)) return state;
+  if (!validRegistry(state) || !nonempty(providerRunId)) return state;
   const index = state.inTransit.findIndex((item) => item.correlationKey === correlationKey && item.id === transmissionId);
   if (index === -1) return state;
   return {
@@ -1027,4 +1044,49 @@ test("a reservation cannot transmit without its valid open permit", () => {
   }
   const closing = transition(reserved, "closing");
   assert.equal(transmitReservedCall(closing, send, host, instance).inTransit.length, 1);
+});
+
+test("held rejects ordinary permits while closing drains permits from normal", () => {
+  const active = admit(initial(), deferredReview);
+  const permit = active.permits[0];
+  const { correlationKey, host, instance } = permit;
+  for (const forged of [permit, { ...permit, phase: "held" }]) {
+    const held = { ...active, phase: "held", permits: [forged] };
+    assert.equal(writeClaim(held, correlationKey, { host, instance }), held);
+    assert.equal(dispatchProviderCall(held, correlationKey, host, instance), held);
+  }
+  const reserved = reserveProviderCall(active, correlationKey, host, instance);
+  const held = { ...reserved, phase: "held" };
+  assert.equal(transmitReservedCall(held, reserved.reservedSends[0], host, instance), held);
+  const closing = transition(active, "closing");
+  assert.equal(dispatchProviderCall(closing, correlationKey, host, instance).inTransit.length, 1);
+});
+
+test("invalid replacement approval IDs leave the current failed approval intact", () => {
+  const held = { ...initial(), phase: "held" };
+  const failed = settle(resultFor(admit(held, approvedBuild), approvedBuild.id, "failed"), approvedBuild.id);
+  for (const id of ["", "  ", undefined, null, 4]) {
+    assert.equal(reauthorize(failed, approvedBuild.approvalId, id), failed);
+  }
+  const next = { ...approvedBuild, approvalId: "replacement-approved" };
+  const retried = admit(reauthorize(failed, approvedBuild.approvalId, next.approvalId), next);
+  assert.equal(retried.permits[0].approvalId, next.approvalId);
+});
+
+test("malformed send ledgers refuse reservations, transmissions, and settlement", () => {
+  const active = admit(initial(), deferredReview);
+  const { correlationKey, host, instance } = active.permits[0];
+  const reserved = reserveProviderCall(active, correlationKey, host, instance);
+  const [send] = reserved.reservedSends;
+  const sent = transmitReservedCall(reserved, send, host, instance);
+  const finished = resultFor(acceptDispatchedCall(sent, correlationKey), deferredReview.id, "success");
+  for (const field of ["reservedSends", "inTransit"]) {
+    for (const value of [undefined, null, {}, [null], [{}], [{ ...send, id: 0 }], [{ ...send, correlationKey: " " }]]) {
+      const malformed = { ...reserved, [field]: value };
+      assert.equal(reserveProviderCall(malformed, correlationKey, host, instance), malformed);
+      assert.equal(transmitReservedCall(malformed, send, host, instance), malformed);
+      const malformedFinished = { ...finished, [field]: value };
+      assert.equal(settle(malformedFinished, deferredReview.id), malformedFinished);
+    }
+  }
 });
