@@ -9,6 +9,7 @@ const initial = () => ({
   permits: [],
   attempt: "rollout-1",
   target: "target-sha",
+  requiredBuilds: [{ id: approvedBuild.id, repo: approvedBuild.repo, input: approvedBuild.input }],
   approvals: [approvedBuild],
   replay: deferredReview.id,
   replayDeferral: null,
@@ -17,6 +18,7 @@ const initial = () => ({
   fencedCallers: [],
   providerCalls: [],
   dispatched: [],
+  inTransit: [],
   providerIdempotent: false,
 });
 
@@ -54,7 +56,8 @@ function transition(state, phase) {
   if (state.permits.length) return state;
   const replaySucceeded = finishedReview(state)?.outcome === "success";
   if ((state.phase === "closing" && phase === "held")
-    || (state.phase === "held" && phase === "replay" && state.approvals.every((approval) => approvedOutcome(state, approval) === "success"))
+    || (state.phase === "held" && phase === "replay" && state.requiredBuilds.every((build) => state.approvals.some((approval) =>
+      matches(approval, build) && approvedOutcome(state, approval) === "success")))
     || (state.phase === "replay" && phase === "normal" && (replaySucceeded || state.replayDeferral?.id === state.replay))) return { ...state, phase };
   return state;
 }
@@ -85,11 +88,21 @@ function fenceCaller(state, correlationKey) {
 }
 
 function dispatchProviderCall(state, correlationKey) {
-  if (state.fencedCallers.includes(correlationKey)) return state;
+  if (state.fencedCallers.includes(correlationKey) || !state.permits.some((permit) => permit.correlationKey === correlationKey)) return state;
   if (!state.providerIdempotent && state.dispatched.includes(correlationKey)) return state;
   return {
     ...state,
     dispatched: [...state.dispatched, correlationKey],
+    inTransit: [...state.inTransit, correlationKey],
+  };
+}
+
+function acceptProviderCall(state, correlationKey) {
+  const index = state.inTransit.indexOf(correlationKey);
+  if (index === -1) return state;
+  return {
+    ...state,
+    inTransit: state.inTransit.toSpliced(index, 1),
     providerCalls: state.providerCalls.includes(correlationKey) ? state.providerCalls : [...state.providerCalls, correlationKey],
   };
 }
@@ -112,7 +125,8 @@ function settle(state, id, unsentProof) {
   const observed = state.externalRuns[permit.correlationKey]?.outcome;
   const provenUnsent = observed === undefined && unsentProof?.correlationKey === permit.correlationKey
     && unsentProof.callerFenced && unsentProof.earlierCallsExcluded && unsentProof.claimRecovered
-    && state.fencedCallers.includes(permit.correlationKey) && !state.providerCalls.includes(permit.correlationKey);
+    && state.fencedCallers.includes(permit.correlationKey)
+    && !state.inTransit.includes(permit.correlationKey) && !state.providerCalls.includes(permit.correlationKey);
   const outcome = provenUnsent ? "unsent" : observed;
   if (!provenUnsent && !terminalProviderOutcome(outcome)) return state;
   const settledOutcome = outcome === "retryable" && permit.approvalId !== undefined ? "failed" : outcome;
@@ -293,7 +307,7 @@ test("a proven unsent call can be cleared without ever admitting it late", () =>
   assert.equal(settle(closing, deferredReview.id, { ...proof, earlierCallsExcluded: false }), closing);
   assert.equal(settle(closing, deferredReview.id, { ...proof, correlationKey: "other-execution" }), closing);
   assert.equal(settle(setProviderResult(closing, correlationKey, "running"), deferredReview.id, proof).permits.length, 1);
-  const attempted = dispatchProviderCall(closing, correlationKey);
+  const attempted = acceptProviderCall(dispatchProviderCall(closing, correlationKey), correlationKey);
   assert.ok(attempted.providerCalls.includes(correlationKey), "an unfenced caller can reach the provider");
   const fenced = fenceCaller(closing, correlationKey);
   assert.equal(settle(fenceCaller(attempted, correlationKey), deferredReview.id, proof).permits.length, 1,
@@ -301,7 +315,7 @@ test("a proven unsent call can be cleared without ever admitting it late", () =>
   const cleared = settle(fenced, deferredReview.id, proof);
   const held = transition(cleared, "held");
   assert.equal(held.phase, "held");
-  assert.deepEqual(dispatchProviderCall(held, correlationKey).providerCalls, [],
+  assert.deepEqual(acceptProviderCall(dispatchProviderCall(held, correlationKey), correlationKey).providerCalls, [],
     "the old caller cannot cause an actual provider acceptance after being fenced");
   const build = admit(held, approvedBuild);
   const buildKey = build.permits[0].correlationKey;
@@ -349,9 +363,9 @@ test("a lost response cannot create a second provider run", () => {
   for (const providerIdempotent of [true, false]) {
     const active = admit({ ...initial(), providerIdempotent }, deferredReview);
     const { correlationKey } = active.permits[0];
-    const delivered = dispatchProviderCall(active, correlationKey);
+    const delivered = acceptProviderCall(dispatchProviderCall(active, correlationKey), correlationKey);
     const restarted = JSON.parse(JSON.stringify(delivered));
-    const repeated = dispatchProviderCall(restarted, correlationKey);
+    const repeated = acceptProviderCall(dispatchProviderCall(restarted, correlationKey), correlationKey);
     assert.deepEqual(repeated.providerCalls, [correlationKey]);
     assert.equal(repeated.dispatched.length, providerIdempotent ? 2 : 1);
     assert.equal(settle(repeated, deferredReview.id), repeated);
@@ -360,7 +374,11 @@ test("a lost response cannot create a second provider run", () => {
 
 test("every required rebuild must be successful before replay", () => {
   const baseImage = { ...approvedBuild, id: "base-image", approvalId: "base-1", repo: "base", input: "base-input" };
-  const held = { ...initial(), phase: "held", approvals: [approvedBuild, baseImage] };
+  const plan = initial();
+  const held = { ...plan, phase: "held",
+    requiredBuilds: [...plan.requiredBuilds, { id: baseImage.id, repo: baseImage.repo, input: baseImage.input }],
+    approvals: [approvedBuild, baseImage],
+  };
   const repoReady = succeed(admit(held, approvedBuild), approvedBuild.id);
   assert.equal(transition(repoReady, "replay"), repoReady);
   const failed = settle(resultFor(admit(repoReady, baseImage), baseImage.id, "failed"), baseImage.id);
@@ -368,4 +386,38 @@ test("every required rebuild must be successful before replay", () => {
   const next = { ...baseImage, approvalId: "base-retry" };
   const retry = admit(reauthorize(failed, baseImage.approvalId, next.approvalId), next);
   assert.equal(transition(succeed(retry, next.id), "replay").phase, "replay");
+});
+
+test("work rejected by admission cannot reach the provider", () => {
+  const held = { ...initial(), phase: "held" };
+  const blocked = admit(held, deferredReview);
+  assert.equal(blocked, held);
+  const key = JSON.stringify(["ordinary", deferredReview.id, 0]);
+  const sent = dispatchProviderCall(blocked, key);
+  assert.equal(sent, held);
+  assert.deepEqual(acceptProviderCall(sent, key).providerCalls, []);
+});
+
+test("fencing a caller does not cancel a request already in transit", () => {
+  const closing = transition(admit(initial(), deferredReview), "closing");
+  const { correlationKey } = closing.permits[0];
+  const sent = dispatchProviderCall(closing, correlationKey);
+  const fenced = fenceCaller(sent, correlationKey);
+  assert.deepEqual(fenced.providerCalls, []);
+  const proof = { correlationKey, callerFenced: true, earlierCallsExcluded: true, claimRecovered: true };
+  assert.equal(settle(fenced, deferredReview.id, proof), fenced);
+  assert.equal(transition(fenced, "held"), fenced);
+  const accepted = acceptProviderCall(fenced, correlationKey);
+  assert.deepEqual(accepted.providerCalls, [correlationKey]);
+  assert.equal(transition(accepted, "held"), accepted);
+  assert.equal(transition(succeed(accepted, deferredReview.id), "held").phase, "held");
+});
+
+test("a required build missing its approval keeps the rollout held", () => {
+  const held = { ...initial(), phase: "held", requiredBuilds: [
+    { id: approvedBuild.id, repo: approvedBuild.repo, input: approvedBuild.input },
+    { id: "base-image", repo: "base", input: "base-input" },
+  ] };
+  const finished = succeed(admit(held, approvedBuild), approvedBuild.id);
+  assert.equal(transition(finished, "replay"), finished);
 });
