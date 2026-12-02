@@ -167,7 +167,7 @@ async function main() {
         if (open.length > 0) refuse(`replayed intents are still open: ${open.map((i) => i.id).join(", ")}`);
         // An approved repo build holds a permit only while a runner advances it, so a running one is looked up.
         const approved = new Set(held.builds.flatMap((b) => (b.kind === "repo" ? [b.repo.toLowerCase()] : [])));
-        const building = (await tx.select().from(repoSettings)).filter((r) => approved.has(r.repo.toLowerCase()) && parseDetail(r.onboarding_detail).run);
+        const building = (await tx.select().from(repoSettings)).filter((r) => approved.has(r.repo.toLowerCase()) && parseDetail(r.onboarding_detail).run?.kind === "build");
         if (building.length > 0) refuse(`approved image builds are still running: ${building.map((r) => r.repo).join(", ")}`);
         const permits = await tx.select().from(runnerAdmissionPermits);
         if (permits.length > 0) refuse(`permits are still open: ${permits.map((p) => `${p.id} (${p.machine_id} ${p.kind} ${p.step})`).join(", ")}`);

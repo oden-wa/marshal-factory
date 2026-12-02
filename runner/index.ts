@@ -269,7 +269,9 @@ async function admissionPass() {
   const repos = [];
   for (const build of current.builds) {
     if (build.kind !== "repo") continue;
-    repos.push(await isolated(() => admission.run({ grant: "build", step: "repo-image", build }, () => advanceApprovedBuild(build.repo, build.commit))));
+    repos.push(await isolated(() => admission.run<unknown>({ grant: "build", step: "repo-image", build }, async (permit) =>
+      // Released since the row was read: the build is ordinary onboarding's now, and the approved commit no longer applies.
+      permit.admission.phase === "held" ? advanceApprovedBuild(build.repo, build.commit) : { repo: build.repo, skipped: "released" })));
   }
   return { phase: current.phase, attempt: current.attempt, ...(base && { base }), ...(repos.length > 0 && { repos }) };
 }
