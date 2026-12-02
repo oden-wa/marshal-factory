@@ -21,7 +21,7 @@ const approvedOutcome = (state) => state.settled.find(({ permit }) => permit.pha
 function admit(state, request, registryReadable = true) {
   if (!registryReadable || state.permits.some(({ id }) => id === request.id)) return state;
   if (state.settled.some(({ permit }) => permit.id === request.id
-    && (request.kind !== "build" || (permit.phase === state.phase && matches(permit, request))))) return state;
+    && (request.kind !== "build" || permit.phase === state.phase))) return state;
   const onTarget = request.runner === state.target;
   const allowed = state.phase === "normal"
     || (state.phase === "held" && onTarget && matches(request, state.approval))
@@ -99,7 +99,9 @@ test("held startup admits one approved rebuild across hosts and revisions", () =
   assert.equal(admit(restarted, { ...approvedBuild, host: 1 }), restarted);
   assert.equal(settle(restarted, approvedBuild.id), restarted, "the correlated provider run is still active");
   assert.equal(transition(restarted, "replay"), restarted);
-  assert.equal(transition(succeed(restarted, approvedBuild.id), "replay").phase, "replay");
+  const completed = succeed(restarted, approvedBuild.id);
+  assert.equal(admit(completed, { ...approvedBuild, host: 1 }), completed, "approval is consumed across hosts after success");
+  assert.equal(transition(completed, "replay").phase, "replay");
 });
 
 test("rebuild failure needs fresh approval and a failure-free result", () => {
