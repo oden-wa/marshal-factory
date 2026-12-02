@@ -17,7 +17,8 @@ const initial = () => ({
   repoHolds: [],
   mergeHolds: [],
   replay: [deferredReview.id],
-  replayScope: { attempt: "rollout-1", target: "target-sha", ids: [deferredReview.id] },
+  replayPlanVersion: 1,
+  replayScope: { version: 1, attempt: "rollout-1", target: "target-sha", ids: [deferredReview.id] },
   intents: Object.fromEntries([...ordinary, deferredReview, { id: "second-review", kind: "review" },
     { id: "image-1", kind: "build" }, { id: "prior-resume", kind: "resume" }]
     .map(({ id, kind }) => [id, {
@@ -28,7 +29,7 @@ const initial = () => ({
   settled: [],
   externalRuns: {},
   fencedCallers: [],
-  providerCalls: [],
+  providerAcceptances: [],
   dispatched: [],
   reservedSends: [],
   inTransit: [],
@@ -55,6 +56,7 @@ const validSettlement = (record) => validPermit(record?.permit) && ["success", "
 const validRegistry = (state) => ["normal", "closing", "held", "replay"].includes(state?.phase)
   && nonempty(state.attempt) && nonempty(state.target) && Array.isArray(state.replay) && state.replay.every(nonempty)
   && new Set(state.replay).size === state.replay.length && Array.isArray(state.replayDeferrals)
+  && Number.isSafeInteger(state.replayPlanVersion) && state.replayPlanVersion > 0
   && Array.isArray(state.permits) && state.permits.every(validPermit)
   && Array.isArray(state.settled) && state.settled.every(validSettlement)
   && Array.isArray(state.requiredBuilds) && state.requiredBuilds.every(validBuild)
@@ -65,12 +67,15 @@ const validRegistry = (state) => ["normal", "closing", "held", "replay"].include
   && Array.isArray(state.repairApprovals) && state.repairApprovals.every((approval) => validApproval(approval) && approval.repair === true)
   && new Set(allBuildApprovals(state).map(({ attempt, approvalId }) => JSON.stringify([attempt, approvalId]))).size === allBuildApprovals(state).length;
 
-const replayIsCurrent = (state) => state.replayScope?.attempt === state.attempt && state.replayScope?.target === state.target
+const replayIsCurrent = (state) => state.replayScope?.version === state.replayPlanVersion
+  && state.replayScope.attempt === state.attempt && state.replayScope?.target === state.target
   && Array.isArray(state.replayScope.ids) && state.replayScope.ids.length === state.replay.length
   && state.replay.every((id, index) => id === state.replayScope.ids[index]);
-const selectReplay = (state, ids = state.replay) => ({
-  ...state, replay: ids, replayScope: { attempt: state.attempt, target: state.target, ids: [...ids] },
-});
+const selectReplay = (state, ids = state.replay) => {
+  const version = state.replayPlanVersion + 1;
+  return { ...state, replay: ids, replayPlanVersion: version,
+    replayScope: { version, attempt: state.attempt, target: state.target, ids: [...ids] } };
+};
 const changeRollout = (state, { attempt = state.attempt, target = state.target }) =>
   attempt === state.attempt && target === state.target ? state : { ...state, attempt, target, replayScope: null };
 const resolveIntent = (state, id) => Object.hasOwn(state.intents, id) ? state.intents[id] : undefined;
@@ -111,7 +116,7 @@ function admit(state, request, registryReadable = true) {
   const permit = {
     ...request, repo, type,
     host: request.host ?? 0, instance: request.instance ?? "default-instance", phase: state.phase, correlationKey,
-    ...(state.phase === "replay" && { replayAttempt: state.attempt }),
+    ...(state.phase === "replay" && { replayAttempt: state.attempt, replayPlanVersion: state.replayPlanVersion }),
   };
   return { ...state, permits: [...state.permits, permit] };
 }
@@ -174,11 +179,14 @@ function fenceCaller(state, correlationKey) {
   return { ...state, fencedCallers: [...state.fencedCallers, correlationKey] };
 }
 
+const isCaller = (record, correlationKey, host, instance) =>
+  record.correlationKey === correlationKey && record.host === host && record.instance === instance;
+
 function ownsOpenPermit(state, correlationKey, host, instance) {
   return validRegistry(state) && !state.fencedCallers.includes(correlationKey) && state.permits.some((permit) =>
-    permit.correlationKey === correlationKey && permit.host === host && permit.instance === instance &&
+    isCaller(permit, correlationKey, host, instance) &&
     (permit.type === "ordinary" || (buildPermit(permit) && buildMayRun(state, permit, permit.type))) &&
-    (permit.phase !== "replay" || (state.phase === "replay" && permit.replayAttempt === state.attempt && permit.runner === state.target &&
+    (permit.phase !== "replay" || (state.phase === "replay" && permit.replayAttempt === state.attempt && permit.replayPlanVersion === state.replayPlanVersion && permit.runner === state.target &&
       state.replay.includes(permit.id) && replayIsCurrent(state) && requiredBuildsReady(state))) &&
     (permit.type !== "ordinary" || (matchesIntent(state, permit) && repoMayRun(state, permit.repo))));
 }
@@ -200,8 +208,9 @@ function reserveProviderCall(state, correlationKey, host, instance) {
 }
 
 function transmitReservedCall(state, send, host, instance) {
+  if (!validRegistry(state) || !send || !state.permits.some((permit) => isCaller(permit, send.correlationKey, host, instance))) return state;
   const index = state.reservedSends.findIndex((record) =>
-    record.id === send.id && record.correlationKey === send.correlationKey && record.host === host && record.instance === instance);
+    record.id === send.id && isCaller(record, send.correlationKey, host, instance));
   if (index === -1 || state.fencedCallers.includes(send.correlationKey)) return state;
   return {
     ...state,
@@ -221,13 +230,14 @@ function recordRejectedTransmission(state, evidence) {
   return index === -1 ? state : { ...state, inTransit: state.inTransit.toSpliced(index, 1) };
 }
 
-function acceptProviderCall(state, correlationKey, transmissionId) {
+function acceptProviderCall(state, correlationKey, transmissionId, providerRunId = `provider:${correlationKey}`) {
+  if (!nonempty(providerRunId)) return state;
   const index = state.inTransit.findIndex((item) => item.correlationKey === correlationKey && item.id === transmissionId);
   if (index === -1) return state;
   return {
     ...state,
     inTransit: state.inTransit.toSpliced(index, 1),
-    providerCalls: state.providerCalls.includes(correlationKey) ? state.providerCalls : [...state.providerCalls, correlationKey],
+    providerAcceptances: [...state.providerAcceptances, { correlationKey, transmissionId, providerRunId }],
   };
 }
 
@@ -236,11 +246,14 @@ const acceptDispatchedCall = (state, correlationKey) => {
   return send ? acceptProviderCall(state, correlationKey, send.id) : state;
 };
 
+const providerRuns = (state, key) => new Set(state.providerAcceptances
+  .filter(({ correlationKey }) => correlationKey === key).map(({ providerRunId }) => providerRunId));
+
 const terminalProviderOutcome = (outcome) => outcome === "success" || outcome === "failed" || outcome === "retryable";
 
 function setProviderResult(state, correlationKey, outcome, providerRunId = `provider:${correlationKey}`) {
   if (!validRegistry(state) || !state.permits.some((permit) => permit.correlationKey === correlationKey)
-    || !state.providerCalls.includes(correlationKey) || providerRunId !== `provider:${correlationKey}`) return state;
+    || !providerRuns(state, correlationKey).has(providerRunId)) return state;
   const observed = state.externalRuns[correlationKey];
   if (terminalProviderOutcome(observed?.outcome)) return state;
   return {
@@ -253,14 +266,17 @@ function settle(state, id, unsentProof) {
   if (!validRegistry(state)) return state;
   const permit = state.permits.find((item) => item.id === id);
   if (!permit) return state;
-  const observed = state.externalRuns[permit.correlationKey]?.outcome;
+  const runs = providerRuns(state, permit.correlationKey);
+  if (runs.size > 1) return state;
+  const result = state.externalRuns[permit.correlationKey];
+  const observed = result && runs.has(result.id) ? result.outcome : undefined;
   const inTransit = state.inTransit.some((item) => item.correlationKey === permit.correlationKey);
   const reserved = state.reservedSends.some((item) => item.correlationKey === permit.correlationKey);
   const fenced = state.fencedCallers.includes(permit.correlationKey);
   if (inTransit || (reserved && !fenced)) return state;
   const provenUnsent = observed === undefined && unsentProof?.correlationKey === permit.correlationKey
     && unsentProof.callerFenced && unsentProof.earlierCallsExcluded && unsentProof.claimRecovered
-    && fenced && !state.providerCalls.includes(permit.correlationKey);
+    && fenced && runs.size === 0;
   const outcome = provenUnsent ? "unsent" : observed;
   if (!provenUnsent && !terminalProviderOutcome(outcome)) return state;
   const settledOutcome = outcome === "retryable" && buildPermit(permit) ? "failed" : outcome;
@@ -277,7 +293,7 @@ const resultFor = (state, id, outcome) => {
   const permit = state.permits.find((item) => item.id === id);
   assert.ok(permit);
   const { correlationKey, host, instance } = permit;
-  const accepted = state.providerCalls.includes(correlationKey) ? state
+  const accepted = providerRuns(state, correlationKey).size ? state
     : acceptDispatchedCall(dispatchProviderCall(state, correlationKey, host, instance), correlationKey);
   return setProviderResult(accepted, correlationKey, outcome);
 };
@@ -447,14 +463,14 @@ test("a proven unsent call can be cleared without ever admitting it late", () =>
   assert.equal(settle(closing, deferredReview.id, { ...proof, correlationKey: "other-execution" }), closing);
   assert.equal(settle(resultFor(closing, deferredReview.id, "running"), deferredReview.id, proof).permits.length, 1);
   const attempted = acceptDispatchedCall(dispatchProviderCall(closing, correlationKey, 0, "default-instance"), correlationKey);
-  assert.ok(attempted.providerCalls.includes(correlationKey), "an unfenced caller can reach the provider");
+  assert.ok(providerRuns(attempted, correlationKey).size === 1, "an unfenced caller can reach the provider");
   const fenced = fenceCaller(closing, correlationKey);
   assert.equal(settle(fenceCaller(attempted, correlationKey), deferredReview.id, proof).permits.length, 1,
     "an accepted provider call prevents settling as unsent before an outcome arrives");
   const cleared = settle(fenced, deferredReview.id, proof);
   const held = transition(cleared, "held");
   assert.equal(held.phase, "held");
-  assert.deepEqual(acceptDispatchedCall(dispatchProviderCall(held, correlationKey, 0, "default-instance"), correlationKey).providerCalls, [],
+  assert.deepEqual(acceptDispatchedCall(dispatchProviderCall(held, correlationKey, 0, "default-instance"), correlationKey).providerAcceptances, [],
     "the old caller cannot cause an actual provider acceptance after being fenced");
   const build = admit(held, approvedBuild);
   const buildKey = build.permits[0].correlationKey;
@@ -505,7 +521,7 @@ test("a lost response cannot create a second provider run", () => {
     const delivered = acceptDispatchedCall(dispatchProviderCall(active, correlationKey, 0, "default-instance"), correlationKey);
     const restarted = JSON.parse(JSON.stringify(delivered));
     const repeated = acceptDispatchedCall(dispatchProviderCall(restarted, correlationKey, 0, "default-instance"), correlationKey);
-    assert.deepEqual(repeated.providerCalls, [correlationKey]);
+    assert.deepEqual([...providerRuns(repeated, correlationKey)], [`provider:${correlationKey}`]);
     assert.equal(repeated.dispatched.length, providerIdempotent ? 2 : 1);
     assert.equal(settle(repeated, deferredReview.id), repeated);
   }
@@ -534,7 +550,7 @@ test("work rejected by admission cannot reach the provider", () => {
   const key = JSON.stringify(["ordinary", deferredReview.id, 0]);
   const sent = dispatchProviderCall(blocked, key, 0, "default-instance");
   assert.equal(sent, held);
-  assert.deepEqual(acceptDispatchedCall(sent, key).providerCalls, []);
+  assert.deepEqual(acceptDispatchedCall(sent, key).providerAcceptances, []);
 });
 
 test("fencing a caller does not cancel a request already in transit", () => {
@@ -542,12 +558,12 @@ test("fencing a caller does not cancel a request already in transit", () => {
   const { correlationKey } = closing.permits[0];
   const sent = dispatchProviderCall(closing, correlationKey, 0, "default-instance");
   const fenced = fenceCaller(sent, correlationKey);
-  assert.deepEqual(fenced.providerCalls, []);
+  assert.deepEqual(fenced.providerAcceptances, []);
   const proof = { correlationKey, callerFenced: true, earlierCallsExcluded: true, claimRecovered: true };
   assert.equal(settle(fenced, deferredReview.id, proof), fenced);
   assert.equal(transition(fenced, "held"), fenced);
   const accepted = acceptDispatchedCall(fenced, correlationKey);
-  assert.deepEqual(accepted.providerCalls, [correlationKey]);
+  assert.deepEqual([...providerRuns(accepted, correlationKey)], [`provider:${correlationKey}`]);
   assert.equal(transition(accepted, "held"), accepted);
   assert.equal(transition(succeed(accepted, deferredReview.id), "held").phase, "held");
 });
@@ -566,7 +582,7 @@ test("only the host holding the permit can dispatch", () => {
   const { correlationKey } = active.permits[0];
   assert.equal(dispatchProviderCall(active, correlationKey, 0, "default-instance"), active);
   const sent = dispatchProviderCall(active, correlationKey, 1, "default-instance");
-  assert.deepEqual(acceptDispatchedCall(sent, correlationKey).providerCalls, [correlationKey]);
+  assert.deepEqual([...providerRuns(acceptDispatchedCall(sent, correlationKey), correlationKey)], [`provider:${correlationKey}`]);
 });
 
 test("the same approval identity cannot authorize two builds", () => {
@@ -595,7 +611,7 @@ test("a restarted process on the same host cannot dispatch with the prior permit
   const { correlationKey } = active.permits[0];
   assert.equal(dispatchProviderCall(active, correlationKey, 0, "replacement"), active);
   const sent = dispatchProviderCall(active, correlationKey, 0, "original");
-  assert.deepEqual(acceptDispatchedCall(sent, correlationKey).providerCalls, [correlationKey]);
+  assert.deepEqual([...providerRuns(acceptDispatchedCall(sent, correlationKey), correlationKey)], [`provider:${correlationKey}`]);
 });
 
 test("a malformed approval list denies admission without throwing", () => {
@@ -641,7 +657,7 @@ test("verified rejection clears only the matching transmission", () => {
   assert.deepEqual(oneLeft.inTransit, [second]);
   assert.equal(settle(recordRejectedTransmission(oneLeft, evidence), deferredReview.id, proof), oneLeft);
   const refused = recordRejectedTransmission(oneLeft, { ...evidence, id: second.id, reference: "provider refusal for second request" });
-  assert.deepEqual(refused.providerCalls, []);
+  assert.deepEqual(refused.providerAcceptances, []);
   assert.equal(transition(settle(refused, deferredReview.id, proof), "held").phase, "held");
 });
 
@@ -908,7 +924,7 @@ test("a terminal run cannot close a permit with an unreconciled resend", () => {
   assert.equal(settle(observed, deferredReview.id), observed);
   assert.equal(transition(observed, "held"), observed);
   const accepted = acceptDispatchedCall(observed, correlationKey);
-  assert.deepEqual(accepted.providerCalls, [correlationKey], "the resend returned the same provider run");
+  assert.deepEqual([...providerRuns(accepted, correlationKey)], [`provider:${correlationKey}`], "the resend returned the same provider run");
   assert.equal(transition(settle(accepted, deferredReview.id), "held").phase, "held");
   const [retry] = observed.inTransit;
   const rejected = recordRejectedTransmission(observed, { ...retry, status: "rejected-before-start", reference: "retry was rejected" });
@@ -976,4 +992,39 @@ test("returning to the old attempt or target does not restore a superseded repla
     assert.equal(transition(paused, "replay"), paused);
     assert.equal(transition(transition(selectReplay(paused, []), "replay"), "normal").phase, "normal");
   }
+});
+
+test("a resend accepted as a different provider run keeps the permit open", () => {
+  const active = transition(admit({ ...initial(), providerIdempotent: true }, deferredReview), "closing");
+  const { correlationKey, host, instance } = active.permits[0];
+  const sent = dispatchProviderCall(dispatchProviderCall(active, correlationKey, host, instance), correlationKey, host, instance);
+  const [first, resend] = sent.inTransit;
+  const accepted = acceptProviderCall(sent, correlationKey, first.id, `provider:${correlationKey}`);
+  const terminal = setProviderResult(accepted, correlationKey, "success");
+  const conflicting = acceptProviderCall(terminal, correlationKey, resend.id, "different-provider-run");
+  assert.equal(conflicting.inTransit.length, 0);
+  assert.equal(settle(conflicting, deferredReview.id), conflicting);
+  assert.equal(transition(conflicting, "held"), conflicting);
+});
+
+test("replay permits are bound to the selected plan version", () => {
+  const replay = { ...initial(), phase: "replay", requiredBuilds: [] };
+  const active = admit(replay, deferredReview);
+  const { correlationKey, host, instance } = active.permits[0];
+  const newPlan = selectReplay(active, [deferredReview.id, "second-review"]);
+  assert.equal(reserveProviderCall(newPlan, correlationKey, host, instance), newPlan);
+  assert.equal(writeClaim(newPlan, correlationKey, { host, instance }), newPlan);
+});
+
+test("a reservation cannot transmit without its valid open permit", () => {
+  const active = admit(initial(), deferredReview);
+  const { correlationKey, host, instance } = active.permits[0];
+  const reserved = reserveProviderCall(active, correlationKey, host, instance);
+  const [send] = reserved.reservedSends;
+  for (const change of [{ phase: "unknown" }, { permits: [] }, { permits: [{ ...active.permits[0], instance: "replacement" }] }]) {
+    const broken = { ...reserved, ...change };
+    assert.equal(transmitReservedCall(broken, send, host, instance), broken);
+  }
+  const closing = transition(reserved, "closing");
+  assert.equal(transmitReservedCall(closing, send, host, instance).inTransit.length, 1);
 });
