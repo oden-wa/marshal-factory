@@ -28,14 +28,14 @@ const sameApproval = (a, b) => a.attempt === b.attempt && a.approvalId === b.app
 const finishedReview = (state) => state.settled.find(({ permit, outcome }) =>
   permit.kind === "review" && permit.id === state.replay && (outcome === "success" || outcome === "failed"));
 const approvedOutcome = (state, approval) => state.settled.find(({ permit }) =>
-  permit.phase === "held" && permit.attempt === state.attempt && matches(permit, approval))?.outcome;
+  permit.phase === "held" && permit.attempt === state.attempt && permit.runner === state.target && matches(permit, approval))?.outcome;
 
-const nonempty = (value) => typeof value === "string" && value.length > 0;
+const nonempty = (value) => typeof value === "string" && value.trim().length > 0;
 const validBuild = (build) => nonempty(build?.id) && nonempty(build.repo) && nonempty(build.input);
 const validApproval = (approval) => validBuild(approval) && approval.kind === "build" &&
   nonempty(approval.attempt) && nonempty(approval.approvalId) && nonempty(approval.runner);
 const validRegistry = (state) => ["normal", "closing", "held", "replay"].includes(state?.phase)
-  && nonempty(state.attempt) && nonempty(state.target)
+  && nonempty(state.attempt) && nonempty(state.target) && (state.replay === null || nonempty(state.replay))
   && Array.isArray(state.requiredBuilds) && state.requiredBuilds.every(validBuild)
   && Array.isArray(state.approvals) && state.approvals.every(validApproval)
   && new Set(state.approvals.map(({ attempt, approvalId }) => JSON.stringify([attempt, approvalId]))).size === state.approvals.length;
@@ -60,13 +60,15 @@ function admit(state, request, registryReadable = true) {
 }
 
 function transition(state, phase) {
+  if (!validRegistry(state)) return state;
   if (phase === "closing" && state.phase === "normal") return { ...state, phase };
   if (state.permits.length) return state;
-  const replaySucceeded = finishedReview(state)?.outcome === "success";
+  const replayFinished = state.replay === null || finishedReview(state)?.outcome === "success"
+    || (state.replayDeferral != null && state.replayDeferral.id === state.replay);
   if ((state.phase === "closing" && phase === "held")
     || (state.phase === "held" && phase === "replay" && state.requiredBuilds.every((build) => state.approvals.some((approval) =>
       matches(approval, build) && approvedOutcome(state, approval) === "success")))
-    || (state.phase === "replay" && phase === "normal" && (replaySucceeded || state.replayDeferral?.id === state.replay))) return { ...state, phase };
+    || (state.phase === "replay" && phase === "normal" && replayFinished)) return { ...state, phase };
   return state;
 }
 
@@ -111,12 +113,18 @@ function dispatchProviderCall(state, correlationKey, host, instance) {
   return {
     ...state,
     dispatched: [...state.dispatched, correlationKey],
-    inTransit: [...state.inTransit, correlationKey],
+    inTransit: [...state.inTransit, { id: state.dispatched.length + 1, correlationKey }],
   };
 }
 
+function recordRejectedTransmission(state, evidence) {
+  if (evidence.status !== "rejected-before-start" || !nonempty(evidence.reference)) return state;
+  const index = state.inTransit.findIndex(({ id, correlationKey }) => id === evidence.id && correlationKey === evidence.correlationKey);
+  return index === -1 ? state : { ...state, inTransit: state.inTransit.toSpliced(index, 1) };
+}
+
 function acceptProviderCall(state, correlationKey) {
-  const index = state.inTransit.indexOf(correlationKey);
+  const index = state.inTransit.findIndex((item) => item.correlationKey === correlationKey);
   if (index === -1) return state;
   return {
     ...state,
@@ -145,7 +153,7 @@ function settle(state, id, unsentProof) {
   const provenUnsent = observed === undefined && unsentProof?.correlationKey === permit.correlationKey
     && unsentProof.callerFenced && unsentProof.earlierCallsExcluded && unsentProof.claimRecovered
     && state.fencedCallers.includes(permit.correlationKey)
-    && !state.inTransit.includes(permit.correlationKey) && !state.providerCalls.includes(permit.correlationKey);
+    && !state.inTransit.some((item) => item.correlationKey === permit.correlationKey) && !state.providerCalls.includes(permit.correlationKey);
   const outcome = provenUnsent ? "unsent" : observed;
   if (!provenUnsent && !terminalProviderOutcome(outcome)) return state;
   const settledOutcome = outcome === "retryable" && permit.approvalId !== undefined ? "failed" : outcome;
@@ -507,4 +515,43 @@ test("claim writes and unsent settlement cannot leave a late claim", () => {
     assert.equal(writeClaim(settled, correlationKey, caller), settled);
     assert.equal(transition(settled, "held").phase, "held");
   }
+});
+
+test("verified rejection clears only the matching transmission", () => {
+  const active = admit({ ...initial(), providerIdempotent: true }, deferredReview);
+  const { correlationKey } = active.permits[0];
+  const closing = transition(active, "closing");
+  const sent = dispatchProviderCall(closing, correlationKey, 0, "default-instance");
+  const retried = dispatchProviderCall(sent, correlationKey, 0, "default-instance");
+  const [first, second] = retried.inTransit;
+  const fenced = fenceCaller(retried, correlationKey);
+  const proof = { correlationKey, callerFenced: true, earlierCallsExcluded: true, claimRecovered: true };
+  const evidence = { correlationKey, id: first.id, status: "rejected-before-start", reference: "provider refusal for first request" };
+  assert.equal(recordRejectedTransmission(fenced, { ...evidence, correlationKey: "different-permit" }), fenced);
+  assert.equal(recordRejectedTransmission(fenced, { ...evidence, status: "unknown" }), fenced);
+  const oneLeft = recordRejectedTransmission(fenced, evidence);
+  assert.deepEqual(oneLeft.inTransit, [second]);
+  assert.equal(settle(recordRejectedTransmission(oneLeft, evidence), deferredReview.id, proof), oneLeft);
+  const refused = recordRejectedTransmission(oneLeft, { ...evidence, id: second.id, reference: "provider refusal for second request" });
+  assert.deepEqual(refused.providerCalls, []);
+  assert.equal(transition(settle(refused, deferredReview.id, proof), "held").phase, "held");
+});
+
+test("missing replay selection cannot act as an implicit deferral", () => {
+  const replay = { ...initial(), phase: "replay" };
+  for (const invalid of [undefined, "", "  "]) {
+    const broken = { ...replay, replay: invalid };
+    assert.equal(transition(broken, "normal"), broken);
+  }
+  assert.equal(transition({ ...replay, replay: null }, "normal").phase, "normal");
+});
+
+test("a success on the previous runner revision cannot complete the current target", () => {
+  const held = { ...initial(), phase: "held" };
+  const done = succeed(admit(held, approvedBuild), approvedBuild.id);
+  const changed = { ...done, target: "replacement-sha" };
+  assert.equal(transition(changed, "replay"), changed);
+  const next = { ...approvedBuild, approvalId: "revision-approval", runner: changed.target };
+  const current = admit({ ...changed, approvals: [next] }, next);
+  assert.equal(transition(succeed(current, next.id), "replay").phase, "replay");
 });
