@@ -37,12 +37,14 @@ All commands use the database in `.env.local`. Each change runs in one transacti
 
 ## Rolling out under a hold
 
-1. `hold --attempt <id> --target <the commit being rolled out>`.
-2. Wait for `status` to show no open permits, and for every runner's observation to show the hold.
-3. Read the open jobs and intents, decide which `request_changes` deliveries must still go out, and stop the runners.
-4. Update each runner to the target and start it. It comes up held; `rollout.ts` step 7 passes on a held tick, so watch the first normal tick after step 8.
-5. `approve-build` for each image the target needs and wait for each build to land or fail. `approve-replay` with the original intents, or `--none`.
-6. When `status` shows each replayed intent handled and no permits, `release`.
+1. Let the jobs in flight finish first. `rollout.ts` refuses while a machine has a job in `queued` through `verifying`, and a held runner never moves those jobs, so `--wait` would wait out its six hours.
+2. `hold --attempt <id> --target <current main>`. The target only matters for approvals, and step 5 sets the real one.
+3. Wait for `status` to show no open permits, and for every runner's observation to show the hold. Read the open jobs and intents, decide which `request_changes` deliveries must still go out, and stop every runner.
+4. Merge. The runners must stay stopped until Vercel has deployed and migrated.
+5. `hold --attempt <id> --target <origin/main after the merge>`. With merge commits, that is the merge commit, not the PR's head. Anything else that lands on `main` moves the target again, and retargeting drops the approvals.
+6. Update each runner to the target and start it. It comes up held. `rollout.ts` step 7 passes on a held tick, so watch for the first normal tick after `release`. `rollout.ts` step 6 rebuilds the image itself and takes no permit.
+7. `approve-build` for each image the target needs, and wait for each build to land or fail. A push that arrives while held stays unhandled until `release`; approve the rebuild it would cause as a repo build at its commit. `approve-replay` with the original intents, or `--none`.
+8. When `status` shows each replayed intent handled and no permits, `release`.
 
 Holding is an operator control, not a lock against processes outside it:
 
