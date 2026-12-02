@@ -237,7 +237,7 @@ async function claimSlot(request: RepoSettingsRow, main: MainRecipeObservation, 
     const run: OnboardingRun = { kind: "agent", machine, startedAt: onboardingRuntime.now().toISOString(), slot };
     try {
       const claimed = await update(request.repo, (row, detail) => {
-        if (detail.run) return null;
+        if (row.onboarding_state !== "analyzing" || detail.run) return null;
         const latest = detail.mainObservation?.accepted;
         const accepted = latest && latest.id !== observed?.id ? latest : main;
         return { state: "analyzing", detail: {

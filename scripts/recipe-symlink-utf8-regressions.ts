@@ -80,17 +80,16 @@ try {
   entries = { [path]: recipe };
   assert.deepEqual(await read(), { kind: "file", sha: recipe.sha, text, commit }, "regular recipe blobs keep their existing UTF-8 decoding");
 
-  const targetAtLimit = `${"./".repeat(2046)}éé`;
-  for (const target of [targetAtLimit, `${targetAtLimit}a`, `${targetAtLimit}abc`]) {
-    const bytes = Buffer.from(target);
-    const sha = blobSha(bytes);
-    entries = { [path]: { kind: "symlink", target, sha }, ".factory/éé": recipe };
+  const targetAtLimit = `${"./".repeat(2045)}ééa`;
+  for (const [target, usable] of [[targetAtLimit, true], [`${targetAtLimit}a`, false], [`${targetAtLimit}abc`, false]] as const) {
+    const sha = blobSha(Buffer.from(target));
+    entries = { [path]: { kind: "symlink", target, sha }, ".factory/ééa": recipe };
     const result = await read();
-    assert.equal(result.kind, "symlink");
     if (result.kind !== "symlink") assert.fail("expected a symlink observation");
-    assert.equal(result.target, bytes.length === 4096 ? target : null, "the byte limit applies to the target, not to character count");
+    assert.deepEqual([result.target, result.resolvedSha], usable ? [target, recipe.sha] : [null, undefined],
+      "a 4 KiB Linux target buffer includes its terminating NUL");
   }
-  const oversized = `${targetAtLimit}>`;
+  const oversized = `${targetAtLimit}a`;
   const oversizedSha = blobSha(Buffer.from(oversized));
   entries = { [path]: outer, [nestedPath]: { kind: "symlink", target: oversized, sha: oversizedSha } };
   includeTreeSizes = true;

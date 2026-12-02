@@ -816,6 +816,30 @@ try {
       await stub.close();
     }
   }
+  for (const winner of ["main", "agent"]) {
+    const repo = `${NS}/settled-before-claim-${winner}`;
+    await actions.writeNewRepository(db, repo, OWNER, new Date());
+    let accepted: RepoRow | undefined;
+    let sandboxCount = 0;
+    await pauseAtTransaction("before", () => runner.onboardRepo(repo), async () => {
+      if (winner === "main") {
+        committed[repo] = JSON.stringify(agentRecipe);
+        await runner.repoPushed({ repo, files: [recipes.RECIPE_PATH] });
+      } else {
+        await runner.onboardRepo(repo);
+        await completeAgent(repo, { prUrl: `https://github.com/${repo}/pull/7` });
+      }
+      accepted = await row(repo);
+      sandboxCount = fake.created;
+      assert.equal(accepted.onboarding_state, "needs_input");
+    });
+    assert.deepEqual({
+      unchanged: isDeepStrictEqual(await row(repo), accepted), additionalSandboxes: fake.created - sandboxCount,
+    }, {
+      unchanged: true, additionalSandboxes: 0,
+    }, `a delayed agent claim leaves the recipe accepted by ${winner} in place`);
+  }
+
   const racedReviewers: Record<string, string[]> = {};
   for (const order of ["before", "after"] as const) {
     for (const save of ["before-main", "after-main"]) {
@@ -838,8 +862,12 @@ try {
           if (save === "after-main") await writeRepository(db, { ...manual, repo }, OWNER, new Date());
         },
       );
-      if (order === "before") await completeAgent(repo, { prUrl });
-      assert.equal((await detail(repo)).recipePr, prUrl, "the delayed agent result reached recipe registration");
+      if (order === "before") {
+        assert.deepEqual([(await detail(repo)).recipeSource, (await detail(repo)).run], ["committed", undefined],
+          "main completed onboarding before the delayed claim");
+      } else {
+        assert.equal((await detail(repo)).recipePr, prUrl, "the completed agent's PR remains recorded");
+      }
       await runner.advanceOnboarding({ only: [repo] });
       racedReviewers[`${order}/${save}`] = (await row(repo)).required_reviewers;
     }
@@ -3241,14 +3269,11 @@ try {
           return snapshot;
         });
         await insert(repo, "analyzing");
+        await runner.onboardRepo(repo);
         if (name === "deleted") {
-          await pauseAtTransaction("before", () => runner.onboardRepo(repo), async () => {
-            tip = partialAfter;
-            snapshot = resolved(oldRecipe);
-            await runner.repoPushed({ repo, files: [recipes.RECIPE_PATH] });
-          });
-        } else {
-          await runner.onboardRepo(repo);
+          tip = partialAfter;
+          snapshot = resolved(oldRecipe);
+          await runner.repoPushed({ repo, files: [recipes.RECIPE_PATH] });
         }
         const run = (await detail(repo)).run;
         if (run && name !== "added" && name !== "deleted") await completeAgent(repo, { failed: "no recipe" });

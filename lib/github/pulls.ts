@@ -99,7 +99,7 @@ const gitTreeSchema = z.object({
 const gitModeSchema = z.enum(["100644", "100755", "040000", "120000", "160000"]);
 const gitBlobSchema = z.object({ content: z.string(), encoding: z.literal("base64") });
 const LINUX_SYMLINK_HOPS = 40;
-const SYMLINK_TARGET_BYTES = 4 * 1024;
+const SYMLINK_TARGET_BYTES = 4 * 1024 - 1;
 const SYMLINK_BASE64_CHARS = 4 * Math.ceil(SYMLINK_TARGET_BYTES / 3);
 const symlinkTargetDecoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
