@@ -71,7 +71,15 @@ export function createAdmission({ machineId, runnerSha, log, bootId = randomUUID
     }
   }
 
-  async function release(permit: string) {
+  const releasing = new Set<Promise<void>>();
+  /** Deletes the permit; a stopping process awaits `settled` so a release in flight is not cut off. */
+  function release(permit: string) {
+    const done = deletePermit(permit).finally(() => releasing.delete(done));
+    releasing.add(done);
+    return done;
+  }
+
+  async function deletePermit(permit: string) {
     for (let tries = 1; ; tries++) {
       try {
         await db.delete(runnerAdmissionPermits).where(eq(runnerAdmissionPermits.id, permit));
@@ -117,7 +125,9 @@ export function createAdmission({ machineId, runnerSha, log, bootId = randomUUID
     return admission;
   }
 
-  return { bootId, runnerSha, read, acquire, release, run, observe, decide: (admission: Admission, request: Request) => decide(admission, request, runnerSha) };
+  const settled = () => Promise.all([...releasing]).then(() => undefined);
+
+  return { bootId, runnerSha, read, acquire, release, settled, run, observe, decide: (admission: Admission, request: Request) => decide(admission, request, runnerSha) };
 }
 
 export type RunnerAdmission = ReturnType<typeof createAdmission>;

@@ -326,6 +326,7 @@ if (process.argv.includes("--once")) {
   // A rebuild the reconcile started is this run's to finish, with the launch it queues when it lands.
   await baseImageIdle();
   await queue.idle();
+  await admission.settled();
   await beat();
   process.exit(0);
 }
@@ -409,6 +410,8 @@ for (const signal of ["SIGTERM", "SIGINT"] as const) {
     log("stop", { signal });
     realtime.close();
     // A rebuild in flight is ended, not waited for: the next start builds again from the tick.
-    void Promise.all([queue.idle(), stopBaseImage()]).finally(() => process.exit(0));
+    void Promise.all([queue.idle(), stopBaseImage()])
+      .then(() => admission.settled())
+      .finally(() => process.exit(0));
   });
 }
