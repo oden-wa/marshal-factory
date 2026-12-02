@@ -102,12 +102,18 @@ async function status() {
   const boots = new Map(observations.map((o) => [o.machine_id, o.boot_id]));
   const planned = admission.phase === "held" && admission.replay ? admission.replay.intents.map((i) => i.id) : [];
   const replay = planned.length === 0 ? [] : await db.select().from(intents).where(inArray(intents.id, planned));
+  // Onboarding agents and image builds run in a sandbox past the step that started them, so they hold no permit.
+  const runs = (await db.select().from(repoSettings)).flatMap((r) => {
+    const run = parseDetail(r.onboarding_detail).run;
+    return run ? [{ repo: r.repo, kind: run.kind, machine: run.machine, startedAt: run.startedAt, sandboxId: run.sandboxId }] : [];
+  });
   console.log(
     JSON.stringify(
       {
         admission,
         updated: row ? { at: row.updated_at, by: row.updated_by } : null,
         observations: observations.map((o) => ({ ...o, ageSeconds: Math.round((Date.now() - o.observed_at.getTime()) / 1000) })),
+        sandboxRuns: runs,
         permits: permits.map((p) => ({ ...p, ...(boots.get(p.machine_id) !== p.boot_id && { stale: "the process that took it is no longer the one reporting for this machine" }) })),
         replay: replay.map((i) => ({ id: i.id, kind: i.kind, handledAt: i.handled_at, attempts: i.attempts, leasedBy: i.leased_by, result: i.result })),
       },

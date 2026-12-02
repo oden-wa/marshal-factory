@@ -28,7 +28,7 @@ Each runner writes `runner_admission_observations`: its machine, process, revisi
 
 All commands use the database in `.env.local`. Each change runs in one transaction on the locked row and is refused, leaving the row as it was, when the result would not be a valid record.
 
-- `status` shows the row, every runner's observation and its age, the open permits, and the state of the replayed intents.
+- `status` shows the row, every runner's observation and its age, the open permits, the onboarding agents and image builds still running in sandboxes, and the state of the replayed intents.
 - `hold --attempt <id> --target <sha>` holds the fleet for a rollout to `<sha>`. Holding again with another attempt or target drops every approval.
 - `approve-replay --attempt <id> <intent id>[@<delivery id>]...` names the original `request_changes` intents to deliver. Each one must exist, be unhandled and be listed once. A delivery must be the GitHub `pull_request_review` delivery of the review the intent carries. `--none` records that nothing is to be replayed.
 - `approve-build --attempt <id> base <inputs digest>` approves a base image; runners log the digest they want as `inputs` when they refuse it. `approve-build --attempt <id> repo <owner/name> <commit>` approves a repo image; a repo takes one approval per hold, and the build checks out that commit.
@@ -39,7 +39,7 @@ All commands use the database in `.env.local`. Each change runs in one transacti
 
 1. Let the jobs in flight finish first. `rollout.ts` refuses while a machine has a job in `queued` through `verifying`, and a held runner never moves those jobs, so `--wait` would wait out its six hours.
 2. `hold --attempt <id> --target <current main>`. The target only matters for approvals, and step 5 sets the real one.
-3. Wait for `status` to show no open permits, and for every runner's observation to show the hold. Read the open jobs and intents, decide which `request_changes` deliveries must still go out, and stop every runner.
+3. Wait for `status` to show no open permits, and for every runner's observation to show the hold. A sandbox run in `sandboxRuns` started before the hold and holds no permit: it keeps running until it ends or times out, and no runner advances it while held. Read the open jobs and intents, decide which `request_changes` deliveries must still go out, and stop every runner.
 4. Merge. The runners must stay stopped until Vercel has deployed and migrated.
 5. `hold --attempt <id> --target <origin/main after the merge>`. With merge commits, that is the merge commit, not the PR's head. Anything else that lands on `main` moves the target again, and retargeting drops the approvals.
 6. Update each runner to the target and start it. It comes up held. `rollout.ts` step 7 passes on a held tick, so watch for the first normal tick after `release`. `rollout.ts` step 6 rebuilds the image itself and takes no permit.
