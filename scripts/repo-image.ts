@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { parseArgs } from "node:util";
+import type { RepoName } from "../lib/github/app";
 
 // Builds a repo's warm image by hand, the way a runner does, without touching the registry:
 //   bun scripts/repo-image.ts owner/name [--recipe path] [--check "bun test"]... [--delete]
@@ -16,23 +17,34 @@ const { values, positionals } = parseArgs({
   options: { recipe: { type: "string" }, check: { type: "string", multiple: true }, delete: { type: "boolean" } },
 });
 const repo = positionals[0];
-if (!repo || !/^[^/\s]+\/[^/\s]+$/.test(repo)) {
+const isRepoName = (value: string | undefined): value is RepoName => value !== undefined && /^[^/\s]+\/[^/\s]+$/.test(value);
+if (!isRepoName(repo)) {
   console.error('Usage: bun scripts/repo-image.ts owner/name [--recipe path] [--check "bun test"] [--delete]');
   process.exit(2);
 }
 
 const { modal, modalHost, rememberSandbox, terminateSandbox, deleteSnapshot } = await import("../lib/modal-host");
-const { parseRecipe, BUILD_EXIT, redact } = await import("../lib/recipe");
+const { parseRecipe, BUILD_EXIT, RECIPE_PATH, redact } = await import("../lib/recipe");
 const { imageProblem, REPO_DIR } = await import("../lib/sandbox");
 const { config } = await import("../runner/config");
 const { sandboxRuntime, writeGithubToken } = await import("../runner/sandbox");
-const { onboardingRuntime, startImageBuild, imageBuildStatus, finishImageBuild } = await import("../runner/onboarding");
+const { github } = await import("../lib/github/pulls");
+const { startImageBuild, imageBuildStatus, finishImageBuild } = await import("../runner/onboarding");
 
 const t0 = Date.now();
 const log = (text: string) => console.log(`[${((Date.now() - t0) / 1000).toFixed(1)}s] ${text}`);
 
-const text = values.recipe ? readFileSync(values.recipe, "utf8") : await onboardingRuntime.committedRecipe(repo);
-if (text === null) throw new Error(`${repo} has no recipe on main; pass --recipe`);
+let text: string;
+if (values.recipe) {
+  text = readFileSync(values.recipe, "utf8");
+} else {
+  const entry = await github.defaultBranchFile(repo, RECIPE_PATH);
+  if (entry.kind === "missing") throw new Error(`${repo} has no recipe on main; pass --recipe`);
+  if (!("text" in entry) || entry.text === undefined) {
+    throw new Error(`${repo}'s ${RECIPE_PATH} on main does not resolve to a regular file; pass --recipe`);
+  }
+  text = entry.text;
+}
 const parsed = parseRecipe(text);
 if (!parsed.ok) throw new Error(parsed.error);
 const recipe = parsed.recipe;
@@ -62,7 +74,7 @@ try {
   sandboxes.push(builder);
   log(`build sandbox ${builder} from base image built ${base.builtAt}`);
   const host = modalHost(builder);
-  await startImageBuild(host, { repo, recipe, githubToken: await sandboxRuntime.githubToken(repo as `${string}/${string}`), checks: false });
+  await startImageBuild(host, { repo, recipe, githubToken: await sandboxRuntime.githubToken(repo), checks: false });
   let status = await imageBuildStatus(host);
   while (!status.done) {
     await new Promise((resolve) => setTimeout(resolve, 5_000));

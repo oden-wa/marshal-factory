@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { imageDrift, imageVersionsSchema, rebuildText, type ImageVersions } from "./machine";
 import { CHECKS, missingEnv, recipeSchema, type Recipe } from "./recipe";
+import { REVIEWERS } from "./reviewers";
 
 // Onboarding a repository: the factory gets a setup recipe for it (the repo's committed one, or an
 // agent writes one and opens a PR with it), asks for the secrets the recipe names, and builds a
@@ -59,6 +60,7 @@ export const runSchema = z.object({
   tokenAt: z.string().optional(),
   /** A build of a committed recipe also runs its checks. */
   checks: z.boolean().optional(),
+  buildInput: z.object({ recipe: recipeSchema, base: baseSchema }).optional(),
   /** Why a build runs: the rebuild it took on. */
   reason: z.string().optional(),
 });
@@ -75,14 +77,49 @@ export const localCheckoutSchema = z.object({
 });
 export type LocalCheckout = z.infer<typeof localCheckoutSchema>;
 
-export const onboardingDetailSchema = z.object({
+export const setupHeadShaSchema = z.string().regex(/^[a-f0-9]{40}$/);
+
+const reviewerProbeSchema = z.object({
+  pr: z.string(),
+  since: z.string(),
+  pending: z.array(z.enum(REVIEWERS)).min(1),
+  headSha: setupHeadShaSchema.optional(),
+});
+
+const mainRecipeLinkSchema = z.object({
+  sha: z.string().min(1),
+  target: z.string().nullable(),
+  paths: z.array(z.string().min(1)),
+  nestedLinkShas: z.array(setupHeadShaSchema).optional(),
+});
+
+const mainRecipeEntrySchema = z.discriminatedUnion("kind", [
+  z.object({ kind: z.literal("file"), sha: z.string().min(1) }),
+  z.object({ kind: z.literal("directory") }),
+  z.object({ kind: z.literal("missing"), link: mainRecipeLinkSchema.optional() }),
+  z.object({ kind: z.literal("submodule"), sha: z.string().min(1) }),
+  mainRecipeLinkSchema.extend({
+    kind: z.literal("symlink"),
+    resolvedSha: z.string().min(1).optional(),
+    paths: mainRecipeLinkSchema.shape.paths.optional(),
+  }),
+]);
+export type MainRecipeEntry = z.infer<typeof mainRecipeEntrySchema>;
+
+const mainRecipeObservationSchema = z.object({ id: z.uuid(), commit: z.string().min(1).optional(), entry: mainRecipeEntrySchema });
+export type MainRecipeObservation = z.infer<typeof mainRecipeObservationSchema>;
+const requestIdSchema = z.uuid();
+
+const onboardingDetailSchema = z.object({
+  requestId: requestIdSchema.optional(),
   recipe: recipeSchema.optional(),
   localCheckout: localCheckoutSchema.optional(),
   /** Where the recipe came from: the repo's main, or an agent's PR not merged yet. */
   recipeSource: z.enum(["committed", "agent"]).optional(),
   recipePr: z.string().optional(),
-  /** The recipe PR the factory watches for a Bugbot check run, from when it was recorded, until required_reviewers is set from it. */
-  bugbotProbe: z.object({ pr: z.string(), since: z.string() }).optional(),
+  reviewerProbe: reviewerProbeSchema.optional(),
+  reviewerProbeLimit: z.enum(["runs", "suites"]).optional(),
+  reviewerProbePolicy: z.object({ phase: z.enum(["pending", "completed"]), manual: z.boolean() }).optional(),
   summary: z.string().optional(),
   checks: z.array(checkResultSchema).optional(),
   missingSecrets: z.array(z.string()).optional(),
@@ -91,12 +128,23 @@ export const onboardingDetailSchema = z.object({
   failure: z.object({ reason: z.string(), log: z.string().optional(), at: z.string() }).optional(),
   image: repoImageSchema.optional(),
   run: runSchema.optional(),
+  mainObservation: z.object({ accepted: mainRecipeObservationSchema, agentBaseline: mainRecipeEntrySchema.optional() }).optional(),
+  mainWatch: z.object({ generation: z.union([requestIdSchema, z.number().int()]).nullable(), paths: z.array(z.string().min(1)).min(1) }).optional(),
+  recheckMain: z.literal(true).optional(),
   /** Why another build is wanted once the current one finishes. */
   rebuild: z.object({ reason: z.string(), at: z.string() }).optional(),
 });
 export type OnboardingDetail = z.infer<typeof onboardingDetailSchema>;
 
-export const parseDetail = (value: unknown): OnboardingDetail => onboardingDetailSchema.safeParse(value ?? {}).data ?? {};
+const storedDetailSchema = onboardingDetailSchema
+  .extend({ bugbotProbe: reviewerProbeSchema.omit({ pending: true, headSha: true }).optional() })
+  .transform(({ bugbotProbe, ...detail }): OnboardingDetail =>
+    !detail.reviewerProbe && bugbotProbe
+      ? { ...detail, reviewerProbe: { ...bugbotProbe, pending: ["bugbot"] } }
+      : detail,
+  );
+
+export const parseDetail = (value: unknown): OnboardingDetail => storedDetailSchema.safeParse(value ?? {}).data ?? {};
 
 /** The Modal secret a repo's sandboxes get, named from the repo within Modal's 64 characters. */
 export const modalSecretName = (repo: string) =>
@@ -106,15 +154,6 @@ export const modalSecretName = (repo: string) =>
     .replace(/-+/g, "-")
     .replace(/-$/, "")
     .slice(0, 64);
-
-/**
- * Whether the repo has Bugbot, from its recipe PR: yes once Bugbot has a check run there, no once
- * the grace period passed without one, undefined while it may still show up.
- */
-export function bugbotVerdict(ran: boolean, since: string, now: number, graceMs: number): boolean | undefined {
-  if (ran) return true;
-  return now - Date.parse(since) >= graceMs ? false : undefined;
-}
 
 /** After a recipe is known: secrets first, then the image. */
 export function afterRecipe(recipe: Recipe, detail: OnboardingDetail): { state: OnboardingState; missingSecrets: string[] } {

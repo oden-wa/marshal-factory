@@ -1,6 +1,8 @@
+import { posix } from "node:path";
 import { z } from "zod";
 import type { ReviewComment } from "../inbox";
 import { DEFAULT_NO_CI_GRACE_MS, type ChangedFile, type CheckState, type MergeMethod } from "../merge-decision";
+import type { MainRecipeEntry } from "../onboarding";
 import { REVIEWERS, type Reviewer, type ReviewerReport, type ReviewFinding, type ReviewRun, type Severity } from "../reviewers";
 import { GITHUB_API, GitHubError, githubRequest, installationTokens, type RepoName, type TokenSource } from "./app";
 
@@ -30,6 +32,21 @@ export type MergeCandidate = {
 export type RepoMerging = { method: MergeMethod; canPush: boolean };
 export type CommentWrite = "created" | "updated" | "unchanged";
 
+export class EmptyRepositoryError extends Error {
+  constructor(repo: RepoName) {
+    super(`${repo} has no commits`);
+  }
+}
+
+type FileEntry = Extract<MainRecipeEntry, { kind: "file" }>;
+type SymlinkEntry = Extract<MainRecipeEntry, { kind: "symlink" }>;
+type FileEntryLookup = MainRecipeEntry | { kind: "missing-commit"; error: GitHubError };
+type PinnedFile = { commit: string } & (
+  | Exclude<MainRecipeEntry, FileEntry | SymlinkEntry>
+  | (FileEntry & { text: string })
+  | (SymlinkEntry & { text?: string })
+);
+
 const PULL_URL = /^https:\/\/github\.com\/([^/]+\/[^/]+)\/pull\/(\d+)(?:[/?#].*)?$/;
 
 export function parsePullUrl(url: string): { repo: RepoName; number: number } {
@@ -44,6 +61,15 @@ const pullSchema = z.object({
   closed_at: z.string().nullable(),
   head: z.object({ sha: z.string() }),
 });
+
+const namedPullHeadSchema = pullSchema.extend({
+  head: pullSchema.shape.head.extend({ ref: z.string(), repo: z.object({ full_name: z.string() }).nullable() }),
+});
+type ExpectedPullHead = { ref: string; sha?: string };
+type ReviewerDetection = { ran: Reviewer[] } & (
+  | { complete: true; limit?: never }
+  | { complete: false; limit?: "runs" | "suites" }
+);
 
 const stateOf = (pull: z.infer<typeof pullSchema>): PullState => (pull.merged_at ? "merged" : pull.state);
 
@@ -60,6 +86,22 @@ const fileSchema = z.object({
   additions: z.number(),
   deletions: z.number(),
 });
+const repositoryEmptySchema = z.object({
+  errors: z.array(z.unknown()).max(0).optional(),
+  data: z.object({ repository: z.object({ isEmpty: z.boolean() }) }),
+});
+const shaSchema = z.object({ sha: z.string().regex(/^[a-f0-9]{40}$/) });
+const gitCommitSchema = shaSchema.extend({ tree: shaSchema });
+const gitTreeSchema = z.object({
+  tree: z.array(shaSchema.extend({ path: z.string().min(1), mode: z.string(), size: z.int().nonnegative().nullish().catch(undefined) })),
+  truncated: z.boolean(),
+});
+const gitModeSchema = z.enum(["100644", "100755", "040000", "120000", "160000"]);
+const gitBlobSchema = z.object({ content: z.string(), encoding: z.literal("base64") });
+const LINUX_SYMLINK_HOPS = 40;
+const SYMLINK_TARGET_BYTES = 4 * 1024 - 1;
+const SYMLINK_BASE64_CHARS = 4 * Math.ceil(SYMLINK_TARGET_BYTES / 3);
+const symlinkTargetDecoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
 const checkRunSchema = z.object({
   name: z.string(),
@@ -70,6 +112,18 @@ const checkRunSchema = z.object({
 });
 type CheckRun = z.infer<typeof checkRunSchema>;
 const checkRunsSchema = z.object({ total_count: z.number(), check_runs: z.array(checkRunSchema) });
+const pullBaseRepoSchema = z.object({ base: z.object({ repo: z.object({ id: z.int().positive() }) }) });
+const reviewerCheckRunsSchema = checkRunsSchema.extend({
+  total_count: z.int().nonnegative(),
+  check_runs: z.array(checkRunSchema.extend({
+    id: z.int().positive().nullable().catch(null),
+    pull_requests: z.array(pullBaseRepoSchema.extend({ number: z.int().positive() })).optional(),
+  })),
+});
+const checkSuiteCountSchema = z.object({
+  total_count: z.int().nonnegative(),
+  check_suites: z.array(z.object({ id: z.int().positive() })),
+});
 const combinedStatusSchema = z.object({ state: z.string(), total_count: z.number() });
 
 const PASSING = new Set(["success", "neutral", "skipped"]);
@@ -300,6 +354,7 @@ const THREADS_QUERY = `query($owner: String!, $name: String!, $number: Int!) {
 
 const FILE_PAGES = 30;
 const CHECK_PAGES = 10;
+const COMMIT_CHECK_SUITE_LIMIT = 1000;
 
 export function pullsClient({ api, tokens }: { api: string; tokens: TokenSource }) {
   // A cached token GitHub stops accepting (revoked, or the installation changed) is dropped and
@@ -315,17 +370,159 @@ export function pullsClient({ api, tokens }: { api: string; tokens: TokenSource 
     }
   }
 
+  async function defaultBranchHead(repo: RepoName, { confirmEmpty = false } = {}): Promise<string> {
+    const { json: metadata } = await request(repo, "GET", `/repos/${repo}`);
+    const { default_branch: branch } = z.object({ default_branch: z.string().min(1) }).parse(metadata);
+    const { json } = await request(repo, "GET", `/repos/${repo}/branches/${encodeURIComponent(branch)}`).catch(async (error: unknown) => {
+      if (!confirmEmpty || !(error instanceof GitHubError && error.status === 404)) throw error;
+      const [owner, name] = repo.split("/");
+      const { json: result } = await request(repo, "POST", "/graphql", {
+        body: {
+          query: "query($owner: String!, $name: String!) { repository(owner: $owner, name: $name) { isEmpty } }",
+          variables: { owner, name },
+        },
+      });
+      if (repositoryEmptySchema.parse(result).data.repository.isEmpty) throw new EmptyRepositoryError(repo);
+      throw error;
+    });
+    return z.object({ commit: shaSchema }).parse(json).commit.sha;
+  }
+
+  async function blobBytes(repo: RepoName, sha: string) {
+    const { json } = await request(repo, "GET", `/repos/${repo}/git/blobs/${sha}`);
+    return Buffer.from(gitBlobSchema.parse(json).content, "base64");
+  }
+
+  async function blobText(repo: RepoName, sha: string) {
+    return (await blobBytes(repo, sha)).toString("utf8");
+  }
+
+  async function symlinkTarget(repo: RepoName, sha: string, size: number | null | undefined) {
+    if (size != null && size > SYMLINK_TARGET_BYTES) return null;
+    const { json } = await request(repo, "GET", `/repos/${repo}/git/blobs/${sha}`);
+    const { content } = gitBlobSchema.parse(json);
+    const encoded: string[] = [];
+    for (const char of content) {
+      if (!char.trim()) continue;
+      if (encoded.length === SYMLINK_BASE64_CHARS) return null;
+      encoded.push(char);
+    }
+    const bytes = Buffer.from(encoded.join(""), "base64");
+    if (bytes.length > SYMLINK_TARGET_BYTES) return null;
+    try {
+      const target = symlinkTargetDecoder.decode(bytes);
+      return target.includes("\0") ? null : target;
+    } catch (error) {
+      if (error instanceof TypeError) return null;
+      throw error;
+    }
+  }
+
+  async function fileEntryAt(repo: RepoName, path: string, commit: string): Promise<FileEntryLookup> {
+    const commitPath = `/repos/${repo}/git/commits/${encodeURIComponent(commit)}`;
+    const revision = await request(repo, "GET", commitPath, { allow: [404] });
+    if (revision.status === 404) {
+      const message = messageOf(revision.json);
+      const error = new GitHubError(`GitHub GET ${commitPath} answered 404${message ? `: ${message}` : ""}`, 404);
+      return { kind: "missing-commit", error };
+    }
+    const { sha, tree: root } = gitCommitSchema.parse(revision.json);
+    if (sha !== commit) throw new Error(`GitHub returned commit ${sha} for ${commit} while reading ${path}`);
+    const trees = new Map<string, z.infer<typeof gitTreeSchema>["tree"]>();
+    async function treeAt(sha: string) {
+      const cached = trees.get(sha);
+      if (cached) return cached;
+      const { json } = await request(repo, "GET", `/repos/${repo}/git/trees/${sha}`);
+      const { tree, truncated } = gitTreeSchema.parse(json);
+      if (truncated) throw new Error(`GitHub truncated tree ${sha} while reading ${path} at ${commit}`);
+      trees.set(sha, tree);
+      return tree;
+    }
+
+    let dir = { path: "", sha: root.sha };
+    const parents: (typeof dir)[] = [];
+    const targets = new Map<string, string>();
+    const paths = new Set<string>();
+    let parts: { part: string; origin: "request" | "link" }[] =
+      path.split("/").map((part) => ({ part, origin: "request" }));
+    let next = 0;
+    let link: Required<Pick<SymlinkEntry, "sha" | "target" | "nestedLinkShas">> | undefined;
+    const watch = (name: string) => {
+      if (name && name !== path) paths.add(name);
+    };
+    function finish(entry: Exclude<MainRecipeEntry, SymlinkEntry>, dependency = ""): MainRecipeEntry {
+      if (!link) return entry;
+      watch(dependency);
+      return {
+        kind: "symlink", ...link, paths: [...paths],
+        ...(entry.kind === "file" && { resolvedSha: entry.sha }),
+      };
+    }
+    while (next < parts.length) {
+      const { part, origin } = parts[next++];
+      if (!part || part === ".") continue;
+      if (part === "..") {
+        const parent = parents.pop();
+        if (!parent) return finish({ kind: "missing" });
+        if (![path, ...paths].some((dependency) => dependency.startsWith(`${dir.path}/`))) watch(dir.path);
+        dir = parent;
+        continue;
+      }
+      const name = dir.path ? `${dir.path}/${part}` : part;
+      const item = (await treeAt(dir.sha)).find((entry) => entry.path === part);
+      const mode = item && gitModeSchema.parse(item.mode);
+      if (item && mode === "120000") {
+        watch(name);
+        if (link?.nestedLinkShas.length === LINUX_SYMLINK_HOPS - 1) return finish({ kind: "missing" });
+        const target = targets.get(item.sha) ?? await symlinkTarget(repo, item.sha, item.size);
+        if (link) link.nestedLinkShas.push(item.sha);
+        else link = { sha: item.sha, target, nestedLinkShas: [] };
+        if (!target || posix.isAbsolute(target)) return finish({ kind: "missing" });
+        targets.set(item.sha, target);
+        const tail = parts.slice(next);
+        parts = [...target.split("/").map((part): (typeof parts)[number] => ({ part, origin: "link" })), ...tail];
+        next = 0;
+        continue;
+      }
+      if (item && mode === "040000") {
+        parents.push(dir);
+        dir = { path: name, sha: item.sha };
+        continue;
+      }
+      if (item && mode === "160000") return finish({ kind: "submodule", sha: item.sha }, name);
+      if (item && next === parts.length) return finish({ kind: "file", sha: item.sha }, name);
+      if (!item && link && origin === "request" && next === parts.length) {
+        watch(dir.path);
+        watch(name);
+        return { kind: "missing", link: { ...link, paths: [...paths] } };
+      }
+      const rest = parts.slice(next);
+      const backtrack = rest.findIndex(({ part }) => part === "..");
+      const forward = backtrack === -1 ? rest : rest.slice(0, backtrack);
+      const dependency = posix.normalize([name, ...forward.map(({ part }) => part)].join("/")).replace(/\/$/, "");
+      if (link && backtrack === -1 && rest.at(-1)?.origin === "request") watch(posix.dirname(dependency));
+      return finish({ kind: "missing" }, dependency);
+    }
+    return finish({ kind: "directory" }, dir.path);
+  }
+
   /** Pages a commit list until it holds `total_count` items; `complete` is false when it never got there. */
   async function pages<T>(repo: RepoName, path: string, parse: (json: unknown) => { total: number; items: T[] }) {
     const items: T[] = [];
     let total = 0;
+    let stableTotal = true;
+    let exhausted = true;
     for (let page = 1; page <= CHECK_PAGES; page++) {
       const batch = parse((await request(repo, "GET", `${path}${path.includes("?") ? "&" : "?"}per_page=100&page=${page}`)).json);
+      if (page > 1 && batch.total !== total) stableTotal = false;
       total = batch.total;
       items.push(...batch.items);
-      if (items.length >= total || batch.items.length === 0) break;
+      if (items.length >= total || batch.items.length === 0) {
+        exhausted = false;
+        break;
+      }
     }
-    return { items, complete: items.length >= total };
+    return { items, total, complete: items.length >= total, stableTotal, limitReached: exhausted };
   }
 
   /** GitHub's GraphQL can answer an error with status 200 (an exceeded rate limit does), so its `errors` are thrown here rather than read as zero findings. */
@@ -345,20 +542,66 @@ export function pullsClient({ api, tokens }: { api: string; tokens: TokenSource 
     return events.findLast((e) => e.event === "merged")?.commit_id ?? null;
   }
 
+  function commitCheckRuns<T extends CheckRun>(
+    repo: RepoName, sha: string, schema: z.ZodType<{ total_count: number; check_runs: T[] }>,
+    { filter }: { filter?: "all" } = {},
+  ) {
+    const path = `/repos/${repo}/commits/${sha}/check-runs`;
+    return pages(repo, filter ? `${path}?filter=${filter}` : path, (json) => {
+      const { total_count, check_runs } = schema.parse(json);
+      return { total: total_count, items: check_runs };
+    });
+  }
+
   /** Every check run and commit status on a commit, all pages. */
   async function commitReport(repo: RepoName, sha: string) {
     let combined: z.infer<typeof statusesSchema> = { state: "pending", total_count: 0, statuses: [] };
     const [runs, statuses] = await Promise.all([
-      pages(repo, `/repos/${repo}/commits/${sha}/check-runs`, (json) => {
-        const { total_count, check_runs } = checkRunsSchema.parse(json);
-        return { total: total_count, items: check_runs };
-      }),
+      commitCheckRuns(repo, sha, checkRunsSchema),
       pages(repo, `/repos/${repo}/commits/${sha}/status`, (json) => {
         combined = statusesSchema.parse(json);
         return { total: combined.total_count, items: combined.statuses };
       }),
     ]);
     return { runs: runs.items, status: { ...combined, statuses: statuses.items }, complete: runs.complete && statuses.complete };
+  }
+
+  async function commitCheckSuiteCount(repo: RepoName, sha: string) {
+    const summary = await request(repo, "GET", `/repos/${repo}/commits/${sha}/check-suites?per_page=1`).then(
+      ({ json }) => checkSuiteCountSchema.safeParse(json).data,
+      () => undefined,
+    );
+    return summary && summary.check_suites.length === Math.min(summary.total_count, 1) ? summary.total_count : undefined;
+  }
+
+  async function reviewersRan(url: string): Promise<ReviewerDetection>;
+  async function reviewersRan(url: string, expectedHead: ExpectedPullHead): Promise<ReviewerDetection | undefined>;
+  async function reviewersRan(url: string, expectedHead?: ExpectedPullHead): Promise<ReviewerDetection | undefined> {
+    const { repo, number } = parsePullUrl(url);
+    const { json } = await request(repo, "GET", `/repos/${repo}/pulls/${number}`);
+    let sha;
+    if (expectedHead) {
+      const pull = namedPullHeadSchema.safeParse(json);
+      if (!pull.success) throw new Error(`GitHub returned an invalid pull request response for ${repo}#${number}`, { cause: pull.error });
+      const { head } = pull.data;
+      if (head.ref !== expectedHead.ref || head.repo?.full_name.toLowerCase() !== repo.toLowerCase() ||
+        (expectedHead.sha !== undefined && head.sha !== expectedHead.sha)) return undefined;
+      sha = head.sha;
+    } else {
+      sha = pullSchema.parse(json).head.sha;
+    }
+    const { items: runs, total, stableTotal, limitReached } = await commitCheckRuns(repo, sha, reviewerCheckRunsSchema, { filter: "all" });
+    const baseRepoId = runs.some((run) => run.pull_requests?.length) ? pullBaseRepoSchema.parse(json).base.repo.id : undefined;
+    const pullRuns = runs.filter(({ pull_requests }) =>
+      !pull_requests?.length || pull_requests.some((pull) => pull.number === number && pull.base.repo.id === baseRepoId),
+    );
+    const ran = REVIEWERS.filter((reviewer) => pullRuns.some(RUNS[reviewer].is));
+    if (limitReached) return { ran, complete: false, limit: "runs" };
+    if (!stableTotal || runs.length !== total) return { ran, complete: false };
+    const runIds = new Set(runs.map(({ id }) => id));
+    const suiteCount = !runIds.has(null) && runIds.size === runs.length ? await commitCheckSuiteCount(repo, sha) : undefined;
+    if (suiteCount !== undefined && suiteCount > COMMIT_CHECK_SUITE_LIMIT) return { ran, complete: false, limit: "suites" };
+    return suiteCount !== undefined && (suiteCount > 0 || runs.length === 0) ? { ran, complete: true } : { ran, complete: false };
   }
 
   /** The checks the base branch requires, or null when protection or rulesets cannot be read. */
@@ -479,6 +722,19 @@ export function pullsClient({ api, tokens }: { api: string; tokens: TokenSource 
       return Buffer.from(z.object({ content: z.string() }).parse(json).content, "base64").toString("utf8");
     },
 
+    defaultBranchHead,
+
+    fileEntryAt,
+
+    async defaultBranchFile(repo: RepoName, path: string): Promise<PinnedFile> {
+      const commit = await defaultBranchHead(repo, { confirmEmpty: true });
+      const entry = await fileEntryAt(repo, path, commit);
+      if (entry.kind === "missing-commit") throw entry.error;
+      if (entry.kind === "file") return { ...entry, commit, text: await blobText(repo, entry.sha) };
+      if (entry.kind === "symlink" && entry.resolvedSha) return { ...entry, commit, text: await blobText(repo, entry.resolvedSha) };
+      return { ...entry, commit };
+    },
+
     async pullFiles(url: string): Promise<ChangedFile[]> {
       const { repo, number } = parsePullUrl(url);
       const files: ChangedFile[] = [];
@@ -516,13 +772,7 @@ export function pullsClient({ api, tokens }: { api: string; tokens: TokenSource 
       return checkStateOf(report.runs, report.status, report.complete, { pushedAt: pushed, now, graceMs, required }, kodyHistory);
     },
 
-    /** Whether Bugbot has a check run on the PR's head, in any state. */
-    async bugbotRan(url: string): Promise<boolean> {
-      const { repo, number } = parsePullUrl(url);
-      const { json } = await request(repo, "GET", `/repos/${repo}/pulls/${number}`);
-      const head = pullSchema.parse(json).head.sha;
-      return (await commitReport(repo, head)).runs.some(isBugbot);
-    },
+    reviewersRan,
 
     /**
      * The reports of `reviewers` on a head whose review runs are `runs` (from checkState). Read the
