@@ -73,9 +73,11 @@ const validTransmission = (send) => positiveInteger(send?.id) && nonempty(send.c
 const validReservation = (send) => validTransmission(send) && Number.isInteger(send.host) && nonempty(send.instance);
 const validAcceptance = (event) => positiveInteger(event?.transmissionId) && nonempty(event.correlationKey) && nonempty(event.providerRunId);
 const validObservation = (result) => nonempty(result?.id) && nonempty(result.outcome);
-const validSendLedger = (state) => {
+const validExecutionLedger = (state) => {
   const open = new Set(state.permits.map(({ correlationKey }) => correlationKey));
   const closed = new Set(state.settled.map(({ permit }) => permit.correlationKey));
+  if (open.size !== state.permits.length || closed.size !== state.settled.length
+    || [...open].some((key) => closed.has(key))) return false;
   const represented = new Set();
   const check = (id, key, pending) => {
     if (state.dispatched[id - 1]?.correlationKey !== key || represented.has(id)
@@ -99,7 +101,7 @@ const validRegistry = (state) => ["normal", "closing", "held", "replay"].include
   && validList(state.providerAcceptances, validAcceptance)
   && validList(state.dispatched, (send) => validTransmission(send) && typeof send.idempotent === "boolean")
   && validList(state.rejectedSends, (send) => validTransmission(send) && nonempty(send.reference))
-  && validList(state.unsentSends, validTransmission) && validSendLedger(state)
+  && validList(state.unsentSends, validTransmission) && validExecutionLedger(state)
   && validList(state.claims, (key) => state.permits.some(({ correlationKey }) => key === correlationKey))
   && new Set(state.claims).size === state.claims.length && validList(state.fencedCallers, nonempty)
   && plainRecord(state.externalRuns) && Object.values(state.externalRuns).every(validObservation)
@@ -114,11 +116,12 @@ const validRegistry = (state) => ["normal", "closing", "held", "replay"].include
   && validList(state.retiredApprovals, nonempty)
   && new Set(allBuildApprovals(state).map(approvalKey)).size === allBuildApprovals(state).length;
 
-const replayIsCurrent = (state) => state.replayScope?.version === state.replayPlanVersion
-  && state.replayScope.attempt === state.attempt && state.replayScope?.target === state.target
+const replayContextIsCurrent = (state) => state.replayScope?.attempt === state.attempt && state.replayScope?.target === state.target;
+const replayIsCurrent = (state) => replayContextIsCurrent(state) && state.replayScope.version === state.replayPlanVersion
   && Array.isArray(state.replayScope.ids) && state.replayScope.ids.length === state.replay.length
   && state.replay.every((id, index) => id === state.replayScope.ids[index]);
 const selectReplay = (state, ids = state.replay) => {
+  if (!validRegistry(state) || (state.phase === "replay" && !replayContextIsCurrent(state))) return state;
   const version = state.replayPlanVersion + 1;
   return { ...state, replay: ids, replayPlanVersion: version,
     replayScope: { version, attempt: state.attempt, target: state.target, ids: [...ids] } };
@@ -202,10 +205,7 @@ function transition(state, phase) {
     const review = finishedIntent(state, id);
     return review?.outcome === "success" || state.replayDeferrals.some((deferral) => validDeferral(state, review, id, deferral));
   });
-  if ((state.phase === "closing" && phase === "held" && state.settled.every((execution) =>
-    execution.outcome === "unsent"
-      ? hasNonDispatchEvidence(state, execution.permit.correlationKey, execution.unsentProof)
-      : hasTerminalEvidence(state, execution)))
+  if ((state.phase === "closing" && phase === "held" && state.settled.every((execution) => verifiedSettlement(state, execution)))
     || (state.phase === "held" && phase === "replay" && replayIsCurrent(state) && requiredBuildsReady(state))
     || (state.phase === "replay" && phase === "held" && (!replayIsCurrent(state) || !requiredBuildsReady(state)))
     || (state.phase === "replay" && phase === "normal" && replayIsCurrent(state) && requiredBuildsReady(state) && replayFinished)) return { ...state, phase };
@@ -216,9 +216,10 @@ function reauthorize(state, previousId, approvalId) {
   if (!validRegistry(state) || !nonempty(approvalId)) return state;
   const previous = state.approvals.find((approval) => approval.approvalId === previousId && approval.attempt === state.attempt);
   if (state.phase !== "held" || !previous) return state;
-  const outcome = approvedExecution(state, previous)?.outcome;
+  const execution = approvedExecution(state, previous);
   const approval = { ...previous, approvalId };
-  if ((outcome !== "failed" && outcome !== "unsent")
+  if (!execution || (execution.outcome !== "failed" && execution.outcome !== "unsent")
+    || !verifiedSettlement(state, execution)
     || state.retiredApprovals.includes(approvalKey(approval))
     || allBuildApprovals(state).some((item) => sameApproval(item, approval))
     || state.settled.some(({ permit }) => sameApproval(permit, approval))
@@ -354,6 +355,12 @@ function hasNonDispatchEvidence(state, correlationKey, proof) {
   return proof?.correlationKey === correlationKey
     && proof.callerFenced === true && proof.earlierCallsExcluded === true && proof.claimRecovered === true
     && state.fencedCallers.includes(correlationKey) && providerRuns(state, correlationKey).size === 0;
+}
+
+function verifiedSettlement(state, execution) {
+  return execution.outcome === "unsent"
+    ? hasNonDispatchEvidence(state, execution.permit.correlationKey, execution.unsentProof)
+    : hasTerminalEvidence(state, execution);
 }
 
 function settle(state, id, unsentProof) {
@@ -1394,4 +1401,50 @@ test("returning to a rollout target cannot revive a completed approval removed f
   const fresh = { ...approvedBuild, approvalId: "fresh-approval" };
   const active = admit({ ...reselected, approvals: [fresh] }, fresh);
   assert.equal(transition(succeed(active, fresh.id), "replay").phase, "replay");
+});
+
+test("a correlation key cannot identify two distinct permits", () => {
+  const active = admit(admit(initial(), ordinary[0]), deferredReview);
+  const [claim, review] = active.permits;
+  const known = resultFor(active, claim.id, "success");
+  const duplicate = { ...review, correlationKey: claim.correlationKey };
+  const doubleOpen = { ...known, permits: [claim, duplicate] };
+  const previouslySettled = settle(known, claim.id);
+  const reused = { ...previouslySettled, permits: [duplicate] };
+  assert.equal(settle(doubleOpen, review.id), doubleOpen);
+  assert.equal(settle(reused, review.id), reused);
+  assert.equal(settle(previouslySettled, review.id), previouslySettled);
+});
+
+test("a changed rollout must drain and return to held before another replay plan", () => {
+  const held = { ...initial(), phase: "held", requiredBuilds: [] };
+  const active = admit(transition(held, "replay"), deferredReview);
+  const { correlationKey, host, instance } = active.permits[0];
+  const sent = dispatchProviderCall(active, correlationKey, host, instance);
+  const changed = changeRollout(sent, { target: "replacement" });
+  const second = { id: "second-review", kind: "review", runner: changed.target };
+  const selectedEarly = selectReplay(changed, [second.id]);
+  assert.equal(admit(selectedEarly, second), selectedEarly);
+  assert.equal(transition(changed, "held"), changed);
+  const settled = succeed(acceptDispatchedCall(changed, correlationKey), deferredReview.id);
+  const paused = transition(settled, "held");
+  assert.equal(paused.phase, "held");
+  const replay = transition(selectReplay(paused, [second.id]), "replay");
+  assert.equal(admit(replay, second).permits.length, 1);
+});
+
+test("a replacement build approval requires evidence that the previous execution stopped or never sent", () => {
+  const active = admit({ ...initial(), phase: "held" }, approvedBuild);
+  const { correlationKey } = active.permits[0];
+  const failed = settle(resultFor(active, approvedBuild.id, "failed"), approvedBuild.id);
+  const running = { ...failed, externalRuns: { [correlationKey]: { ...failed.externalRuns[correlationKey], outcome: "running" } } };
+  const proof = { correlationKey, callerFenced: true, earlierCallsExcluded: true, claimRecovered: true };
+  const unsent = settle(fenceCaller(active, correlationKey), approvedBuild.id, proof);
+  const unfenced = { ...unsent, fencedCallers: [] };
+  for (const unsupported of [running, unfenced]) {
+    assert.equal(reauthorize(unsupported, approvedBuild.approvalId, "fresh"), unsupported);
+  }
+  for (const verified of [failed, unsent]) {
+    assert.equal(reauthorize(verified, approvedBuild.approvalId, "fresh").approvals[0].approvalId, "fresh");
+  }
 });
