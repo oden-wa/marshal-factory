@@ -342,6 +342,50 @@ export const machines = pgTable("machines", {
   inventory_at: ts("inventory_at"),
 });
 
+/**
+ * Whether runners may start work; the one row has id "factory". The migration seeds it normal. A held
+ * row admits only the replay and the builds approved for its attempt, on a runner at target_sha.
+ * Columns stay loose here: runner/admission.ts parses the row and refuses all work if it is malformed.
+ */
+export const runnerAdmission = pgTable("runner_admission", {
+  id: text("id").primaryKey(),
+  phase: text("phase").notNull(),
+  attempt: text("attempt").notNull(),
+  target_sha: text("target_sha"),
+  /** The approved original intents; null while no replay decision is recorded. */
+  replay: jsonb("replay"),
+  builds: jsonb("builds").notNull().default([]),
+  updated_at: ts("updated_at").notNull(),
+  updated_by: text("updated_by").notNull(),
+});
+
+/** One row per admitted runner step while it runs. A row left by a crashed process stays until an operator clears it. */
+export const runnerAdmissionPermits = pgTable("runner_admission_permits", {
+  id: text("id").primaryKey(),
+  machine_id: text("machine_id").notNull(),
+  boot_id: text("boot_id").notNull(),
+  attempt: text("attempt").notNull(),
+  phase: text("phase").notNull(),
+  /** What admitted it: ordinary, replay or build. */
+  kind: text("kind").notNull(),
+  step: text("step").notNull(),
+  /** The intent or build approval id a replay or build permit is for. */
+  subject: text("subject"),
+  started_at: ts("started_at").notNull(),
+});
+
+/** What each runner process last read from runner_admission; a runner without admission control never writes here. */
+export const runnerAdmissionObservations = pgTable("runner_admission_observations", {
+  machine_id: text("machine_id").primaryKey(),
+  boot_id: text("boot_id").notNull(),
+  runner_sha: text("runner_sha"),
+  attempt: text("attempt"),
+  /** normal, held, or denied when the row could not be read or parsed. */
+  phase: text("phase").notNull(),
+  reason: text("reason"),
+  observed_at: ts("observed_at").notNull(),
+});
+
 /** Factory-wide settings the panel edits; the one row has id "factory". */
 export const settings = pgTable("settings", {
   id: text("id").primaryKey(),

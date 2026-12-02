@@ -525,10 +525,12 @@ async function advanceAgent(row: RepoSettingsRow, run: StartedRun) {
 }
 
 /** In the sandbox: the token, the clone at origin/main, and the build script started in the background. */
-export async function startImageBuild(host: JobHost, { repo, recipe, githubToken, checks }: { repo: string; recipe: Recipe; githubToken: string; checks: boolean }) {
+/** `commit` pins the build to that commit instead of the default branch's head. */
+export async function startImageBuild(host: JobHost, { repo, recipe, githubToken, checks, commit }: { repo: string; recipe: Recipe; githubToken: string; checks: boolean; commit?: string }) {
   await host.run("mkdir", ["-p", BUILD_DIR], { timeoutMs: 30_000 });
   await writeGithubToken(host, githubToken);
   await host.run("git", ["clone", "--quiet", `https://github.com/${repo}.git`, REPO_DIR], { timeoutMs: 300_000 });
+  if (commit) await host.run("git", ["-C", REPO_DIR, "reset", "--quiet", "--hard", commit], { timeoutMs: 60_000 });
   await host.writeFile(BUILD_FILES.script, buildScript(recipe, REPO_DIR, { checks }));
   const code = BUILD_FILES.code;
   await host.run(
@@ -564,7 +566,7 @@ export async function finishImageBuild(host: JobHost, sandboxId: string, recipe:
   return { imageId, commit, warmKeyHash: sha256(sums), checks: results };
 }
 
-async function startBuild(row: RepoSettingsRow, image: SandboxImage) {
+async function startBuild(row: RepoSettingsRow, image: SandboxImage, commit?: string) {
   const detail = parseDetail(row.onboarding_detail);
   const recipe = detail.recipe;
   if (!recipe) return undefined;
@@ -581,7 +583,7 @@ async function startBuild(row: RepoSettingsRow, image: SandboxImage) {
     return undefined;
   }
   try {
-    await startImageBuild(created.host, { repo: row.repo, recipe: run.buildInput.recipe, githubToken: await sandboxRuntime.githubToken(row.repo as RepoName), checks });
+    await startImageBuild(created.host, { repo: row.repo, recipe: run.buildInput.recipe, githubToken: await sandboxRuntime.githubToken(row.repo as RepoName), checks, commit });
     log("onboarding:build-started", { repo: row.repo, sandbox: created.sandboxId, checks });
     return { repo: row.repo, build: created.sandboxId };
   } catch (error) {
@@ -610,7 +612,8 @@ async function stopBuild(row: RepoSettingsRow, run: StartedRun, reason: string, 
   return { repo: row.repo, failed: reason };
 }
 
-async function advanceBuild(row: RepoSettingsRow, run: StartedRun) {
+/** `approvedCommit` is the commit a rollout approved; an image built from any other commit is discarded. */
+async function advanceBuild(row: RepoSettingsRow, run: StartedRun, approvedCommit?: string) {
   if (!run.buildInput) return stopBuild(row, run, "The image build's recipe was not recorded. Retry onboarding.");
   const { recipe, base } = run.buildInput;
   const host = modalHost(run.sandboxId);
@@ -634,6 +637,10 @@ async function advanceBuild(row: RepoSettingsRow, run: StartedRun) {
     return stopBuild(row, run, `The image build failed: ${BUILD_EXIT[status.code] ?? `the build script exited ${status.code}`}.`, redact(status.log, envNames));
   }
   const finished = await finishImageBuild(host, run.sandboxId, recipe, Boolean(run.checks));
+  if (approvedCommit && finished.commit !== approvedCommit) {
+    await deleteSnapshot(finished.imageId);
+    return stopBuild(row, run, `The image build used ${finished.commit}, not the approved ${approvedCommit}; the image was discarded.`);
+  }
   const previous = detail.image?.id;
   const builtAt = onboardingRuntime.now().toISOString();
   const recorded = await settleBuild(row, run, (_current, d) => {
@@ -970,6 +977,9 @@ async function recheckMainRecipe(row: RepoSettingsRow) {
   return { repo: row.repo, state: updated.onboarding_state };
 }
 
+const buildRunsOn = (machineId: string, rows: readonly RepoSettingsRow[]) =>
+  rows.some((r) => parseDetail(r.onboarding_detail).run?.kind === "build" && parseDetail(r.onboarding_detail).run?.machine === machineId);
+
 /**
  * The next build this machine may start, one at a time: a repo waiting for its first or a wanted
  * image, else, lazily, a ready repo whose image no longer fits the base image.
@@ -977,7 +987,7 @@ async function recheckMainRecipe(row: RepoSettingsRow) {
 export async function startBuilds({ only }: { only?: readonly string[] } = {}) {
   const machine = await thisMachine();
   const rows = await db.select().from(repoSettings).where(onlyRepos(only)).orderBy(asc(repoSettings.onboarding_at));
-  if (rows.some((r) => parseDetail(r.onboarding_detail).run?.kind === "build" && parseDetail(r.onboarding_detail).run?.machine === machine.id)) return undefined;
+  if (buildRunsOn(machine.id, rows)) return undefined;
   const base = launchable();
   if ("problem" in base) return undefined;
   const ready = (r: RepoSettingsRow) => {
@@ -996,6 +1006,41 @@ export async function startBuilds({ only }: { only?: readonly string[] } = {}) {
     }
   }
   return next ? startBuild(next, base.image) : undefined;
+}
+
+/**
+ * A rollout-approved rebuild of one repo's warm image at `commit`, while runner admission is held.
+ * It starts or advances only that repo's build: no agent run, no other repo, no lazy rebuild, and
+ * nothing it finishes starts other work. Done once the repo's image is from `commit` and fits the base.
+ */
+export async function advanceApprovedBuild(repo: string, commit: string) {
+  const machine = await thisMachine();
+  const [row] = await db.select().from(repoSettings).where(sql`lower(${repoSettings.repo}) = lower(${repo})`);
+  if (!row) return { repo, refused: "not a registered repository" };
+  const detail = parseDetail(row.onboarding_detail);
+  const run = detail.run;
+  if (run?.kind === "agent") return { repo: row.repo, waiting: "its onboarding agent is running" };
+  if (run) {
+    if (!hasSandbox(run) || run.machine !== machine.id) return { repo: row.repo, waiting: `a build on ${run.machine} is in flight` };
+    if (advancing.has(row.repo)) return { repo: row.repo, waiting: "the build is being advanced" };
+    advancing.add(row.repo);
+    try {
+      return (await advanceBuild(row, run, commit)) ?? { repo: row.repo, building: run.sandboxId };
+    } finally {
+      advancing.delete(row.repo);
+    }
+  }
+  const base = launchable();
+  if ("problem" in base) return { repo: row.repo, waiting: base.problem };
+  if (detail.image?.commit === commit && !imageOutdated(detail.image, baseOf(base.image))) return { repo: row.repo, built: commit, image: detail.image.id };
+  if (row.onboarding_state === "failed") return { repo: row.repo, refused: `its last build failed: ${detail.failure?.reason ?? "no reason recorded"}` };
+  if (!row.enabled || !detail.recipe || (detail.missingSecrets ?? []).length > 0) return { repo: row.repo, refused: "it has no buildable recipe" };
+  // Reading main's recipe is ordinary onboarding work, so a held fleet cannot settle it.
+  if (detail.recheckMain || mainWatchPaths(row, detail)) return { repo: row.repo, refused: "its recipe on main is still to be read; release to let onboarding read it" };
+  if (buildRunsOn(machine.id, await db.select().from(repoSettings))) return { repo: row.repo, waiting: "another build runs on this machine" };
+  const wanted = await update(row.repo, (_r, d) => (d.run ? null : { state: "rebuilding", detail: { ...d, rebuild: { reason: `rollout approved ${commit.slice(0, 7)}`, at: onboardingRuntime.now().toISOString() } } }), row);
+  if (!wanted) return { repo: row.repo, waiting: "a run started meanwhile" };
+  return (await startBuild(wanted, base.image, commit)) ?? { repo: row.repo, waiting: "another machine took the build" };
 }
 
 /** Regressions name their own repos, so rows a test branch copied from a real database never take part. */

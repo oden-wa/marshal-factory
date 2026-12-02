@@ -5,6 +5,8 @@ import { join } from "node:path";
 // reconciles everything it missed while it was down. Every step is idempotent.
 //   bun runner/index.ts            run as a daemon (launchd starts it this way)
 //   bun runner/index.ts --once     run the startup reconcile once and exit
+// Every step that can start or change work runs under runner admission (runner/admission.ts): while
+// the shared row is held, only heartbeats, the approved replay and the approved builds run.
 
 process.chdir(join(import.meta.dirname, ".."));
 process.loadEnvFile(".env.local");
@@ -31,14 +33,18 @@ const { confirmStops, retryStop } = await import("./stops");
 const { approveDetailSchema, closeDetailSchema, feedbackDetailSchema, retryDetailSchema } = await import("../lib/inbox");
 const { watchMerges } = await import("./post-merge");
 const { syncOverrideLabels } = await import("./overrides");
-const { baseImageIdle, rebuildBaseImage, stopBaseImage } = await import("./base-image");
-const { advanceOnboarding, onboardRepo, repoPushed, requestRebuild } = await import("./onboarding");
+const { baseImageIdle, baseImageWanted, rebuildBaseImage, stopBaseImage } = await import("./base-image");
+const { advanceApprovedBuild, advanceOnboarding, onboardRepo, repoPushed, requestRebuild } = await import("./onboarding");
 const { prepareRepoCheckout } = await import("./local-checkout");
 const { repoPushDetailSchema } = await import("../lib/webhooks");
 const { notifySlack, sendSlackTest, slackFromEnv } = await import("./slack");
 const { keepSubscribed } = await import("./realtime");
 const { createSessionLabelSync } = await import("./agentsview-labels");
+const { checkoutSha, createAdmission, inputsDigest } = await import("./admission");
 type IntentRow = typeof intents.$inferSelect;
+type Admission = import("./admission").Admission;
+type Request = import("./admission").Request;
+type Permit = import("./admission").Permit;
 
 const machine = await thisMachine();
 const syncSessionLabels = createSessionLabelSync(ops.config.agentsview);
@@ -47,6 +53,15 @@ const log = (event: string, detail: Record<string, unknown> = {}) =>
   console.log(JSON.stringify({ at: new Date().toISOString(), event, ...detail }));
 
 const logWorktree = (check: Record<string, unknown>) => log("worktree", check);
+
+const admission = createAdmission({ machineId: machine.id, runnerSha: checkoutSha(), log });
+/** A step that starts or changes work: it runs only while admission is normal. */
+/** An ordinary step registers this machine's checkouts first: a runner that started held has not yet. */
+const ordinary = <T>(step: string, run: () => Promise<T>) =>
+  admission.run({ grant: "ordinary", step }, async () => {
+    if (step !== "registry") await isolated(registerCheckouts);
+    return run();
+  });
 
 const queue = serialQueue(log);
 // A backstop: a stray rejection is logged instead of taking the daemon down.
@@ -132,7 +147,7 @@ async function handle(intent: IntentRow) {
 const recheck = recheckScheduler({
   settled: ops.pullRequestsSettled,
   check: ops.checkPullRequests,
-  enqueue: (name, step) => void serial(name, step),
+  enqueue: (name, step) => void serial(name, () => ordinary(name, step)),
   schedule: (run, ms) => void setTimeout(run, ms),
   now: Date.now,
 });
@@ -140,9 +155,13 @@ const recheck = recheckScheduler({
 const inProgress = new Set<string>();
 type OpenIntent = { intent: IntentRow; owner: string | null };
 
-function takeIntents(rows: readonly OpenIntent[]) {
+const intentRequest = (intent: IntentRow): Request => ({ grant: "intent", step: `intent:${intent.kind}`, intent });
+
+/** Queues the open intents admission allows; the rest are left exactly as they are, unleased and untried. */
+function takeIntents(rows: readonly OpenIntent[], current: Admission) {
   for (const { intent, owner } of rows) {
     if (intent.handled_at || inProgress.has(intent.id)) continue;
+    if (!admission.decide(current, intentRequest(intent)).admitted) continue;
     // Every later snapshot repeats the open intents; a failed one waits for its retry time.
     if (intent.retry_at && intent.retry_at.getTime() > Date.now()) continue;
     const delivery = deliveryFor(intent.kind, owner, machine.id, slackFromEnv() !== null);
@@ -156,7 +175,12 @@ function takeIntents(rows: readonly OpenIntent[]) {
   }
 }
 
-async function runIntent(intent: IntentRow) {
+/** Admission is checked again here, when the queue reaches the intent: the snapshot that queued it may be stale. Ordinary work registers first, as in `ordinary`. */
+const admitted = (permit: Permit) => (permit.decision.grant === "ordinary" ? isolated(registerCheckouts) : undefined);
+const runIntent = (intent: IntentRow) => admission.run(intentRequest(intent), async (permit) => (await admitted(permit), leaseAndHandle(intent)));
+const runBroadcast = (intent: IntentRow) => admission.run(intentRequest(intent), async (permit) => (await admitted(permit), receiptAndHandle(intent)));
+
+async function leaseAndHandle(intent: IntentRow) {
   if (!(await leaseIntent(intent.id, machine.id))) return { id: intent.id, skipped: "leased by another machine" };
   const latencyMs = Date.now() - intent.created_at.getTime();
   const result = await handle(intent).catch((error: unknown) => ({ error: String(error) }));
@@ -184,7 +208,7 @@ async function runIntent(intent: IntentRow) {
  * A broadcast runs once per machine; the receipt is taken first, so a replay on this machine only
  * tries to close it. It stays open until every online machine has a receipt, or it expires.
  */
-async function runBroadcast(intent: IntentRow) {
+async function receiptAndHandle(intent: IntentRow) {
   const fresh = await receiptIntent(intent.id, machine.id);
   const result = fresh ? await handle(intent).catch((error: unknown) => ({ error: String(error) })) : undefined;
   if (fresh) await recordReceipt(intent.id, machine.id, result);
@@ -201,7 +225,58 @@ async function openIntents(): Promise<OpenIntent[]> {
     .orderBy(asc(intents.created_at));
 }
 
+async function pollIntents() {
+  const current = await admission.read();
+  takeIntents(await openIntents(), current);
+}
+
 const startupReconcile = () => reconcile({ tick, cleanup: () => ops.cleanup(), launch: launchAndAnnounce });
+
+// Registering this machine's checkouts comes before its first claim; a runner that started held does it once admitted.
+let registered = false;
+let registering: ReturnType<typeof ops.registerCheckouts> | undefined;
+async function registerCheckouts() {
+  if (registered) return undefined;
+  registering ??= ops.registerCheckouts().finally(() => (registering = undefined));
+  const repos = await registering;
+  registered = true;
+  return repos;
+}
+
+/** Starts a base image rebuild when the pins drifted. The build keeps its own permit until it lands or fails, and what it launches on landing is admitted again then. */
+async function baseImage(request: Request) {
+  const permit = await admission.acquire(request);
+  if ("held" in permit) return permit;
+  const result = rebuildBaseImage({
+    changed: () => void beat({ fresh: true }),
+    // Queued Modal jobs would otherwise wait for the next tick.
+    landed: () => void serial("launch", () => ordinary("launch", launchAndAnnounce)),
+  });
+  if (result && "started" in result) void baseImageIdle().finally(() => admission.release(permit.permit));
+  else await admission.release(permit.permit);
+  return result;
+}
+
+/**
+ * Records what this runner reads from runner_admission and, while held, runs only the approved
+ * builds: the base image when its pins match an approval's digest, and each approved repo image at its commit.
+ */
+async function admissionPass() {
+  const current = await admission.observe();
+  if (current.phase === "denied") return { phase: current.phase, reason: current.reason };
+  if (current.phase === "normal") return { phase: current.phase, attempt: current.attempt };
+  const wanted = baseImageWanted();
+  const inputs = inputsDigest(wanted.pinned);
+  const base = wanted.drift.length > 0 ? { inputs, drift: wanted.drift, result: await isolated(() => baseImage({ grant: "build", step: "base-image", build: { kind: "base", inputs } })) } : undefined;
+  const repos = [];
+  for (const build of current.builds) {
+    if (build.kind !== "repo") continue;
+    repos.push(await isolated(() => admission.run<unknown>({ grant: "build", step: "repo-image", build }, async (permit) =>
+      // Released since the row was read: the build is ordinary onboarding's now, and the approved commit no longer applies.
+      permit.admission.phase === "held" ? advanceApprovedBuild(build.repo, build.commit) : { repo: build.repo, skipped: "released" })));
+  }
+  return { phase: current.phase, attempt: current.attempt, ...(base && { base }), ...(repos.length > 0 && { repos }) };
+}
 
 /**
  * The checks that need no event, every tickSeconds. Claiming is here too because a slot frees up
@@ -235,13 +310,7 @@ async function tick() {
     pairingsExpired: await isolated(expirePairings),
     synced: await isolated(writeBackPass),
     // Starts a rebuild when the pins drifted and returns; the build runs beside the queue.
-    baseImage: await isolated(async () =>
-      rebuildBaseImage({
-        changed: () => void beat({ fresh: true }),
-        // Queued Modal jobs would otherwise wait for the next tick.
-        landed: () => void serial("launch", launchAndAnnounce),
-      }),
-    ),
+    baseImage: await isolated(() => baseImage({ grant: "ordinary", step: "base-image" })),
   };
 }
 
@@ -259,14 +328,16 @@ const beat = createBeat({
 // The startup beat marks this machine online at once; the slower inventory waits until the reconcile is done.
 if (process.argv.includes("--once")) {
   await beat({ inventory: false });
-  await serial("registry", ops.registerCheckouts);
-  await serial("reconcile", startupReconcile);
-  if (slackFromEnv()) await serial("slack", () => notifySlack());
-  takeIntents(await openIntents());
+  await serial("admission", admissionPass);
+  await serial("registry", () => ordinary("registry", registerCheckouts));
+  await serial("reconcile", () => ordinary("reconcile", startupReconcile));
+  if (slackFromEnv()) await serial("slack", () => ordinary("slack", () => notifySlack()));
+  await pollIntents();
   await queue.idle();
   // A rebuild the reconcile started is this run's to finish, with the launch it queues when it lands.
   await baseImageIdle();
   await queue.idle();
+  await admission.settled();
   await beat();
   process.exit(0);
 }
@@ -274,11 +345,12 @@ if (process.argv.includes("--once")) {
 log("start", { pid: process.pid, tickSeconds: ops.config.factory.tickSeconds, machine });
 await beat({ inventory: false });
 setInterval(() => void beat(), ops.config.factory.tickSeconds * 1000);
+await serial("admission", admissionPass);
 // Before the first claim, so a fresh install has its checkouts registered and a default repo.
-await serial("registry", ops.registerCheckouts);
-await serial("reconcile", startupReconcile);
+await serial("registry", () => ordinary("registry", registerCheckouts));
+await serial("reconcile", () => ordinary("reconcile", startupReconcile));
 void beat();
-takeIntents(await openIntents());
+await pollIntents();
 
 const connectRealtime = () =>
   createRealtime({
@@ -302,17 +374,17 @@ async function subscribe(realtime: Realtime) {
     db.select(getTableColumns(intents)).from(intents).where(isNull(intents.handled_at)).orderBy(asc(intents.created_at)),
   );
   intentsLive.onChange((snapshot) => {
-    if (snapshot.status === "live") void openIntents().then(takeIntents);
+    if (snapshot.status === "live") void pollIntents();
   });
   const jobsLive = await realtime.subscribe(db.select(getTableColumns(jobs)).from(jobs).where(eq(jobs.machine_id, machine.id)));
   jobsLive.onChange((snapshot) => {
     if (snapshot.status !== "live") return;
     const rows = snapshot.data ?? [];
     if (rows.some((i) => i.stage_event_id && i.stage_event_id !== i.synced_event_id)) {
-      void serial("writeBack", writeBackPass);
+      void serial("writeBack", () => ordinary("writeBack", writeBackPass));
     }
     // A thread's own session start can bind it (ingest), outside bindThread; deliver its stop now.
-    if (rows.some(stopDeliverable)) void serial("deliverStops", () => ops.deliverStops());
+    if (rows.some(stopDeliverable)) void serial("deliverStops", () => ordinary("deliverStops", () => ops.deliverStops()));
   });
   return [intentsLive, jobsLive];
 }
@@ -326,20 +398,22 @@ await realtime.start();
 
 const hourlyCleanup = everyAtMost(3_600_000, () => ops.cleanup());
 const labelSync = ops.config.factory.syncLinearLabels ? everyAtMost(86_400_000, () => syncOverrideLabels()) : undefined;
-if (ops.config.factory.syncLinearLabels) void serial("labelSync", () => syncOverrideLabels());
+if (ops.config.factory.syncLinearLabels) void serial("labelSync", () => ordinary("labelSync", () => syncOverrideLabels()));
 setInterval(() => {
-  void serial("tick", async () => {
+  void serial("admission", admissionPass);
+  void serial("tick", () => ordinary("tick", async () => {
+    const registry = await isolated(registerCheckouts);
     const result = { ...(await tick()), ...(await launchAndAnnounce()) };
     const cleaned = await hourlyCleanup();
     const labels = await labelSync?.();
-    return { ...result, ...(cleaned !== undefined && { cleaned }), ...(labels !== undefined && { labels }) };
-  });
+    return { ...result, ...(registry !== undefined && { registry }), ...(cleaned !== undefined && { cleaned }), ...(labels !== undefined && { labels }) };
+  }));
   // Its own step, so a snapshot that takes minutes never pushes the tick past its timeout.
-  void serial("onboarding", () => advanceOnboarding());
+  void serial("onboarding", () => ordinary("onboarding", () => advanceOnboarding()));
   // After the tick's merge decisions and stop checks, so the inbox it reads is this tick's; its own step, so a slow Slack delays nothing.
-  if (slackFromEnv()) void serial("slack", () => notifySlack());
+  if (slackFromEnv()) void serial("slack", () => ordinary("slack", () => notifySlack()));
   // Intents the subscription may not have delivered.
-  void openIntents().then(takeIntents);
+  void pollIntents();
 }, ops.config.factory.tickSeconds * 1000);
 
 for (const signal of ["SIGTERM", "SIGINT"] as const) {
@@ -347,6 +421,8 @@ for (const signal of ["SIGTERM", "SIGINT"] as const) {
     log("stop", { signal });
     realtime.close();
     // A rebuild in flight is ended, not waited for: the next start builds again from the tick.
-    void Promise.all([queue.idle(), stopBaseImage()]).finally(() => process.exit(0));
+    void Promise.all([queue.idle(), stopBaseImage()])
+      .then(() => admission.settled())
+      .finally(() => process.exit(0));
   });
 }
