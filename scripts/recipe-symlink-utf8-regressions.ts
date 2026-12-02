@@ -29,15 +29,21 @@ const recipe = { kind: "file", text: "", sha: blobSha(Buffer.concat([
 ])) } satisfies FixtureEntry;
 let entries: FixtureSnapshot["entries"] = { [path]: broken, [alias]: recipe };
 const git = recipeGitFixture({ repo, head: () => commit, at: () => ({ entries }) });
+const blobReads = new Set<string>();
+let includeTreeSizes = false;
 const stub = await serve(0, async (request) => {
   const blobPath = `/repos/${repo}/git/blobs/`;
   const { pathname } = new URL(request.url);
   if (pathname.startsWith(blobPath)) {
     const sha = pathname.slice(blobPath.length);
+    blobReads.add(sha);
     const bytes = rawBlobs.get(sha);
     if (bytes) return Response.json({ sha, size: bytes.length, encoding: "base64", content: bytes.toString("base64") });
   }
-  return git(request);
+  const response = await git(request);
+  if (!includeTreeSizes || !pathname.includes("/git/trees/")) return response;
+  const tree = await response.json();
+  return Response.json({ ...tree, tree: tree.tree.map((item: { sha: string }) => ({ ...item, size: rawBlobs.get(item.sha)?.length })) });
 });
 
 try {
@@ -73,6 +79,29 @@ try {
 
   entries = { [path]: recipe };
   assert.deepEqual(await read(), { kind: "file", sha: recipe.sha, text, commit }, "regular recipe blobs keep their existing UTF-8 decoding");
+
+  const targetAtLimit = `${"./".repeat(2046)}éé`;
+  for (const target of [targetAtLimit, `${targetAtLimit}a`, `${targetAtLimit}abc`]) {
+    const bytes = Buffer.from(target);
+    const sha = blobSha(bytes);
+    entries = { [path]: { kind: "symlink", target, sha }, ".factory/éé": recipe };
+    const result = await read();
+    assert.equal(result.kind, "symlink");
+    if (result.kind !== "symlink") assert.fail("expected a symlink observation");
+    assert.equal(result.target, bytes.length === 4096 ? target : null, "the byte limit applies to the target, not to character count");
+  }
+  const oversized = `${targetAtLimit}>`;
+  const oversizedSha = blobSha(Buffer.from(oversized));
+  entries = { [path]: outer, [nestedPath]: { kind: "symlink", target: oversized, sha: oversizedSha } };
+  includeTreeSizes = true;
+  blobReads.clear();
+  assert.deepEqual(await read(), { ...outer, paths: [nestedPath], nestedLinkShas: [oversizedSha], commit });
+  assert.equal(blobReads.has(oversizedSha), false, "known oversized targets need no blob download");
+  includeTreeSizes = false;
+  const largeRecipe = " ".repeat(5000) + text;
+  entries = { [path]: { kind: "file", text: largeRecipe } };
+  const largeResult = await read();
+  assert.equal(largeResult.kind === "file" && largeResult.text, largeRecipe, "the limit does not apply to recipes");
 
   const lastLink = "config/current.json";
   const chain = { [path]: outer, [nestedPath]: { kind: "symlink", target: `../${lastLink}` } } satisfies FixtureSnapshot["entries"];

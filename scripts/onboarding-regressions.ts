@@ -565,6 +565,27 @@ try {
   await checkProbe(BUGBOT, ["retired-bot", "bugbot", "kody"]);
   await checkProbe(KODY, ["kody"]);
 
+  const limited = `${NS}/reviewer-history-limit`;
+  const limitedPr = await watch(limited, [], ["retired-bot", "bugbot"], new Date(0));
+  const beforeLimitReader = runner.onboardingRuntime.reviewersRan;
+  let limitedReads = 0;
+  try {
+    runner.onboardingRuntime.reviewersRan = async (url) => {
+      assert.equal(url, limitedPr);
+      limitedReads++;
+      return { ran: ["kody"], complete: false, limit: "suites" };
+    };
+    await runner.advanceOnboarding({ only: [limited] });
+    await checkProbe(limited, ["retired-bot", "bugbot"]);
+    assert.equal((await detail(limited)).reviewerProbeLimit, "suites");
+    await runner.advanceOnboarding({ only: [limited] });
+    assert.equal(limitedReads, 1, "a terminal history limit is not probed again");
+    await actions.writeRepoRequest(db, "onboard_repo", limited, probeStartedAt);
+    assert.equal((await detail(limited)).reviewerProbeLimit, undefined, "an explicit retry clears the manual review notice");
+  } finally {
+    runner.onboardingRuntime.reviewersRan = beforeLimitReader;
+  }
+
   const writeLegacyProbe = async (repo: string) => {
     const pr = `https://github.com/${repo}/pull/5`;
     await insert(repo, "needs_input");

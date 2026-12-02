@@ -1028,7 +1028,7 @@ async function probeReviewers(rows: readonly RepoSettingsRow[]) {
       const ran = report?.ran ?? [];
       const absentIsFinal = report?.complete === true && requestedAt - Date.parse(probe.since) >= graceMs;
       const settled = (reviewer: Reviewer) => absentIsFinal || ran.includes(reviewer);
-      if (report && !probe.pending.some(settled)) continue;
+      if (report && !report.limit && !probe.pending.some(settled)) continue;
       const set = await db.transaction(async (tx) => {
         const [current] = await tx.select().from(repoSettings).where(eq(repoSettings.repo, row.repo)).for("update");
         if (!current) return undefined;
@@ -1038,6 +1038,12 @@ async function probeReviewers(rows: readonly RepoSettingsRow[]) {
         if (!report) {
           await tx.update(repoSettings).set({ onboarding_detail: { ...detail, reviewerProbe: undefined } }).where(eq(repoSettings.repo, row.repo));
           return undefined;
+        }
+        if (report.limit) {
+          await tx.update(repoSettings).set({
+            onboarding_detail: { ...detail, reviewerProbe: undefined, reviewerProbeLimit: report.limit },
+          }).where(eq(repoSettings.repo, row.repo));
+          return { requiredReviewers: current.required_reviewers, limit: report.limit };
         }
         const pending = active.pending.filter((reviewer) => !settled(reviewer));
         if (pending.length === active.pending.length) return undefined;
@@ -1053,11 +1059,11 @@ async function probeReviewers(rows: readonly RepoSettingsRow[]) {
           required_reviewers: required,
           onboarding_detail: { ...detail, reviewerProbe: pending.length ? { ...active, pending } : undefined },
         }).where(eq(repoSettings.repo, row.repo));
-        return required;
+        return { requiredReviewers: required };
       });
       if (!set) continue;
-      log("onboarding:reviewers", { repo: row.repo, requiredReviewers: set, pr: probe.pr });
-      results.push({ repo: row.repo, requiredReviewers: set });
+      log("onboarding:reviewers", { repo: row.repo, ...set, pr: probe.pr });
+      results.push({ repo: row.repo, ...set });
     } catch (error) {
       results.push({ repo: row.repo, error: message(error) });
     }

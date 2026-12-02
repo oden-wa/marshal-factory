@@ -207,7 +207,7 @@ export async function writeRepository(database: Db, choice: RepositoryChoice, by
           )
           else ${repoSettings.onboarding_detail}
         end
-      ) - 'reviewerProbe' - 'bugbotProbe'`,
+      ) - 'reviewerProbe' - 'bugbotProbe' - 'reviewerProbeLimit'`,
       updated_at: at,
       updated_by: by,
     })

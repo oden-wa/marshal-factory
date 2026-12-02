@@ -66,7 +66,10 @@ const namedPullHeadSchema = pullSchema.extend({
   head: pullSchema.shape.head.extend({ ref: z.string(), repo: z.object({ full_name: z.string() }).nullable() }),
 });
 type ExpectedPullHead = { ref: string; sha?: string };
-type ReviewerDetection = { ran: Reviewer[]; complete: boolean };
+type ReviewerDetection = { ran: Reviewer[] } & (
+  | { complete: true; limit?: never }
+  | { complete: false; limit?: "runs" | "suites" }
+);
 
 const stateOf = (pull: z.infer<typeof pullSchema>): PullState => (pull.merged_at ? "merged" : pull.state);
 
@@ -90,12 +93,14 @@ const repositoryEmptySchema = z.object({
 const shaSchema = z.object({ sha: z.string().regex(/^[a-f0-9]{40}$/) });
 const gitCommitSchema = shaSchema.extend({ tree: shaSchema });
 const gitTreeSchema = z.object({
-  tree: z.array(shaSchema.extend({ path: z.string().min(1), mode: z.string() })),
+  tree: z.array(shaSchema.extend({ path: z.string().min(1), mode: z.string(), size: z.int().nonnegative().nullish().catch(undefined) })),
   truncated: z.boolean(),
 });
 const gitModeSchema = z.enum(["100644", "100755", "040000", "120000", "160000"]);
 const gitBlobSchema = z.object({ content: z.string(), encoding: z.literal("base64") });
 const LINUX_SYMLINK_HOPS = 40;
+const SYMLINK_TARGET_BYTES = 4 * 1024;
+const SYMLINK_BASE64_CHARS = 4 * Math.ceil(SYMLINK_TARGET_BYTES / 3);
 const symlinkTargetDecoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
 const checkRunSchema = z.object({
@@ -392,8 +397,18 @@ export function pullsClient({ api, tokens }: { api: string; tokens: TokenSource 
     return (await blobBytes(repo, sha)).toString("utf8");
   }
 
-  async function symlinkTarget(repo: RepoName, sha: string) {
-    const bytes = await blobBytes(repo, sha);
+  async function symlinkTarget(repo: RepoName, sha: string, size: number | null | undefined) {
+    if (size != null && size > SYMLINK_TARGET_BYTES) return null;
+    const { json } = await request(repo, "GET", `/repos/${repo}/git/blobs/${sha}`);
+    const { content } = gitBlobSchema.parse(json);
+    const encoded: string[] = [];
+    for (const char of content) {
+      if (!char.trim()) continue;
+      if (encoded.length === SYMLINK_BASE64_CHARS) return null;
+      encoded.push(char);
+    }
+    const bytes = Buffer.from(encoded.join(""), "base64");
+    if (bytes.length > SYMLINK_TARGET_BYTES) return null;
     try {
       const target = symlinkTargetDecoder.decode(bytes);
       return target.includes("\0") ? null : target;
@@ -459,7 +474,7 @@ export function pullsClient({ api, tokens }: { api: string; tokens: TokenSource 
       if (item && mode === "120000") {
         watch(name);
         if (link?.nestedLinkShas.length === LINUX_SYMLINK_HOPS - 1) return finish({ kind: "missing" });
-        const target = targets.get(item.sha) ?? await symlinkTarget(repo, item.sha);
+        const target = targets.get(item.sha) ?? await symlinkTarget(repo, item.sha, item.size);
         if (link) link.nestedLinkShas.push(item.sha);
         else link = { sha: item.sha, target, nestedLinkShas: [] };
         if (!target || posix.isAbsolute(target)) return finish({ kind: "missing" });
@@ -495,13 +510,17 @@ export function pullsClient({ api, tokens }: { api: string; tokens: TokenSource 
   async function pages<T>(repo: RepoName, path: string, parse: (json: unknown) => { total: number; items: T[] }) {
     const items: T[] = [];
     let total = 0;
+    let exhausted = true;
     for (let page = 1; page <= CHECK_PAGES; page++) {
       const batch = parse((await request(repo, "GET", `${path}${path.includes("?") ? "&" : "?"}per_page=100&page=${page}`)).json);
       total = batch.total;
       items.push(...batch.items);
-      if (items.length >= total || batch.items.length === 0) break;
+      if (items.length >= total || batch.items.length === 0) {
+        exhausted = false;
+        break;
+      }
     }
-    return { items, complete: items.length >= total };
+    return { items, complete: items.length >= total, limitReached: exhausted };
   }
 
   /** GitHub's GraphQL can answer an error with status 200 (an exceeded rate limit does), so its `errors` are thrown here rather than read as zero findings. */
@@ -555,7 +574,7 @@ export function pullsClient({ api, tokens }: { api: string; tokens: TokenSource 
 
   async function reviewersRan(url: string): Promise<ReviewerDetection>;
   async function reviewersRan(url: string, expectedHead: ExpectedPullHead): Promise<ReviewerDetection | undefined>;
-  async function reviewersRan(url: string, expectedHead?: ExpectedPullHead) {
+  async function reviewersRan(url: string, expectedHead?: ExpectedPullHead): Promise<ReviewerDetection | undefined> {
     const { repo, number } = parsePullUrl(url);
     const { json } = await request(repo, "GET", `/repos/${repo}/pulls/${number}`);
     let sha;
@@ -569,7 +588,7 @@ export function pullsClient({ api, tokens }: { api: string; tokens: TokenSource 
     } else {
       sha = pullSchema.parse(json).head.sha;
     }
-    const { items: runs, complete } = await commitCheckRuns(repo, sha, reviewerCheckRunsSchema, { filter: "all" });
+    const { items: runs, complete, limitReached } = await commitCheckRuns(repo, sha, reviewerCheckRunsSchema, { filter: "all" });
     const baseRepoId = runs.some((run) => run.pull_requests?.length) ? pullBaseRepoSchema.parse(json).base.repo.id : undefined;
     const pullRuns = runs.filter(({ pull_requests }) =>
       !pull_requests?.length || pull_requests.some((pull) => pull.number === number && pull.base.repo.id === baseRepoId),
@@ -577,10 +596,9 @@ export function pullsClient({ api, tokens }: { api: string; tokens: TokenSource 
     const ran = REVIEWERS.filter((reviewer) => pullRuns.some(RUNS[reviewer].is));
     const runIds = new Set(runs.map(({ id }) => id));
     const suiteCount = complete && !runIds.has(null) && runIds.size === runs.length ? await commitCheckSuiteCount(repo, sha) : undefined;
-    return {
-      ran,
-      complete: suiteCount !== undefined && suiteCount <= COMMIT_CHECK_SUITE_LIMIT && (suiteCount > 0 || runs.length === 0),
-    };
+    if (limitReached) return { ran, complete: false, limit: "runs" };
+    if (suiteCount !== undefined && suiteCount > COMMIT_CHECK_SUITE_LIMIT) return { ran, complete: false, limit: "suites" };
+    return suiteCount !== undefined && (suiteCount > 0 || runs.length === 0) ? { ran, complete: true } : { ran, complete: false };
   }
 
   /** The checks the base branch requires, or null when protection or rulesets cannot be read. */

@@ -313,6 +313,11 @@ export function OnboardingSection({ row, panelTakesSecrets }: { row: RepoSetting
       <p className={cn("text-sm", state === "failed" || state === "needs_input" ? "text-warning" : "text-muted-foreground")}>
         {state ? stateLine(state, detail) : notOnboarded}
       </p>
+      {detail.reviewerProbeLimit && (
+        <p className="text-sm text-warning">
+          Reviewer detection reached GitHub’s check history limit. Review and save the required reviewers manually.
+        </p>
+      )}
       {checkout && (
         <div className="flex flex-col gap-1 rounded-md border px-3 py-2 text-sm">
           <div className="flex flex-wrap items-center gap-2">

@@ -64,13 +64,13 @@ try {
   });
   const detect = () => client.reviewersRan("https://github.com/o/r/pull/7", head);
 
-  assert.deepEqual(await detect(), { ran: ["kody"], complete: false }, "all visible run pages still omit the setup PR's Bugbot in the oldest suite");
+  assert.deepEqual(await detect(), { ran: ["kody"], complete: false, limit: "suites" }, "all visible run pages still omit the setup PR's Bugbot in the oldest suite");
   assert.equal(suiteRequests, 1, "one suite request is enough to detect truncated coverage");
   assert.deepEqual(await client.commitChecks("o/r", sha), { checks: "success", failed: [] }, "ordinary CI uses the latest run without suite coverage checks");
   assert.equal(suiteRequests, 1);
 
   listedSuites = [{ id: 1002, runs: [bugbot] }, ...suites];
-  assert.deepEqual(await detect(), { ran: ["bugbot", "kody"], complete: false }, "truncated coverage never discards a genuine visible Bugbot run");
+  assert.deepEqual(await detect(), { ran: ["bugbot", "kody"], complete: false, limit: "suites" }, "truncated coverage never discards a genuine visible Bugbot run");
 
   listedSuites = recentSuites;
   assert.deepEqual(await detect(), { ran: ["kody"], complete: true }, "exactly 1,000 suites fit inside the run listing");
@@ -88,6 +88,11 @@ try {
   reportedRunTotal = visibleRuns.length + 1;
   assert.deepEqual(await detect(), { ran: ["kody"], complete: false }, "a short run listing does not certify absence even if suites fit");
   assert.equal(suiteRequests, measured, "an incomplete run listing does not need a suite request");
+
+  listedSuites = [...recentSuites.slice(0, 102), ...recentSuites.slice(102).map((suite) => ({ ...suite, runs: [ci] }))];
+  reportedRunTotal = 1001;
+  assert.deepEqual(await detect(), { ran: ["kody"], complete: false, limit: "runs" }, "running out of pages is distinct from a short listing");
+  assert.equal(suiteRequests, measured, "an exhausted run listing does not need a suite request");
 
   reportedRunTotal = undefined;
   listedSuites = [];

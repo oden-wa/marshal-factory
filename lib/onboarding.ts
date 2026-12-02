@@ -118,6 +118,7 @@ const onboardingDetailSchema = z.object({
   recipeSource: z.enum(["committed", "agent"]).optional(),
   recipePr: z.string().optional(),
   reviewerProbe: reviewerProbeSchema.optional(),
+  reviewerProbeLimit: z.enum(["runs", "suites"]).optional(),
   reviewerProbePolicy: z.object({ phase: z.enum(["pending", "completed"]), manual: z.boolean() }).optional(),
   summary: z.string().optional(),
   checks: z.array(checkResultSchema).optional(),
