@@ -43,7 +43,14 @@ const recordSchema = z.discriminatedUnion("phase", [
     attempt: z.string().min(1),
     target_sha: sha,
     replay: replaySchema.nullable(),
-    builds: z.array(buildApproval).refine(uniqueIds, "a build approval appears twice"),
+    builds: z
+      .array(buildApproval)
+      .refine(uniqueIds, "a build approval appears twice")
+      // A repo's build is checked against one approved commit, so a second would discard the first's image.
+      .refine((builds) => {
+        const repos = builds.flatMap((b) => (b.kind === "repo" ? [b.repo.toLowerCase()] : []));
+        return new Set(repos).size === repos.length;
+      }, "a repository has more than one build approval"),
   }),
 ]);
 

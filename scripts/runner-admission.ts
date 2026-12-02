@@ -152,8 +152,8 @@ async function main() {
             : kind === "repo" && args.length === 2
               ? { id: randomUUID(), kind: "repo" as const, repo: args[0]!, commit: args[1]! }
               : refuse("approve-build takes: base <inputs digest> | repo <owner/name> <commit>");
-        const same = builds.find((b) => (b.kind === "base" ? build.kind === "base" && b.inputs === build.inputs : build.kind === "repo" && b.repo.toLowerCase() === build.repo.toLowerCase() && b.commit === build.commit));
-        if (same) refuse(`already approved as ${same.id}`);
+        const same = builds.find((b) => (b.kind === "base" ? build.kind === "base" && b.inputs === build.inputs : build.kind === "repo" && b.repo.toLowerCase() === build.repo.toLowerCase()));
+        if (same) refuse(`already approved as ${same.id}${same.kind === "repo" ? ` at ${same.commit}; hold again to approve another commit` : ""}`);
         return { builds: [...builds, build] };
       });
       return console.log(JSON.stringify({ builds: held.phase === "held" ? held.builds : null }, null, 2));

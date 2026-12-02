@@ -22,6 +22,7 @@ test("a missing, malformed or unknown-phase row denies everything", () => {
 test("duplicate replay intents or build ids are malformed", () => {
   expect(parseAdmission({ ...row, replay: { planId: "p", intents: [{ id: "x", kind: "request_changes" }, { id: "x", kind: "request_changes" }] } }).phase).toBe("denied");
   expect(parseAdmission({ ...row, builds: [row.builds[0], row.builds[0]] }).phase).toBe("denied");
+  expect(parseAdmission({ ...row, builds: [...row.builds, { id: "b3", kind: "repo", repo: "org/repo", commit: other }] }).phase).toBe("denied");
   expect(parseAdmission({ ...row, replay: { planId: "p", intents: [{ id: "x", kind: "answer" }] } }).phase).toBe("denied");
 });
 
