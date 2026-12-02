@@ -24,7 +24,7 @@ let listedSuites = suites;
 let suiteReply: (() => Response) | undefined;
 let suiteRequests = 0;
 let reportedRunTotal: number | undefined;
-let shrinkAfterFirstPage = false;
+let secondPageTotal: number | undefined;
 
 function pageOf<T>(url: URL, items: T[]) {
   const page = Number(url.searchParams.get("page") ?? 1);
@@ -43,10 +43,10 @@ const stub = await serve(0, async (request) => {
       );
       const runs = url.searchParams.get("filter") === "all"
         ? visible : visible.filter(({ name }, i) => visible.findIndex((run) => run.name === name) === i);
-      const afterShrink = shrinkAfterFirstPage && url.searchParams.get("page") === "2";
+      const pageTotal = url.searchParams.get("page") === "2" ? secondPageTotal : undefined;
       return Response.json({
-        total_count: afterShrink ? 100 : reportedRunTotal ?? runs.length,
-        check_runs: afterShrink ? [] : pageOf(url, runs),
+        total_count: pageTotal ?? reportedRunTotal ?? runs.length,
+        check_runs: pageTotal === 100 ? [] : pageOf(url, runs),
       });
     }
     case `/repos/o/r/commits/${sha}/check-suites`:
@@ -90,10 +90,10 @@ try {
   }
   suiteReply = undefined;
   const measured = suiteRequests;
-  shrinkAfterFirstPage = true;
+  secondPageTotal = 100;
   assert.deepEqual(await detect(), { ran: [], complete: false }, "a shrinking total can hide both an earlier page item and the real second page");
   assert.equal(suiteRequests, measured, "the suite count cannot certify an unstable listing");
-  shrinkAfterFirstPage = false;
+  secondPageTotal = undefined;
   assert.deepEqual(await detect(), { ran: ["kody"], complete: true }, "a stable retry recovers the previously hidden reviewer");
   const measuredAfterRetry = suiteRequests;
   reportedRunTotal = visibleRuns.length + 1;
@@ -104,6 +104,10 @@ try {
   reportedRunTotal = 1001;
   assert.deepEqual(await detect(), { ran: ["kody"], complete: false, limit: "runs" }, "running out of pages is distinct from a short listing");
   assert.equal(suiteRequests, measuredAfterRetry, "an exhausted run listing does not need a suite request");
+  secondPageTotal = 1002;
+  assert.deepEqual(await detect(), { ran: ["kody"], complete: false, limit: "runs" }, "exhausting the page budget requires manual confirmation even when the total changed");
+  assert.equal(suiteRequests, measuredAfterRetry);
+  secondPageTotal = undefined;
 
   reportedRunTotal = undefined;
   listedSuites = [];

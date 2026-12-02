@@ -596,10 +596,10 @@ export function pullsClient({ api, tokens }: { api: string; tokens: TokenSource 
       !pull_requests?.length || pull_requests.some((pull) => pull.number === number && pull.base.repo.id === baseRepoId),
     );
     const ran = REVIEWERS.filter((reviewer) => pullRuns.some(RUNS[reviewer].is));
+    if (limitReached) return { ran, complete: false, limit: "runs" };
     if (!stableTotal) return { ran, complete: false };
     const runIds = new Set(runs.map(({ id }) => id));
     const suiteCount = complete && !runIds.has(null) && runIds.size === runs.length ? await commitCheckSuiteCount(repo, sha) : undefined;
-    if (limitReached) return { ran, complete: false, limit: "runs" };
     if (suiteCount !== undefined && suiteCount > COMMIT_CHECK_SUITE_LIMIT) return { ran, complete: false, limit: "suites" };
     return suiteCount !== undefined && (suiteCount > 0 || runs.length === 0) ? { ran, complete: true } : { ran, complete: false };
   }
