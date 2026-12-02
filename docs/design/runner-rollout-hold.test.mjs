@@ -14,6 +14,8 @@ const initial = () => ({
   replayDeferral: null,
   settled: [],
   externalRuns: {},
+  fencedCallers: [],
+  providerCalls: [],
 });
 
 const matches = (record, expected) => Object.entries(expected).every(([key, value]) => record[key] === value);
@@ -23,8 +25,12 @@ const finishedReview = (state) => state.settled.find(({ permit, outcome }) =>
 const approvedOutcome = (state) => state.settled.find(({ permit }) =>
   permit.phase === "held" && permit.attempt === state.attempt && matches(permit, state.approval))?.outcome;
 
+const validRegistry = (state) => ["normal", "closing", "held", "replay"].includes(state.phase)
+  && typeof state.attempt === "string" && state.attempt.length > 0
+  && typeof state.target === "string" && state.target.length > 0;
+
 function admit(state, request, registryReadable = true) {
-  if (!registryReadable || state.permits.some(({ id }) => id === request.id)) return state;
+  if (!registryReadable || !validRegistry(state) || state.permits.some(({ id }) => id === request.id)) return state;
   const rolloutBuild = request.kind === "build" && request.approvalId !== undefined;
   if (state.settled.some(({ permit, outcome }) => rolloutBuild
     ? sameApproval(permit, request)
@@ -69,10 +75,21 @@ function deferReplay(state, deferral) {
   return { ...state, replayDeferral: deferral };
 }
 
+function fenceCaller(state, correlationKey) {
+  return { ...state, fencedCallers: [...state.fencedCallers, correlationKey] };
+}
+
+function dispatchProviderCall(state, correlationKey) {
+  if (state.fencedCallers.includes(correlationKey)) return state;
+  return { ...state, providerCalls: [...state.providerCalls, correlationKey] };
+}
+
+const terminalProviderOutcome = (outcome) => outcome === "success" || outcome === "failed" || outcome === "retryable";
+
 function setProviderResult(state, correlationKey, outcome) {
   if (!state.permits.some((permit) => permit.correlationKey === correlationKey)) return state;
   const observed = state.externalRuns[correlationKey];
-  if (observed && observed.outcome !== "running") return state;
+  if (terminalProviderOutcome(observed?.outcome)) return state;
   return {
     ...state,
     externalRuns: { ...state.externalRuns, [correlationKey]: { id: `provider:${correlationKey}`, outcome } },
@@ -84,9 +101,10 @@ function settle(state, id, unsentProof) {
   if (!permit) return state;
   const observed = state.externalRuns[permit.correlationKey]?.outcome;
   const provenUnsent = observed === undefined && unsentProof?.correlationKey === permit.correlationKey
-    && unsentProof.callerFenced && unsentProof.earlierCallsExcluded && unsentProof.claimRecovered;
+    && unsentProof.callerFenced && unsentProof.earlierCallsExcluded && unsentProof.claimRecovered
+    && state.fencedCallers.includes(permit.correlationKey) && !state.providerCalls.includes(permit.correlationKey);
   const outcome = provenUnsent ? "unsent" : observed;
-  if (outcome === undefined || outcome === "running") return state;
+  if (!provenUnsent && !terminalProviderOutcome(outcome)) return state;
   const settledOutcome = outcome === "retryable" && permit.approvalId !== undefined ? "failed" : outcome;
   return {
     ...state,
@@ -265,12 +283,19 @@ test("a proven unsent call can be cleared without ever admitting it late", () =>
   assert.equal(settle(closing, deferredReview.id, { ...proof, earlierCallsExcluded: false }), closing);
   assert.equal(settle(closing, deferredReview.id, { ...proof, correlationKey: "other-execution" }), closing);
   assert.equal(settle(setProviderResult(closing, correlationKey, "running"), deferredReview.id, proof).permits.length, 1);
-  const cleared = settle(closing, deferredReview.id, proof);
+  const attempted = dispatchProviderCall(closing, correlationKey);
+  assert.ok(attempted.providerCalls.includes(correlationKey), "an unfenced caller can reach the provider");
+  const fenced = fenceCaller(closing, correlationKey);
+  assert.equal(settle(fenceCaller(attempted, correlationKey), deferredReview.id, proof).permits.length, 1,
+    "an accepted provider call prevents settling as unsent before an outcome arrives");
+  const cleared = settle(fenced, deferredReview.id, proof);
   const held = transition(cleared, "held");
   assert.equal(held.phase, "held");
-  assert.equal(setProviderResult(held, correlationKey, "success"), held);
+  assert.deepEqual(dispatchProviderCall(held, correlationKey).providerCalls, [],
+    "the old caller cannot cause an actual provider acceptance after being fenced");
   const build = admit(held, approvedBuild);
-  const unsentBuild = settle(build, approvedBuild.id, { ...proof, correlationKey: build.permits[0].correlationKey });
+  const buildKey = build.permits[0].correlationKey;
+  const unsentBuild = settle(fenceCaller(build, buildKey), approvedBuild.id, { ...proof, correlationKey: buildKey });
   assert.equal(admit(unsentBuild, approvedBuild), unsentBuild);
   const next = { ...approvedBuild, approvalId: "recovery-approval" };
   const rebuilt = succeed(admit(reauthorize(unsentBuild, next.approvalId), next), next.id);
@@ -278,4 +303,24 @@ test("a proven unsent call can be cleared without ever admitting it late", () =>
   const retried = admit(replay, deferredReview);
   assert.notEqual(retried.permits[0].correlationKey, correlationKey);
   assert.equal(transition(succeed(retried, deferredReview.id), "normal").phase, "normal");
+});
+
+test("queued and unrecognized provider states keep the permit open", () => {
+  const closing = transition(admit(initial(), deferredReview), "closing");
+  const { correlationKey } = closing.permits[0];
+  const queued = setProviderResult(closing, correlationKey, "queued");
+  assert.equal(settle(queued, deferredReview.id), queued);
+  assert.equal(transition(queued, "held"), queued);
+  const unrecognized = setProviderResult(queued, correlationKey, "unrecognized");
+  assert.equal(settle(unrecognized, deferredReview.id), unrecognized);
+  const finished = setProviderResult(unrecognized, correlationKey, "success");
+  assert.equal(transition(settle(finished, deferredReview.id), "held").phase, "held");
+});
+
+test("a readable but invalid registry cannot admit ordinary work", () => {
+  for (const malformed of [
+    { ...initial(), attempt: undefined },
+    { ...initial(), target: "" },
+    { ...initial(), phase: "bad-phase" },
+  ]) assert.equal(admit(malformed, ordinary[0]), malformed);
 });
