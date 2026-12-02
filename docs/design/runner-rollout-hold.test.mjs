@@ -20,7 +20,8 @@ const matches = (record, expected) => Object.entries(expected).every(([key, valu
 const sameApproval = (a, b) => a.attempt === b.attempt && a.approvalId === b.approvalId;
 const finishedReview = (state) => state.settled.find(({ permit, outcome }) =>
   permit.kind === "review" && permit.id === state.replay && (outcome === "success" || outcome === "failed"));
-const approvedOutcome = (state) => state.settled.find(({ permit }) => permit.phase === "held" && matches(permit, state.approval))?.outcome;
+const approvedOutcome = (state) => state.settled.find(({ permit }) =>
+  permit.phase === "held" && permit.attempt === state.attempt && matches(permit, state.approval))?.outcome;
 
 function admit(state, request, registryReadable = true) {
   if (!registryReadable || state.permits.some(({ id }) => id === request.id)) return state;
@@ -30,7 +31,7 @@ function admit(state, request, registryReadable = true) {
     : permit.approvalId === undefined && permit.id === request.id && (outcome === "success" || outcome === "failed"))) return state;
   const onTarget = request.runner === state.target;
   const allowed = rolloutBuild
-    ? state.phase === "held" && onTarget && matches(request, state.approval)
+    ? state.phase === "held" && onTarget && request.attempt === state.attempt && matches(request, state.approval)
     : state.phase === "normal" || (state.phase === "replay" && onTarget && request.kind === "review" && request.id === state.replay);
   if (!allowed) return state;
   const correlationKey = rolloutBuild
@@ -60,9 +61,11 @@ function reauthorize(state, approvalId) {
 }
 
 function deferReplay(state, deferral) {
-  const failed = finishedReview(state)?.outcome === "failed";
-  if (state.phase !== "replay" || state.replay !== deferral.id || !failed
-    || !deferral.owner || !deferral.evidence || !deferral.heldWork?.some((work) => work.trim())) return state;
+  const review = finishedReview(state);
+  if (state.phase !== "replay" || state.replay !== deferral.id || review?.outcome !== "failed"
+    || !deferral.owner || !deferral.evidence?.reference
+    || deferral.evidence.correlationKey !== review.permit.correlationKey
+    || !deferral.heldWork?.some((work) => work.trim())) return state;
   return { ...state, replayDeferral: deferral };
 }
 
@@ -81,7 +84,7 @@ function settle(state, id, unsentProof) {
   if (!permit) return state;
   const observed = state.externalRuns[permit.correlationKey]?.outcome;
   const provenUnsent = observed === undefined && unsentProof?.correlationKey === permit.correlationKey
-    && unsentProof.callerFenced && unsentProof.earlierCallsExcluded;
+    && unsentProof.callerFenced && unsentProof.earlierCallsExcluded && unsentProof.claimRecovered;
   const outcome = provenUnsent ? "unsent" : observed;
   if (outcome === undefined || outcome === "running") return state;
   const settledOutcome = outcome === "retryable" && permit.approvalId !== undefined ? "failed" : outcome;
@@ -121,6 +124,9 @@ test("held startup admits one approved rebuild across hosts and revisions", () =
     ]) assert.equal(admit(held, { ...approvedBuild, host, ...mismatch }), held);
     assert.equal(admit(held, { ...approvedBuild, host }, false), held);
   }
+  const newAttempt = { ...held, attempt: "rollout-2" };
+  assert.equal(admit(newAttempt, approvedBuild), newAttempt);
+  assert.equal(transition(newAttempt, "replay"), newAttempt);
   const inProgress = admit(held, { ...approvedBuild, host: 0 });
   assert.equal(settle(inProgress, approvedBuild.id), inProgress, "no provider result leaves admission open");
   const restarted = JSON.parse(JSON.stringify(resultFor(inProgress, approvedBuild.id, "running")));
@@ -131,6 +137,8 @@ test("held startup admits one approved rebuild across hosts and revisions", () =
   const completed = succeed(restarted, approvedBuild.id);
   assert.equal(admit(completed, { ...approvedBuild, host: 1 }), completed, "approval is consumed across hosts after success");
   assert.equal(transition(completed, "replay").phase, "replay");
+  const staleOutcome = { ...completed, attempt: newAttempt.attempt };
+  assert.equal(transition(staleOutcome, "replay"), staleOutcome);
 });
 
 test("rebuild failure needs fresh approval and a failure-free result", () => {
@@ -182,14 +190,15 @@ test("a terminal replay failure needs a recorded deferral before release", () =>
   const queued = admit(replay, deferredReview);
   const deferral = {
     id: deferredReview.id, owner: "operator",
-    evidence: "terminal failure observed; original ID retained",
+    evidence: { correlationKey: queued.permits[0].correlationKey, reference: "terminal provider outcome" },
     heldWork: ["merge owner/repo#1"],
   };
   assert.equal(deferReplay(queued, deferral), queued);
   const failed = settle(resultFor(queued, deferredReview.id, "failed"), deferredReview.id);
   assert.equal(transition(failed, "normal"), failed);
   assert.equal(deferReplay(failed, { ...deferral, id: "other-review" }), failed);
-  assert.equal(deferReplay(failed, { ...deferral, evidence: "" }), failed);
+  assert.equal(deferReplay(failed, { ...deferral, evidence: undefined }), failed);
+  assert.equal(deferReplay(failed, { ...deferral, evidence: { ...deferral.evidence, correlationKey: "other-run" } }), failed);
   const { heldWork, ...unscoped } = deferral;
   assert.equal(transition(deferReplay(failed, unscoped), "normal"), failed);
   const released = transition(deferReplay(failed, deferral), "normal");
@@ -250,8 +259,9 @@ test("a review already completed during drain does not run again during replay",
 test("a proven unsent call can be cleared without ever admitting it late", () => {
   const closing = transition(admit(initial(), deferredReview), "closing");
   const { correlationKey } = closing.permits[0];
-  const proof = { correlationKey, callerFenced: true, earlierCallsExcluded: true };
+  const proof = { correlationKey, callerFenced: true, earlierCallsExcluded: true, claimRecovered: true };
   assert.equal(settle(closing, deferredReview.id, { ...proof, callerFenced: false }), closing);
+  assert.equal(settle(closing, deferredReview.id, { ...proof, claimRecovered: false }), closing);
   assert.equal(settle(closing, deferredReview.id, { ...proof, earlierCallsExcluded: false }), closing);
   assert.equal(settle(closing, deferredReview.id, { ...proof, correlationKey: "other-execution" }), closing);
   assert.equal(settle(setProviderResult(closing, correlationKey, "running"), deferredReview.id, proof).permits.length, 1);
