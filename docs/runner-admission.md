@@ -31,8 +31,8 @@ All commands use the database in `.env.local`. Each change runs in one transacti
 - `status` shows the row, every runner's observation and its age, the open permits, and the state of the replayed intents.
 - `hold --attempt <id> --target <sha>` holds the fleet for a rollout to `<sha>`. Holding again with another attempt or target drops every approval.
 - `approve-replay --attempt <id> <intent id>[@<delivery id>]...` names the original `request_changes` intents to deliver. Each one must exist, be unhandled and be listed once. A delivery must be the GitHub `pull_request_review` delivery of the review the intent carries. `--none` records that nothing is to be replayed.
-- `approve-build --attempt <id> base <inputs digest>` approves a base image; runners log the digest they want as `inputs` when they refuse it. `approve-build --attempt <id> repo <owner/name> <commit>` approves a repo image.
-- `release --attempt <id>` returns to `normal`. It is refused until a replay decision is recorded, every replayed intent is handled and no permit is open.
+- `approve-build --attempt <id> base <inputs digest>` approves a base image; runners log the digest they want as `inputs` when they refuse it. `approve-build --attempt <id> repo <owner/name> <commit>` approves a repo image; a repo takes one approval per hold, and the build checks out that commit.
+- `release --attempt <id>` returns to `normal`. It is refused until a replay decision is recorded, every replayed intent is handled, no approved repo build is still running and no permit is open.
 - `clear-permit <id>` deletes a permit after you have checked that its step is not running.
 
 ## Rolling out under a hold
