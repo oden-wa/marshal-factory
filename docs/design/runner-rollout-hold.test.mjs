@@ -15,6 +15,7 @@ const initial = () => ({
   repairApprovals: [],
   retiredApprovals: [],
   degradedBuilds: [],
+  revokedDegradations: [],
   repoHolds: [],
   mergeHolds: [],
   replay: [deferredReview.id],
@@ -42,8 +43,11 @@ const initial = () => ({
 const matches = (record, expected) => Object.entries(expected).every(([key, value]) => record[key] === value);
 const sameApproval = (a, b) => a.attempt === b.attempt && a.approvalId === b.approvalId;
 const approvalKey = ({ attempt, approvalId }) => JSON.stringify([attempt, approvalId]);
-const finishedIntent = (state, id) => state.settled.find(({ permit, outcome }) =>
-  permit.type === "ordinary" && permit.id === id && matchesIntent(state, permit) && (outcome === "success" || outcome === "failed"));
+const finishedIntent = (state, id) => state.settled.find((execution) => {
+  const { permit, outcome } = execution;
+  return permit.type === "ordinary" && permit.id === id && matchesIntent(state, permit)
+    && (outcome === "success" || outcome === "failed") && hasTerminalEvidence(state, execution);
+});
 const approvedExecution = (state, approval) => state.settled.find(({ permit }) =>
   permit.type === "rollout-build" && permit.phase === "held" && permit.attempt === state.attempt && permit.runner === state.target && !state.retiredApprovals.includes(approvalKey(permit)) && matches(permit, approval));
 
@@ -95,14 +99,16 @@ const validRegistry = (state) => ["normal", "closing", "held", "replay"].include
   && validList(state.providerAcceptances, validAcceptance) && validList(state.dispatched, validTransmission)
   && validList(state.rejectedSends, (send) => validTransmission(send) && nonempty(send.reference))
   && validList(state.unsentSends, validTransmission) && validSendLedger(state)
-  && validList(state.claims, nonempty) && validList(state.fencedCallers, nonempty)
+  && validList(state.claims, (key) => state.permits.some(({ correlationKey }) => key === correlationKey))
+  && new Set(state.claims).size === state.claims.length && validList(state.fencedCallers, nonempty)
   && plainRecord(state.externalRuns) && Object.values(state.externalRuns).every(validObservation)
   && typeof state.providerIdempotent === "boolean"
   && Array.isArray(state.requiredBuilds) && state.requiredBuilds.every(validBuild)
   && Array.isArray(state.repoHolds) && state.repoHolds.every(nonempty)
   && Array.isArray(state.mergeHolds) && state.mergeHolds.every(nonempty)
   && plainRecord(state.intents)
-  && Array.isArray(state.degradedBuilds) && Array.isArray(state.approvals) && state.approvals.every(validApproval)
+  && Array.isArray(state.degradedBuilds) && validList(state.revokedDegradations, nonempty)
+  && Array.isArray(state.approvals) && state.approvals.every(validApproval)
   && Array.isArray(state.repairApprovals) && state.repairApprovals.every((approval) => validApproval(approval) && approval.repair === true)
   && validList(state.retiredApprovals, nonempty)
   && new Set(allBuildApprovals(state).map(approvalKey)).size === allBuildApprovals(state).length;
@@ -164,16 +170,23 @@ function admit(state, request, registryReadable = true) {
   return validPermit(permit) ? { ...state, permits: [...state.permits, permit] } : state;
 }
 
+function revokeDegradation(state, correlationKey) {
+  if (!validRegistry(state) || !state.degradedBuilds.some((record) => record?.correlationKey === correlationKey)
+    || state.revokedDegradations.includes(correlationKey)) return state;
+  return {
+    ...state,
+    degradedBuilds: state.degradedBuilds.filter((record) => record?.correlationKey !== correlationKey),
+    revokedDegradations: [...state.revokedDegradations, correlationKey],
+  };
+}
+
 function requiredBuildsReady(state) {
   return state.requiredBuilds.every((build) => state.approvals.some((approval) => {
     if (!matches(approval, build)) return false;
     const execution = approvedExecution(state, approval);
-    if (!execution) return false;
-    const key = execution.permit.correlationKey;
-    const runs = providerRuns(state, key);
-    const observed = providerOutcome(state, key, runs);
-    if (runs.size !== 1 || (observed === "retryable" ? "failed" : observed) !== execution.outcome) return false;
-    return execution.outcome === "success" || (execution.outcome === "failed" && state.degradedBuilds.some((record) =>
+    if (!execution || !hasTerminalEvidence(state, execution)) return false;
+    return execution.outcome === "success" || (execution.outcome === "failed"
+      && !state.revokedDegradations.includes(execution.permit.correlationKey) && state.degradedBuilds.some((record) =>
       record && matches(record, approval) && record.correlationKey === execution.permit.correlationKey &&
       nonempty(record.owner) && nonempty(record.reference) && nonempty(record.heldWork) && state.repoHolds.includes(record.repo)));
   }));
@@ -309,6 +322,14 @@ const providerOutcome = (state, key, runs) => {
 };
 
 const terminalProviderOutcome = (outcome) => outcome === "success" || outcome === "failed" || outcome === "retryable";
+
+function hasTerminalEvidence(state, { permit, outcome }) {
+  const runs = providerRuns(state, permit.correlationKey);
+  if (runs.size !== 1) return false;
+  const observed = providerOutcome(state, permit.correlationKey, runs);
+  return terminalProviderOutcome(observed)
+    && (observed === "retryable" && buildPermit(permit) ? "failed" : observed) === outcome;
+}
 
 function setProviderResult(state, correlationKey, outcome, providerRunId = `provider:${correlationKey}`) {
   if (!validObservation({ id: providerRunId, outcome }) || !validRegistry(state)
@@ -1267,4 +1288,61 @@ test("a duplicate or already transmitted reservation cannot be sent", () => {
     assert.equal(transmitReservedCall(duplicate, send, host, instance), duplicate);
   }
   assert.equal(sent.inTransit.length, 1);
+});
+
+test("restoring a revoked degradation cannot revive a replay permit", () => {
+  const plan = initial();
+  const held = { ...plan, phase: "held", intents: {
+    ...plan.intents, [deferredReview.id]: { ...plan.intents[deferredReview.id], repo: "owner/unaffected" },
+  } };
+  const build = admit(held, approvedBuild);
+  const failed = settle(resultFor(build, approvedBuild.id, "failed"), approvedBuild.id);
+  const key = build.permits[0].correlationKey;
+  const exception = { ...approvedBuild, owner: "operator", reference: "failed build", heldWork: "repository intake", correlationKey: key };
+  const replay = transition({ ...failed, degradedBuilds: [exception], repoHolds: [approvedBuild.repo] }, "replay");
+  const active = admit(replay, deferredReview);
+  const { correlationKey, host, instance } = active.permits[0];
+  const reserved = reserveProviderCall(active, correlationKey, host, instance);
+  const restored = { ...revokeDegradation(reserved, key), degradedBuilds: [exception], providerIdempotent: true };
+  assert.equal(reserveProviderCall(restored, correlationKey, host, instance), restored);
+  assert.equal(transition(restored, "held"), restored);
+
+  const sent = transmitReservedCall(restored, reserved.reservedSends[0], host, instance);
+  const settled = succeed(acceptDispatchedCall(sent, correlationKey), deferredReview.id);
+  assert.equal(transition(settled, "normal"), settled);
+  const paused = transition(settled, "held");
+  assert.equal(transition(paused, "replay"), paused);
+  const replacement = { ...approvedBuild, approvalId: "fresh-build" };
+  const fresh = admit(reauthorize(paused, approvedBuild.approvalId, replacement.approvalId), replacement);
+  const rechecked = transition(succeed(fresh, replacement.id), "replay");
+  assert.equal(transition(rechecked, "normal").phase, "normal");
+});
+
+test("drain cannot advance after an outstanding claim loses its permit", () => {
+  const active = admit(initial(), deferredReview);
+  const permit = active.permits[0];
+  const claimed = writeClaim(active, permit.correlationKey, permit);
+  const closing = transition(claimed, "closing");
+  const orphan = { ...closing, permits: [] };
+  assert.equal(transition(orphan, "held"), orphan);
+  assert.equal(admit({ ...orphan, phase: "normal" }, ordinary[0]).permits.length, 0);
+  assert.equal(transition(succeed(closing, deferredReview.id), "held").phase, "held");
+});
+
+test("release requires provider evidence for completed or deferred replay", () => {
+  const replay = { ...initial(), phase: "replay", requiredBuilds: [], mergeHolds: ["owner/repo#1"] };
+  const active = admit(replay, deferredReview);
+  const { correlationKey } = active.permits[0];
+  const deferral = { id: deferredReview.id, owner: "operator", scopes: [{ kind: "merge", target: "owner/repo#1" }],
+    evidence: { correlationKey, reference: "verified failure" } };
+  const completed = succeed(active, deferredReview.id);
+  const failed = settle(resultFor(active, deferredReview.id, "failed"), deferredReview.id);
+  const deferred = deferReplay(failed, deferral);
+  for (const current of [completed, deferred]) {
+    assert.equal(transition(current, "normal").phase, "normal");
+    const missingResult = { ...current, externalRuns: {} };
+    assert.equal(transition(missingResult, "normal"), missingResult);
+  }
+  const unverified = { ...failed, externalRuns: {} };
+  assert.equal(deferReplay(unverified, deferral), unverified);
 });
