@@ -24,6 +24,7 @@ let listedSuites = suites;
 let suiteReply: (() => Response) | undefined;
 let suiteRequests = 0;
 let reportedRunTotal: number | undefined;
+let shrinkAfterFirstPage = false;
 
 function pageOf<T>(url: URL, items: T[]) {
   const page = Number(url.searchParams.get("page") ?? 1);
@@ -42,7 +43,11 @@ const stub = await serve(0, async (request) => {
       );
       const runs = url.searchParams.get("filter") === "all"
         ? visible : visible.filter(({ name }, i) => visible.findIndex((run) => run.name === name) === i);
-      return Response.json({ total_count: reportedRunTotal ?? runs.length, check_runs: pageOf(url, runs) });
+      const afterShrink = shrinkAfterFirstPage && url.searchParams.get("page") === "2";
+      return Response.json({
+        total_count: afterShrink ? 100 : reportedRunTotal ?? runs.length,
+        check_runs: afterShrink ? [] : pageOf(url, runs),
+      });
     }
     case `/repos/o/r/commits/${sha}/check-suites`:
       suiteRequests++;
@@ -85,14 +90,20 @@ try {
   }
   suiteReply = undefined;
   const measured = suiteRequests;
+  shrinkAfterFirstPage = true;
+  assert.deepEqual(await detect(), { ran: [], complete: false }, "a shrinking total can hide both an earlier page item and the real second page");
+  assert.equal(suiteRequests, measured, "the suite count cannot certify an unstable listing");
+  shrinkAfterFirstPage = false;
+  assert.deepEqual(await detect(), { ran: ["kody"], complete: true }, "a stable retry recovers the previously hidden reviewer");
+  const measuredAfterRetry = suiteRequests;
   reportedRunTotal = visibleRuns.length + 1;
   assert.deepEqual(await detect(), { ran: ["kody"], complete: false }, "a short run listing does not certify absence even if suites fit");
-  assert.equal(suiteRequests, measured, "an incomplete run listing does not need a suite request");
+  assert.equal(suiteRequests, measuredAfterRetry, "an incomplete run listing does not need a suite request");
 
   listedSuites = [...recentSuites.slice(0, 102), ...recentSuites.slice(102).map((suite) => ({ ...suite, runs: [ci] }))];
   reportedRunTotal = 1001;
   assert.deepEqual(await detect(), { ran: ["kody"], complete: false, limit: "runs" }, "running out of pages is distinct from a short listing");
-  assert.equal(suiteRequests, measured, "an exhausted run listing does not need a suite request");
+  assert.equal(suiteRequests, measuredAfterRetry, "an exhausted run listing does not need a suite request");
 
   reportedRunTotal = undefined;
   listedSuites = [];

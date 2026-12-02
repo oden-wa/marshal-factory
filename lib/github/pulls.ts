@@ -510,9 +510,11 @@ export function pullsClient({ api, tokens }: { api: string; tokens: TokenSource 
   async function pages<T>(repo: RepoName, path: string, parse: (json: unknown) => { total: number; items: T[] }) {
     const items: T[] = [];
     let total = 0;
+    let stableTotal = true;
     let exhausted = true;
     for (let page = 1; page <= CHECK_PAGES; page++) {
       const batch = parse((await request(repo, "GET", `${path}${path.includes("?") ? "&" : "?"}per_page=100&page=${page}`)).json);
+      if (page > 1 && batch.total !== total) stableTotal = false;
       total = batch.total;
       items.push(...batch.items);
       if (items.length >= total || batch.items.length === 0) {
@@ -520,7 +522,7 @@ export function pullsClient({ api, tokens }: { api: string; tokens: TokenSource 
         break;
       }
     }
-    return { items, complete: items.length >= total, limitReached: exhausted };
+    return { items, complete: items.length >= total, stableTotal, limitReached: exhausted };
   }
 
   /** GitHub's GraphQL can answer an error with status 200 (an exceeded rate limit does), so its `errors` are thrown here rather than read as zero findings. */
@@ -588,12 +590,13 @@ export function pullsClient({ api, tokens }: { api: string; tokens: TokenSource 
     } else {
       sha = pullSchema.parse(json).head.sha;
     }
-    const { items: runs, complete, limitReached } = await commitCheckRuns(repo, sha, reviewerCheckRunsSchema, { filter: "all" });
+    const { items: runs, complete, stableTotal, limitReached } = await commitCheckRuns(repo, sha, reviewerCheckRunsSchema, { filter: "all" });
     const baseRepoId = runs.some((run) => run.pull_requests?.length) ? pullBaseRepoSchema.parse(json).base.repo.id : undefined;
     const pullRuns = runs.filter(({ pull_requests }) =>
       !pull_requests?.length || pull_requests.some((pull) => pull.number === number && pull.base.repo.id === baseRepoId),
     );
     const ran = REVIEWERS.filter((reviewer) => pullRuns.some(RUNS[reviewer].is));
+    if (!stableTotal) return { ran, complete: false };
     const runIds = new Set(runs.map(({ id }) => id));
     const suiteCount = complete && !runIds.has(null) && runIds.size === runs.length ? await commitCheckSuiteCount(repo, sha) : undefined;
     if (limitReached) return { ran, complete: false, limit: "runs" };
