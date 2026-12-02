@@ -59,7 +59,7 @@ export function createAdmission({ machineId, runnerSha, log, bootId = randomUUID
           boot_id: bootId,
           attempt: admission.phase === "denied" ? "" : admission.attempt,
           phase: admission.phase,
-          grant: decision.grant,
+          kind: decision.grant,
           step: request.step,
           subject: decision.subject ?? null,
           started_at: new Date(),

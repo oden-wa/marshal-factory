@@ -165,7 +165,7 @@ async function main() {
         const open = planned.length === 0 ? [] : (await tx.select().from(intents).where(inArray(intents.id, planned))).filter((i) => !i.handled_at);
         if (open.length > 0) refuse(`replayed intents are still open: ${open.map((i) => i.id).join(", ")}`);
         const permits = await tx.select().from(runnerAdmissionPermits);
-        if (permits.length > 0) refuse(`permits are still open: ${permits.map((p) => `${p.id} (${p.machine_id} ${p.grant} ${p.step})`).join(", ")}`);
+        if (permits.length > 0) refuse(`permits are still open: ${permits.map((p) => `${p.id} (${p.machine_id} ${p.kind} ${p.step})`).join(", ")}`);
         return { phase: "normal", target_sha: null, replay: null, builds: [] };
       });
       return console.log(JSON.stringify({ released }, null, 2));

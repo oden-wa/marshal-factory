@@ -366,8 +366,8 @@ export const runnerAdmissionPermits = pgTable("runner_admission_permits", {
   boot_id: text("boot_id").notNull(),
   attempt: text("attempt").notNull(),
   phase: text("phase").notNull(),
-  /** ordinary, replay or build. */
-  grant: text("grant").notNull(),
+  /** What admitted it: ordinary, replay or build. */
+  kind: text("kind").notNull(),
   step: text("step").notNull(),
   /** The intent or build approval id a replay or build permit is for. */
   subject: text("subject"),

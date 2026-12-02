@@ -25,7 +25,7 @@ CREATE TABLE "runner_admission_permits" (
 	"boot_id" text NOT NULL,
 	"attempt" text NOT NULL,
 	"phase" text NOT NULL,
-	"grant" text NOT NULL,
+	"kind" text NOT NULL,
 	"step" text NOT NULL,
 	"subject" text,
 	"started_at" timestamp with time zone NOT NULL

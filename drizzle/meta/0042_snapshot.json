@@ -1,5 +1,5 @@
 {
-  "id": "6126a997-dcb3-40ee-9433-7f7935f54fcd",
+  "id": "3db6a06a-9c36-4d16-8658-01db33ecded8",
   "prevId": "ed5ef786-de48-4b29-8aa1-27dfe860eb20",
   "version": "7",
   "dialect": "postgresql",
@@ -1452,8 +1452,8 @@
           "primaryKey": false,
           "notNull": true
         },
-        "grant": {
-          "name": "grant",
+        "kind": {
+          "name": "kind",
           "type": "text",
           "primaryKey": false,
           "notNull": true
