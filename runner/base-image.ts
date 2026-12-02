@@ -53,6 +53,13 @@ export function resetBaseImage() {
   failed = undefined;
 }
 
+/** The pins a rebuild would build to and how the stored image differs from them; no image, no drift. */
+export function baseImageWanted() {
+  const image = baseImageRuntime.image();
+  const pinned = pinnedVersions(baseImageRuntime.limits());
+  return { pinned, drift: image ? imageDrift(builtVersions(image), pinned) : [] };
+}
+
 /**
  * The tick's look at the base image: starts a rebuild when the stored image differs from the pins,
  * and returns at once. `changed` runs when a build starts, lands or fails; `landed` once a new image is recorded.
@@ -62,8 +69,7 @@ export function rebuildBaseImage({ changed = () => {}, landed = () => {} }: { ch
   const image = baseImageRuntime.image();
   if (!image) return undefined;
   const limits = baseImageRuntime.limits();
-  const pinned = pinnedVersions(limits);
-  const drift = imageDrift(builtVersions(image), pinned);
+  const { pinned, drift } = baseImageWanted();
   if (drift.length === 0) {
     status = undefined;
     return undefined;
