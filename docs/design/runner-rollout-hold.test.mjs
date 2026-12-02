@@ -23,15 +23,17 @@ const approvedOutcome = (state) => state.settled.find(({ permit }) => permit.pha
 function admit(state, request, registryReadable = true) {
   if (!registryReadable || state.permits.some(({ id }) => id === request.id)) return state;
   const rolloutBuild = request.kind === "build" && request.approvalId !== undefined;
-  if (state.settled.some(({ permit }) => rolloutBuild
+  if (state.settled.some(({ permit, outcome }) => rolloutBuild
     ? sameApproval(permit, request)
-    : permit.approvalId === undefined && permit.id === request.id)) return state;
+    : permit.approvalId === undefined && permit.id === request.id && outcome !== "retryable")) return state;
   const onTarget = request.runner === state.target;
   const allowed = rolloutBuild
     ? state.phase === "held" && onTarget && matches(request, state.approval)
     : state.phase === "normal" || (state.phase === "replay" && onTarget && request.kind === "review" && request.id === state.replay);
   if (!allowed) return state;
-  const correlationKey = rolloutBuild ? `rollout:${request.attempt}:${request.approvalId}` : `ordinary:${request.id}`;
+  const correlationKey = rolloutBuild
+    ? `rollout:${request.attempt}:${request.approvalId}`
+    : `ordinary:${request.id}:${state.settled.length}`;
   const permit = { ...request, phase: state.phase, correlationKey };
   return { ...state, permits: [...state.permits, permit] };
 }
@@ -58,23 +60,24 @@ function reauthorize(state, approvalId) {
 function deferReplay(state, deferral) {
   const failed = state.settled.some(({ permit, outcome }) =>
     permit.phase === "replay" && permit.id === deferral.id && outcome === "failed");
-  if (state.phase !== "replay" || state.replay !== deferral.id || !failed || !deferral.owner || !deferral.evidence) return state;
+  if (state.phase !== "replay" || state.replay !== deferral.id || !failed
+    || !deferral.owner || !deferral.evidence || !deferral.heldWork?.some((work) => work.trim())) return state;
   return { ...state, replayDeferral: deferral };
 }
 
-function setProviderResult(state, id, outcome) {
-  const permit = state.permits.find((item) => item.id === id);
-  assert.ok(permit);
+function setProviderResult(state, correlationKey, outcome) {
+  if (!state.permits.some((permit) => permit.correlationKey === correlationKey)) return state;
   return {
     ...state,
-    externalRuns: { ...state.externalRuns, [permit.correlationKey]: { id: `provider:${id}`, outcome } },
+    externalRuns: { ...state.externalRuns, [correlationKey]: { id: `provider:${correlationKey}`, outcome } },
   };
 }
 
 function settle(state, id) {
   const permit = state.permits.find((item) => item.id === id);
   const outcome = permit && state.externalRuns[permit.correlationKey]?.outcome;
-  if (!permit || (outcome !== "success" && outcome !== "failed")) return state;
+  const terminal = outcome === "success" || outcome === "failed" || (outcome === "retryable" && permit?.approvalId === undefined);
+  if (!permit || !terminal) return state;
   return {
     ...state,
     permits: state.permits.filter((item) => item.id !== id),
@@ -82,7 +85,12 @@ function settle(state, id) {
   };
 }
 
-const succeed = (state, id) => settle(setProviderResult(state, id, "success"), id);
+const resultFor = (state, id, outcome) => {
+  const permit = state.permits.find((item) => item.id === id);
+  assert.ok(permit);
+  return setProviderResult(state, permit.correlationKey, outcome);
+};
+const succeed = (state, id) => settle(resultFor(state, id, "success"), id);
 
 test("either ordering of admission and closure accounts for pending work", () => {
   for (const [index, request] of ordinary.entries()) {
@@ -107,8 +115,8 @@ test("held startup admits one approved rebuild across hosts and revisions", () =
   }
   const inProgress = admit(held, { ...approvedBuild, host: 0 });
   assert.equal(settle(inProgress, approvedBuild.id), inProgress, "no provider result leaves admission open");
-  const restarted = JSON.parse(JSON.stringify(setProviderResult(inProgress, approvedBuild.id, "running")));
-  assert.equal(restarted.externalRuns[restarted.permits[0].correlationKey].id, "provider:image-1");
+  const restarted = JSON.parse(JSON.stringify(resultFor(inProgress, approvedBuild.id, "running")));
+  assert.equal(restarted.externalRuns[restarted.permits[0].correlationKey].id, "provider:rollout:rollout-1:approval-1");
   assert.equal(admit(restarted, { ...approvedBuild, host: 1 }), restarted);
   assert.equal(settle(restarted, approvedBuild.id), restarted, "the correlated provider run is still active");
   assert.equal(transition(restarted, "replay"), restarted);
@@ -119,7 +127,7 @@ test("held startup admits one approved rebuild across hosts and revisions", () =
 
 test("rebuild failure needs fresh approval and a failure-free result", () => {
   const held = transition(transition(initial(), "closing"), "held");
-  const failed = settle(setProviderResult(admit(held, approvedBuild), approvedBuild.id, "failed"), approvedBuild.id);
+  const failed = settle(resultFor(admit(held, approvedBuild), approvedBuild.id, "failed"), approvedBuild.id);
   assert.equal(failed.permits.length, 0);
   assert.equal(admit(failed, approvedBuild), failed);
   assert.equal(transition(failed, "replay"), failed);
@@ -133,12 +141,17 @@ test("rebuild failure needs fresh approval and a failure-free result", () => {
 
 test("old success under the same ID does not fulfill the rollout approval", () => {
   const old = { kind: "build", id: approvedBuild.id, repo: approvedBuild.repo, input: "old-input", runner: "old-sha" };
-  const before = succeed(admit(initial(), old), old.id);
+  const prior = admit(initial(), old);
+  const oldKey = prior.permits[0].correlationKey;
+  const before = succeed(prior, old.id);
   const held = transition(transition(before, "closing"), "held");
   assert.equal(transition(held, "replay"), held);
   const admitted = admit(held, approvedBuild);
-  assert.notEqual(admitted.permits[0].correlationKey, before.settled[0].permit.correlationKey);
-  assert.equal(transition(succeed(admitted, approvedBuild.id), "replay").phase, "replay");
+  assert.notEqual(admitted.permits[0].correlationKey, oldKey);
+  const late = setProviderResult(admitted, oldKey, "success");
+  assert.equal(settle(late, approvedBuild.id), admitted);
+  assert.equal(transition(late, "replay"), admitted);
+  assert.equal(transition(succeed(late, approvedBuild.id), "replay").phase, "replay");
 });
 
 test("replay admits the original review while ordinary work stays held", () => {
@@ -159,14 +172,40 @@ test("a terminal replay failure needs a recorded deferral before release", () =>
   const held = transition(transition(initial(), "closing"), "held");
   const replay = transition(succeed(admit(held, approvedBuild), approvedBuild.id), "replay");
   const queued = admit(replay, deferredReview);
-  const deferral = { id: deferredReview.id, owner: "operator", evidence: "terminal failure observed; original ID retained" };
+  const deferral = {
+    id: deferredReview.id, owner: "operator",
+    evidence: "terminal failure observed; original ID retained",
+    heldWork: ["merge owner/repo#1"],
+  };
   assert.equal(deferReplay(queued, deferral), queued);
-  const failed = settle(setProviderResult(queued, deferredReview.id, "failed"), deferredReview.id);
+  const failed = settle(resultFor(queued, deferredReview.id, "failed"), deferredReview.id);
   assert.equal(transition(failed, "normal"), failed);
   assert.equal(deferReplay(failed, { ...deferral, id: "other-review" }), failed);
   assert.equal(deferReplay(failed, { ...deferral, evidence: "" }), failed);
+  const { heldWork, ...unscoped } = deferral;
+  assert.equal(transition(deferReplay(failed, unscoped), "normal"), failed);
   const released = transition(deferReplay(failed, deferral), "normal");
+  assert.deepEqual(released.replayDeferral.heldWork, heldWork);
   assert.equal(released.phase, "normal");
   assert.equal(released.replayDeferral.id, deferredReview.id);
   assert.equal(admit(released, deferredReview), released);
+});
+
+test("a retryable failure settles an execution and leaves the original review eligible", () => {
+  const before = admit(initial(), { ...deferredReview, runner: "old-sha" });
+  const previousKey = before.permits[0].correlationKey;
+  const closing = transition(before, "closing");
+  const drained = settle(setProviderResult(closing, previousKey, "retryable"), deferredReview.id);
+  const held = transition(drained, "held");
+  assert.equal(held.phase, "held");
+
+  const replay = transition(succeed(admit(held, approvedBuild), approvedBuild.id), "replay");
+  const queued = admit(replay, deferredReview);
+  const replayKey = queued.permits[0].correlationKey;
+  assert.notEqual(replayKey, previousKey);
+  const late = setProviderResult(queued, previousKey, "success");
+  assert.equal(settle(late, deferredReview.id), queued);
+  assert.equal(transition(late, "normal"), queued);
+  const finished = settle(setProviderResult(late, replayKey, "success"), deferredReview.id);
+  assert.equal(transition(finished, "normal").phase, "normal");
 });
