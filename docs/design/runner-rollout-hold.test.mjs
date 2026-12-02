@@ -67,6 +67,8 @@ function deferReplay(state, deferral) {
 
 function setProviderResult(state, correlationKey, outcome) {
   if (!state.permits.some((permit) => permit.correlationKey === correlationKey)) return state;
+  const observed = state.externalRuns[correlationKey];
+  if (observed && observed.outcome !== "running") return state;
   return {
     ...state,
     externalRuns: { ...state.externalRuns, [correlationKey]: { id: `provider:${correlationKey}`, outcome } },
@@ -76,12 +78,12 @@ function setProviderResult(state, correlationKey, outcome) {
 function settle(state, id) {
   const permit = state.permits.find((item) => item.id === id);
   const outcome = permit && state.externalRuns[permit.correlationKey]?.outcome;
-  const terminal = outcome === "success" || outcome === "failed" || (outcome === "retryable" && permit?.approvalId === undefined);
-  if (!permit || !terminal) return state;
+  if (!permit || (outcome !== "success" && outcome !== "failed" && outcome !== "retryable")) return state;
+  const settledOutcome = outcome === "retryable" && permit.approvalId !== undefined ? "failed" : outcome;
   return {
     ...state,
     permits: state.permits.filter((item) => item.id !== id),
-    settled: [...state.settled, { permit, outcome }],
+    settled: [...state.settled, { permit, outcome: settledOutcome }],
   };
 }
 
@@ -96,6 +98,7 @@ test("either ordering of admission and closure accounts for pending work", () =>
   for (const [index, request] of ordinary.entries()) {
     const requestOnHost = { ...request, host: index % 2 };
     const beforeClose = transition(admit(initial(), requestOnHost), "closing");
+    assert.equal(settle(beforeClose, request.id), beforeClose, "an absent provider run does not prove the runner cannot start it");
     assert.equal(transition(beforeClose, "held"), beforeClose);
     const afterClose = transition(initial(), "closing");
     assert.equal(admit(afterClose, requestOnHost), afterClose);
@@ -208,4 +211,25 @@ test("a retryable failure settles an execution and leaves the original review el
   assert.equal(transition(late, "normal"), queued);
   const finished = settle(setProviderResult(late, replayKey, "success"), deferredReview.id);
   assert.equal(transition(finished, "normal").phase, "normal");
+});
+
+test("a late running result cannot overwrite an observed terminal outcome", () => {
+  const held = transition(transition(initial(), "closing"), "held");
+  const active = admit(held, approvedBuild);
+  const { correlationKey } = active.permits[0];
+  const completed = setProviderResult(active, correlationKey, "success");
+  const late = setProviderResult(completed, correlationKey, "running");
+  assert.equal(transition(settle(late, approvedBuild.id), "replay").phase, "replay");
+});
+
+test("a finished but retryable rollout build still requires fresh approval", () => {
+  const held = transition(transition(initial(), "closing"), "held");
+  const active = admit(held, approvedBuild);
+  const failed = settle(resultFor(active, approvedBuild.id, "retryable"), approvedBuild.id);
+  assert.equal(failed.permits.length, 0);
+  assert.equal(transition(failed, "replay"), failed);
+  assert.equal(admit(failed, approvedBuild), failed);
+  const replacement = { ...approvedBuild, approvalId: "fresh-approval" };
+  const retried = admit(reauthorize(failed, replacement.approvalId), replacement);
+  assert.equal(transition(succeed(retried, replacement.id), "replay").phase, "replay");
 });
