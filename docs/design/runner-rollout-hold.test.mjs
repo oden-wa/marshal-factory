@@ -18,6 +18,8 @@ const initial = () => ({
 
 const matches = (record, expected) => Object.entries(expected).every(([key, value]) => record[key] === value);
 const sameApproval = (a, b) => a.attempt === b.attempt && a.approvalId === b.approvalId;
+const finishedReview = (state) => state.settled.find(({ permit, outcome }) =>
+  permit.kind === "review" && permit.id === state.replay && (outcome === "success" || outcome === "failed"));
 const approvedOutcome = (state) => state.settled.find(({ permit }) => permit.phase === "held" && matches(permit, state.approval))?.outcome;
 
 function admit(state, request, registryReadable = true) {
@@ -25,7 +27,7 @@ function admit(state, request, registryReadable = true) {
   const rolloutBuild = request.kind === "build" && request.approvalId !== undefined;
   if (state.settled.some(({ permit, outcome }) => rolloutBuild
     ? sameApproval(permit, request)
-    : permit.approvalId === undefined && permit.id === request.id && outcome !== "retryable")) return state;
+    : permit.approvalId === undefined && permit.id === request.id && (outcome === "success" || outcome === "failed"))) return state;
   const onTarget = request.runner === state.target;
   const allowed = rolloutBuild
     ? state.phase === "held" && onTarget && matches(request, state.approval)
@@ -41,8 +43,7 @@ function admit(state, request, registryReadable = true) {
 function transition(state, phase) {
   if (phase === "closing" && state.phase === "normal") return { ...state, phase };
   if (state.permits.length) return state;
-  const replaySucceeded = state.settled.some(({ permit, outcome }) =>
-    permit.phase === "replay" && permit.id === state.replay && outcome === "success");
+  const replaySucceeded = finishedReview(state)?.outcome === "success";
   if ((state.phase === "closing" && phase === "held")
     || (state.phase === "held" && phase === "replay" && approvedOutcome(state) === "success")
     || (state.phase === "replay" && phase === "normal" && (replaySucceeded || state.replayDeferral?.id === state.replay))) return { ...state, phase };
@@ -51,15 +52,15 @@ function transition(state, phase) {
 
 function reauthorize(state, approvalId) {
   const approval = { ...state.approval, approvalId };
-  if (state.phase !== "held" || approvedOutcome(state) !== "failed"
+  const previous = approvedOutcome(state);
+  if (state.phase !== "held" || (previous !== "failed" && previous !== "unsent")
     || state.settled.some(({ permit }) => sameApproval(permit, approval))
     || state.permits.some((permit) => sameApproval(permit, approval))) return state;
   return { ...state, approval };
 }
 
 function deferReplay(state, deferral) {
-  const failed = state.settled.some(({ permit, outcome }) =>
-    permit.phase === "replay" && permit.id === deferral.id && outcome === "failed");
+  const failed = finishedReview(state)?.outcome === "failed";
   if (state.phase !== "replay" || state.replay !== deferral.id || !failed
     || !deferral.owner || !deferral.evidence || !deferral.heldWork?.some((work) => work.trim())) return state;
   return { ...state, replayDeferral: deferral };
@@ -75,10 +76,14 @@ function setProviderResult(state, correlationKey, outcome) {
   };
 }
 
-function settle(state, id) {
+function settle(state, id, unsentProof) {
   const permit = state.permits.find((item) => item.id === id);
-  const outcome = permit && state.externalRuns[permit.correlationKey]?.outcome;
-  if (!permit || (outcome !== "success" && outcome !== "failed" && outcome !== "retryable")) return state;
+  if (!permit) return state;
+  const observed = state.externalRuns[permit.correlationKey]?.outcome;
+  const provenUnsent = observed === undefined && unsentProof?.correlationKey === permit.correlationKey
+    && unsentProof.callerFenced && unsentProof.earlierCallsExcluded;
+  const outcome = provenUnsent ? "unsent" : observed;
+  if (outcome === undefined || outcome === "running") return state;
   const settledOutcome = outcome === "retryable" && permit.approvalId !== undefined ? "failed" : outcome;
   return {
     ...state,
@@ -232,4 +237,35 @@ test("a finished but retryable rollout build still requires fresh approval", () 
   const replacement = { ...approvedBuild, approvalId: "fresh-approval" };
   const retried = admit(reauthorize(failed, replacement.approvalId), replacement);
   assert.equal(transition(succeed(retried, replacement.id), "replay").phase, "replay");
+});
+
+test("a review already completed during drain does not run again during replay", () => {
+  const closing = transition(admit(initial(), { ...deferredReview, runner: "old-sha" }), "closing");
+  const held = transition(succeed(closing, deferredReview.id), "held");
+  const replay = transition(succeed(admit(held, approvedBuild), approvedBuild.id), "replay");
+  assert.equal(admit(replay, deferredReview), replay);
+  assert.equal(transition(replay, "normal").phase, "normal");
+});
+
+test("a proven unsent call can be cleared without ever admitting it late", () => {
+  const closing = transition(admit(initial(), deferredReview), "closing");
+  const { correlationKey } = closing.permits[0];
+  const proof = { correlationKey, callerFenced: true, earlierCallsExcluded: true };
+  assert.equal(settle(closing, deferredReview.id, { ...proof, callerFenced: false }), closing);
+  assert.equal(settle(closing, deferredReview.id, { ...proof, earlierCallsExcluded: false }), closing);
+  assert.equal(settle(closing, deferredReview.id, { ...proof, correlationKey: "other-execution" }), closing);
+  assert.equal(settle(setProviderResult(closing, correlationKey, "running"), deferredReview.id, proof).permits.length, 1);
+  const cleared = settle(closing, deferredReview.id, proof);
+  const held = transition(cleared, "held");
+  assert.equal(held.phase, "held");
+  assert.equal(setProviderResult(held, correlationKey, "success"), held);
+  const build = admit(held, approvedBuild);
+  const unsentBuild = settle(build, approvedBuild.id, { ...proof, correlationKey: build.permits[0].correlationKey });
+  assert.equal(admit(unsentBuild, approvedBuild), unsentBuild);
+  const next = { ...approvedBuild, approvalId: "recovery-approval" };
+  const rebuilt = succeed(admit(reauthorize(unsentBuild, next.approvalId), next), next.id);
+  const replay = transition(rebuilt, "replay");
+  const retried = admit(replay, deferredReview);
+  assert.notEqual(retried.permits[0].correlationKey, correlationKey);
+  assert.equal(transition(succeed(retried, deferredReview.id), "normal").phase, "normal");
 });
