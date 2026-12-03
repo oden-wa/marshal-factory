@@ -4,7 +4,7 @@ A software factory that turns Linear issues into pull requests while you watch.
 
 You label an issue in Linear, file one from the panel, or send one from Slack. A runner on your Mac picks it up within seconds and starts a [T3 Code](https://github.com/pingdotgg/t3code) thread for it on its own branch, `factory/<issue>`, either on the Mac itself or in its own [Modal](https://modal.com) sandbox in the cloud. The thread runs a harness (Claude Code, Codex, or another agent T3 offers, such as Cursor) with PStack, and works the issue on its own: triage, investigation, implementation, verification, and a pull request. Every stage, subagent, model and dollar spent streams live to a web panel, and Slack tells you when something needs you. When the agent needs a decision, it asks on the Linear issue and continues once you reply.
 
-When the PR is ready, the agent reports whether it is confident it built what the issue asked for. In repos you switch to **Merge when confident**, the factory merges every PR the agent is confident about and that clears the hard limits (green checks, no conflicts, no open Bugbot findings, checks verified at the PR head), and reverts a merge that turns main red. Everything else is handed to you to review and merge from the panel, Slack or GitHub ([Merge decisions](docs/operations.md#merge-decisions)).
+When the PR is ready, the agent reports whether it is confident it built what the issue asked for. In repos set to **Merge when confident**, the factory merges a confident agent's PR only if it clears the hard limits. The PR needs verification at its current head and a completed review from every required reviewer. The factory evaluates ordinary CI separately from required reviewers. The runner blocks automatic merging for failed or pending ordinary CI reported on the PR HEAD, conflicts, and blocking review findings. CI reported only on a synthetic integration commit must be enforced by GitHub branch rules; the runner does not read that commit's results. Some unreported required status checks are enforced only by GitHub, so those rules must apply to the factory's GitHub App without a bypass. If its post-merge watch detects failed checks on main, the factory attempts a revert. If GitHub refuses the revert merge, for example while required checks are pending, the owner must finish recovery; the factory does not retry it. If the factory hands over a PR, review it in the panel, Slack, or GitHub. [Merge decisions](docs/operations.md#merge-decisions) explains what blocks a merge.
 
 ![The whole factory: sources, Neon, your Mac, Modal, Vercel and GitHub, with the numbered path one ticket takes](docs/images/factory-diagram.jpg)
 
@@ -165,10 +165,10 @@ Import the repo into Vercel as a Next.js project. `vercel.json` already sets the
   - Optional: `SLACK_BOT_TOKEN`, `SLACK_SIGNING_SECRET` and `SLACK_OWNER_USER_ID` ([Connecting Slack](#connecting-slack))
 - Set the Ignored Build Step to `[ -z "$DATABASE_URL" ]`, so previews without a database are skipped. To get previews with their own Neon branch, connect Neon's Vercel integration. Each preview then migrates its own branch, and the migration guard stops any preview that points at production.
 
-Deploy, then add the panel's production URL to Neon Auth's trusted domains; the example uses `https://marshal-factory.vercel.app`, so put your own domain in its place. A new branch has none, and without this sign-up fails with "Create account failed: Invalid origin.":
+Deploy, then add the panel's production URL to Neon Auth's trusted domains; the example uses `https://marshal-factory-alpha.vercel.app`, so put your own domain in its place. A new branch has none, and without this sign-up fails with "Create account failed: Invalid origin.":
 
 ```sh
-neon neon-auth domain add https://marshal-factory.vercel.app --branch main
+neon neon-auth domain add https://marshal-factory-alpha.vercel.app --branch main
 ```
 
 Then create your owner account. Sign-up is off by default. The [owner account steps](docs/operations.md#panel-access-and-deploys) turn it on briefly, so you can register with an address from `FACTORY_OWNER_EMAILS` and confirm it with the emailed code.
@@ -204,7 +204,9 @@ Then restart the runner so it loads the new repo: `bun scripts/install-runner.ts
 
 ## Repositories
 
-The factory can work in several repos. **Repositories** in the panel lists each one with its open jobs, its last job, where its jobs can run (Modal, a runner's local checkout, or neither yet) and how far the factory may merge there. Open a repo to change its display name, make it the default, disable it, give it a default harness and place, or set merging and **Require Bugbot review**.
+The factory can work in several repos. **Repositories** in the panel shows each repo's open jobs, last job, where jobs can run, and merging mode. Open a repo to change its display name, make it the default, disable it, or set its default harness and execution location. The same form has the merging mode and the list of required reviewers. Use **Require Bugbot review** and **Require Kody review** to choose which reviews the factory waits for. [Required reviewers](docs/operations.md#required-reviewers) explains the defaults and how onboarding detects reviewers.
+
+Before choosing **Merge when confident**, use **Trial** and confirm that GitHub enforces required checks and their expected sources for the factory's GitHub App. A successful save of this form cancels reviewer detection for the current onboarding attempt, even if you only change the mode. Save the initial mode after detection finishes, or explicitly select every required reviewer, including Kody when needed, in that same save. Later enabling automatic merging does not resume cancelled detection; verify the saved reviewer list first. See the [GitHub check preflight](docs/operations.md#github-check-preflight).
 
 An issue picks its repo with a child of the **Repository** label group in Linear, named by the repo's display name (`factory-demo` for `ski043/factory-demo` unless you rename it). An issue without one goes to the default repo. A label that names an unknown or disabled repo also goes to the default, and the issue gets one comment saying so. **New job** has a Repository select and always files the issue with its Repository label.
 
@@ -251,7 +253,7 @@ Within seconds the issue moves to In Progress, a comment says the factory took i
 
 ## Settings
 
-The panel's **Settings** page holds what you change day to day: the default harness and model for new jobs, where jobs run (**Run jobs on**: this Mac or Modal, with what's still missing for Modal), and Slack notifications. Per repo, **Repositories** sets merging (**Off**, **Trial** or **Merge when confident**) and **Require Bugbot review**. A ticket's **Harness**, **Runs on** and **Repository** labels beat the repo's defaults, which beat Settings.
+Use **Settings** to set the default harness and model for new jobs, choose where jobs run (**Run jobs on**), and configure Slack notifications. Use **Repositories** to set each repo's merging mode (**Off**, **Trial**, or **Merge when confident**) and required reviewers (Bugbot, Kody, both, or neither). A ticket's **Repository** label selects the repo. Its **Harness** and **Runs on** labels override the repo defaults, which override Settings.
 
 The optional `factory` object in `~/.config/marshal-factory/config.json` overrides these defaults (from `lib/config.ts`):
 
@@ -283,7 +285,7 @@ Then set **Run jobs on** to Modal in the panel's Settings, which shows anything 
 
 Optional. With Slack connected, the runner messages you when a job needs you or the factory merges or reverts on its own, and edits the message once it's resolved. The messages carry the Inbox's buttons (**Approve and merge**, **Request changes**, **Answer**, **Close**, **Dismiss**), and `/factory` or the **Send to factory** message shortcut files new jobs. Only your own Slack account can act.
 
-1. Create the app at [api.slack.com/apps](https://api.slack.com/apps) → **Create New App** → **From a manifest**, with the manifest in [docs/operations.md](docs/operations.md#slack-notifications), then install it to your workspace. Change the panel URL in it if yours isn't `marshal-factory.vercel.app`.
+1. Create the app at [api.slack.com/apps](https://api.slack.com/apps) → **Create New App** → **From a manifest**, with the manifest in [docs/operations.md](docs/operations.md#slack-notifications), then install it to your workspace. Change the panel URL in it if yours isn't `marshal-factory-alpha.vercel.app`.
 2. Add three values to `.env.local` in the live checkout: `SLACK_BOT_TOKEN` (**OAuth & Permissions** → Bot User OAuth Token), `SLACK_SIGNING_SECRET` (**Basic Information** → App Credentials) and `SLACK_OWNER_USER_ID` (your Slack profile → ⋯ → **Copy member ID**).
 3. Add the same three to the panel's Vercel environment for Production, redeploy, and restart the runner (`bun scripts/install-runner.ts --uninstall && bun scripts/install-runner.ts`).
 4. In the panel's **Settings** → **Notifications**, pick your DMs or a channel, the events you want and optional quiet hours, then **Send test message**.
@@ -291,6 +293,8 @@ Optional. With Slack connected, the runner messages you when a job needs you or 
 [docs/operations.md](docs/operations.md#slack-notifications) has the details.
 
 ## Updating
+
+For the required-reviewer upgrade, [stop all old runners before merging](docs/operations.md#stop-all-old-runners-before-merging). The rollout command handles only the host you run it on.
 
 After a merge to `main`, update the live checkout with:
 
