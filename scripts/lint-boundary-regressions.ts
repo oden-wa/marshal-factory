@@ -27,6 +27,13 @@ const cases: { file: string; code: string; want: string[] }[] = [
   { file: "lib/sources/x.ts", code: 'import { sourceFor } from "./index";\nexport const s = sourceFor("linear");\n', want: [] },
   { file: "scripts/x-regressions.ts", code: 'import { createLinearAdapter } from "../lib/sources/linear";\nvoid createLinearAdapter;\n', want: [] },
 ];
+// The panel's origin has one owner, lib/panel-origin.ts. This is the default lib/slack.ts carried after the domain moved.
+const DEPLOY_URL = ["factory/no-deploy-url"];
+cases.push(
+  { file: "lib/slack.ts", code: 'export const panelUrl = () => process.env.FACTORY_PANEL_URL ?? "https://marshal-factory.vercel.app";\n', want: DEPLOY_URL },
+  { file: "neon.ts", code: "export const origins = [`https://marshal-factory-alpha.vercel.app`];\n", want: DEPLOY_URL },
+  { file: "lib/panel-origin.ts", code: 'export const PANEL_ORIGIN = "https://marshal-factory-alpha.vercel.app";\n', want: [] },
+);
 for (const c of cases) assert.deepEqual(await messages(c.file, c.code), c.want, `${c.file}: ${c.code.split("\n")[0]}`);
 
 console.log("lint boundary regressions passed");

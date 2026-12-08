@@ -1,10 +1,11 @@
 import { defineConfig } from "@neon/config/v1";
 import { readAppFile } from "./lib/github/app";
+import { PANEL_ORIGIN } from "./lib/panel-origin";
 
 export default defineConfig({
   auth: true,
   // Browsers may only open live feeds from the panel itself; sealed queries are still owner-only.
-  preview: { realtime: { allowedOrigins: ["https://marshal-factory-alpha.vercel.app", "http://localhost:3007"] } },
+  preview: { realtime: { allowedOrigins: [PANEL_ORIGIN, "http://localhost:3007"] } },
   functions: {
     ingest: {
       name: "factory ingest",

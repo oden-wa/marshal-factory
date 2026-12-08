@@ -2,6 +2,7 @@ import type { JobRow } from "../db/schema";
 import { harnessLabel } from "./harness";
 import { INBOX_ACTIONS, INBOX_KINDS, inboxItems, inboxReason, isDismissed, type InboxAction, type InboxJob, type InboxKind } from "./inbox";
 import { mergeDecisionSchema, type MergeDecision } from "./merge-decision";
+import { PANEL_ORIGIN } from "./panel-origin";
 import { sourceLink } from "./sources/shapes";
 import { isStopPending, parseStop, stopNeedsOwner } from "./stop";
 
@@ -275,7 +276,7 @@ export type MessageFacts = {
 
 const usd = (spend: NonNullable<MessageFacts["spend"]>) => `$${spend.usd.toFixed(2)}${spend.known ? "" : "+"}`;
 
-export const panelUrl = () => (process.env.FACTORY_PANEL_URL ?? "https://marshal-factory.vercel.app").replace(/\/+$/, "");
+export const panelUrl = () => (process.env.FACTORY_PANEL_URL ?? PANEL_ORIGIN).replace(/\/+$/, "");
 
 /** Environment variables whose values must never reach Slack, whatever an agent writes. */
 const SECRET_NAME = /(TOKEN|SECRET|PASSWORD|PRIVATE_KEY|API_KEY|DATABASE_URL)/i;
