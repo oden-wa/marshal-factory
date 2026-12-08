@@ -2,10 +2,19 @@
 # This repository is public: a pushed commit's author address stays in its history.
 # `bun install` copies this file to the clone's shared hooks directory, so every worktree runs it.
 # Test a range without pushing: printf 'x <head> x <base>\n' | .githooks/pre-push
+# It also needs the private names in .git/info/private-patterns, which only the owner's clone holds.
 
 ALLOWED='^(o-ta@outlook\.com|[^@]+@users\.noreply\.github\.com)$'
 ZERO=0000000000000000000000000000000000000000
 status=0
+
+# Names of private organizations and repositories, one extended regex per line. The list stays out of the
+# repository, because writing it here would publish it.
+PATTERNS="$(git rev-parse --git-common-dir)/info/private-patterns"
+if [ ! -s "$PATTERNS" ]; then
+  echo "pre-push: $PATTERNS is missing or empty. Ask the owner for the private names and write one per line." >&2
+  exit 1
+fi
 
 while read -r _ local_sha _ remote_sha; do
   [ "$local_sha" = "$ZERO" ] && continue
@@ -24,6 +33,17 @@ while read -r _ local_sha _ remote_sha; do
     echo "$bad" >&2
     echo "Set the identity in this clone: git config user.name oden-wa && git config user.email o-ta@outlook.com" >&2
     echo "Then rewrite the unpushed commits: git rebase -r <base> --exec 'git commit --amend --no-edit --reset-author'" >&2
+    status=1
+  fi
+
+  # Commit messages (indented, so a "- " bullet is not read as a removed line), added lines and file names.
+  # Removed lines may name what a commit takes out.
+  # shellcheck disable=SC2086
+  leaks=$(git log -p -U0 --format='%h%n%w(0,4,4)%B' $range | grep -v -e '^-' -e '^+++ ' | grep -inE -f "$PATTERNS")
+  if [ -n "$leaks" ]; then
+    echo "pre-push: these lines name a private organization or repository listed in $PATTERNS:" >&2
+    echo "$leaks" | cut -c1-200 >&2
+    echo "Replace them with made-up values and keep only the shape, then rewrite the unpushed commits." >&2
     status=1
   fi
 done
