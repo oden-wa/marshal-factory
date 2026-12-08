@@ -9,7 +9,8 @@
     "lint": "eslint",
     "test:regressions": "bun scripts/test-branch.ts",
     "db:generate": "drizzle-kit generate",
-    "db:migrate": "drizzle-kit migrate"
+    "db:migrate": "drizzle-kit migrate",
+    "prepare": "cp .githooks/pre-push \"$(git rev-parse --git-common-dir)/hooks/pre-push\" 2>/dev/null || true"
   },
   "dependencies": {
     "@base-ui/react": "^1.9.0",

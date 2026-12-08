@@ -16,6 +16,21 @@ const dynamicImports = (regex, message) => [
   { selector: `CallExpression[callee.name='require'] > ${literal(regex)}.arguments`, message },
 ];
 
+const DEPLOY_URL = /\.vercel\.app\b/;
+const DEPLOY_URL_MESSAGE = "Import PANEL_ORIGIN from lib/panel-origin.ts instead of writing a deploy URL.";
+/** Reports a deploy URL written as a string, so the panel's origin has one owner. */
+const factoryPlugin = {
+  rules: {
+    "no-deploy-url": {
+      meta: { type: "problem", schema: [] },
+      create: (context) => {
+        const check = (node, text) => typeof text === "string" && DEPLOY_URL.test(text) && context.report({ node, message: DEPLOY_URL_MESSAGE });
+        return { Literal: (node) => check(node, node.value), TemplateElement: (node) => check(node, node.value.cooked) };
+      },
+    },
+  },
+};
+
 /** The import boundaries for a set of files: the Linear client by these prefixes, and optionally adapter modules and sources named by a literal. */
 const boundary = ({ linear, adapters = false, named = false }) => {
   const paths = [...linear.map((prefix) => ({ regex: prefix + SUFFIX, message: LINEAR })), ...(adapters ? [{ regex: ADAPTERS, message: ADAPTER }] : [])];
@@ -61,6 +76,8 @@ const eslintConfig = defineConfig([
     },
   },
   { files: ["runner/merge-service.ts", "scripts/github-regressions.ts"], rules: { "no-restricted-properties": "off" } },
+  { plugins: { factory: factoryPlugin }, rules: { "factory/no-deploy-url": "error" } },
+  { files: ["lib/panel-origin.ts", "scripts/lint-boundary-regressions.ts"], rules: { "factory/no-deploy-url": "off" } },
 ]);
 
 export default eslintConfig;
